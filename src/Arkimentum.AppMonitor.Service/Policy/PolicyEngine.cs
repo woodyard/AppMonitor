@@ -581,6 +581,108 @@ public static class PolicyEngine
         return anotherInstallReady ? TurnAction.Yield : TurnAction.PromptClose;
     }
 
+    // ---------------------------------------------------------------- downloading ahead of the close prompt
+
+    /// <summary>
+    /// How long an installer downloaded ahead (<see cref="PendingUpdate.PrefetchedInstallerPath"/>) is relied on: a deferral
+    /// can last days, and winget's own temp clean-up may take the file meanwhile. Older, it is deleted and downloaded again
+    /// at the next turn that needs it.
+    /// </summary>
+    public static readonly TimeSpan PrefetchMaxAge = TimeSpan.FromDays(7);
+
+    /// <summary>
+    /// Whether the update carries an installer downloaded ahead for the version it offers now, young enough to rely on. Pure:
+    /// that the file is still there is the caller's check.
+    /// </summary>
+    public static bool HasUsablePrefetch(PendingUpdate u, DateTimeOffset now) =>
+        !string.IsNullOrWhiteSpace(u.PrefetchedInstallerPath)
+        && !string.IsNullOrWhiteSpace(u.AvailableVersion)
+        && string.Equals(u.PrefetchedVersion, u.AvailableVersion, StringComparison.OrdinalIgnoreCase)
+        && u.PrefetchedAtUtc is { } at && now - at < PrefetchMaxAge && now >= at - TimeSpan.FromMinutes(5);
+
+    /// <summary>
+    /// Whether the installer of <paramref name="u"/> may be downloaded ahead of its install at all: a winget update (the web
+    /// provider downloads inside its install), a version that names a download, not given up on for this version
+    /// (<see cref="PendingUpdate.PrefetchSkippedVersion"/>). Pure.
+    /// </summary>
+    public static bool MayPrefetch(PendingUpdate u) =>
+        u.Source == UpdateSource.Winget
+        && Providers.WingetPrefetch.IsNameableVersion(u.AvailableVersion)
+        && !string.Equals(u.PrefetchSkippedVersion, u.AvailableVersion, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Whether the install turn downloads the installer before it asks the user to close (or closes) the application: only
+    /// when an application of the update is running and the turn would ask (<see cref="TurnAction.PromptClose"/>) or close
+    /// (<see cref="TurnAction.CloseAndInstall"/>) - never for a turn that installs at once or yields to the installs ahead
+    /// (those go first, and the download comes when this update's prompt would) - and when the update may be downloaded
+    /// ahead and has no usable download yet (<paramref name="prefetchReady"/>: <see cref="HasUsablePrefetch"/> and the file
+    /// is there). Pure.
+    /// </summary>
+    public static bool ShouldPrefetchAtTurn(PendingUpdate u, TurnAction action, bool blockingProcessesRunning, bool prefetchReady) =>
+        blockingProcessesRunning && action is TurnAction.PromptClose or TurnAction.CloseAndInstall && !prefetchReady && MayPrefetch(u);
+
+    /// <summary>
+    /// The policy tick's close prompt for an update whose installer is not yet on disk goes to the install turn instead,
+    /// which downloads it first and asks then (<see cref="ShouldPrefetchAtTurn"/>). Pure.
+    /// </summary>
+    public static bool RoutesPromptToTurn(PolicyAction action, PendingUpdate u, bool prefetchReady) =>
+        action.Kind == PolicyActionKind.PromptClose && !prefetchReady && MayPrefetch(u);
+
+    /// <summary>
+    /// Whether the update installs by itself once nothing blocks it: queued (<see cref="UpdateState.Scheduled"/>), past its
+    /// deadline, or set to install automatically or asked for by the user - and not deferred. A close prompt the tick sent to
+    /// the turn (<see cref="RoutesPromptToTurn"/>) may belong to an update that is none of these (a mandatory update before
+    /// its deadline only invites the user): when its application is closed by the time the turn comes, the turn does not
+    /// install it, exactly as the tick would not have. Pure.
+    /// </summary>
+    public static bool InstallsWhenUnblocked(PendingUpdate u, DateTimeOffset now) =>
+        u.State == UpdateState.Scheduled || u.IsPastDeadline(now) || (!u.IsDeferred(now) && (u.AutoInstall || u.InstallRequested));
+
+    /// <summary>The installer of the offered version is on disk at <paramref name="path"/>.</summary>
+    public static void MarkPrefetched(PendingUpdate u, string version, string path, DateTimeOffset now)
+    {
+        u.PrefetchedVersion = version;
+        u.PrefetchedInstallerPath = path;
+        u.PrefetchedAtUtc = now;
+        u.PrefetchingSinceUtc = null;
+    }
+
+    /// <summary>Downloading ahead failed or does not apply for <paramref name="version"/>: it is not tried again for it.</summary>
+    public static void MarkPrefetchSkipped(PendingUpdate u, string? version)
+    {
+        u.PrefetchSkippedVersion = version;
+        u.PrefetchingSinceUtc = null;
+    }
+
+    /// <summary>Forgets an installer downloaded ahead (the caller deletes the file, if it is still there).</summary>
+    public static void ClearPrefetch(PendingUpdate u)
+    {
+        u.PrefetchedVersion = null;
+        u.PrefetchedInstallerPath = null;
+        u.PrefetchedAtUtc = null;
+    }
+
+    /// <summary>
+    /// The installers downloaded ahead that are no longer wanted after a change to the tracked updates (a scan's merge, a
+    /// removal): of <paramref name="before"/> (key and path), those whose update is gone, carries another path now, is
+    /// installed, or no longer has a usable download (<see cref="HasUsablePrefetch"/>: a newer version superseded it, or it
+    /// grew too old). Pure; the caller deletes the files and clears the fields.
+    /// </summary>
+    public static IReadOnlyList<(string Key, string Path)> StalePrefetches(IEnumerable<(string Key, string Path)> before,
+        IReadOnlyDictionary<string, PendingUpdate> state, DateTimeOffset now)
+    {
+        var stale = new List<(string, string)>();
+        foreach (var (key, path) in before)
+        {
+            if (!state.TryGetValue(key, out var u)
+                || !string.Equals(u.PrefetchedInstallerPath, path, StringComparison.OrdinalIgnoreCase)
+                || u.State == UpdateState.Installed
+                || !HasUsablePrefetch(u, now))
+                stale.Add((key, path));
+        }
+        return stale;
+    }
+
     /// <summary>
     /// The policy tick's close prompt, held back while an install is running or ready to start
     /// (<paramref name="installAhead"/>): the user would close the application and then wait for the others, and
@@ -692,6 +794,8 @@ public static class PolicyEngine
         u.DownloadedBytes = null;
         u.DownloadTotalBytes = null;
         u.WaitingForInstallerSinceUtc = null;
+        // A download ahead of the close prompt that a service stop interrupted is not running either (state load clears it here).
+        u.PrefetchingSinceUtc = null;
     }
 
     public static void MarkInstalled(PendingUpdate u, InstallResult result, DateTimeOffset now)

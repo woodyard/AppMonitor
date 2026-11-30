@@ -62,6 +62,8 @@ public static class Strings
     public const string ProgressWaitingForClose = "Waiting for applications to close…";
     /// <summary>Headline while the next install waits for another installation (Windows Update, Intune) to release Windows Installer.</summary>
     public const string ProgressWaitingForInstaller = "Waiting for another installation to finish…";
+    /// <summary>Headline while an update's installer is downloaded before its user is asked to close the application, e.g. "Downloading the Git update…".</summary>
+    public static string ProgressPrefetching(string app) => $"Downloading the {app} update…";
 
     /// <summary>
     /// The tail of the progress line, e.g. "(3 of 6 finished, 1 failed, 2 queued)". Finished means installed or
@@ -283,6 +285,11 @@ public static class Strings
     public static string InstallUsually(string duration) => $"usually about {duration}";
     /// <summary>Under a queued update's status: "Usually takes about 4 min".</summary>
     public static string InstallUsuallyTakes(string duration) => $"Usually takes about {duration}";
+    /// <summary>
+    /// The tail of the card's line while the installer is downloaded ahead of the close prompt: the application keeps running
+    /// until the installer is on disk ("Downloading · 312 of 825 MB · you'll be asked to close Git when it's ready").
+    /// </summary>
+    public static string PrefetchCloseLater(string app) => $"you'll be asked to close {app} when it's ready";
     public const string DurationUnderAMinute = "less than a minute";
     public const string ToastButtonCloseAndUpdate = "Close apps and update";
 

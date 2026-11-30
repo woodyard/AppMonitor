@@ -24,6 +24,7 @@ namespace Arkimentum.AppMonitor.Ipc;
 [JsonDerivedType(typeof(RepairPrerequisitesMessage), "repairPrerequisites")]
 [JsonDerivedType(typeof(UpdateAgentMessage), "updateAgent")]
 [JsonDerivedType(typeof(RequestSystemInstallMessage), "requestSystemInstall")]
+[JsonDerivedType(typeof(UserPrefetchResultMessage), "userPrefetchResult")]
 // server -> client
 [JsonDerivedType(typeof(StateMessage), "state")]
 [JsonDerivedType(typeof(NotifyMessage), "notify")]
@@ -35,6 +36,8 @@ namespace Arkimentum.AppMonitor.Ipc;
 [JsonDerivedType(typeof(AckMessage), "ack")]
 [JsonDerivedType(typeof(SystemInstallResultMessage), "systemInstallResult")]
 [JsonDerivedType(typeof(RegisterPackageMessage), "registerPackage")]
+[JsonDerivedType(typeof(RunUserPrefetchMessage), "runUserPrefetch")]
+[JsonDerivedType(typeof(DiscardUserPrefetchMessage), "discardUserPrefetch")]
 public abstract class IpcMessage
 {
     public string MessageId { get; set; } = Guid.NewGuid().ToString("N");
@@ -200,6 +203,20 @@ public sealed class RequestSystemInstallMessage : IpcMessage
     public bool MsixInstaller { get; set; }
 }
 
+/// <summary>
+/// The tray agent's answer to a <see cref="RunUserPrefetchMessage"/> (added after 1.1.58): where the installer lies now, or
+/// why it could not be downloaded ahead. The agent first acknowledges the request with an <see cref="AckMessage"/>
+/// (<see cref="AckMessage.InReplyTo"/> = the request's id), so the service can tell an agent that downloads from an older
+/// one that ignores the message.
+/// </summary>
+public sealed class UserPrefetchResultMessage : IpcMessage
+{
+    /// <summary>The <see cref="IpcMessage.MessageId"/> of the request.</summary>
+    public string? InReplyTo { get; set; }
+    public string UpdateKey { get; set; } = string.Empty;
+    public InstallerPrefetchResult Result { get; set; } = new();
+}
+
 // ------------------------------------------------------------------ server -> client
 
 /// <summary>Full snapshot of updates relevant to the receiving session (system updates + that user's updates).</summary>
@@ -324,6 +341,32 @@ public sealed class RunUserInstallMessage : IpcMessage
     /// </summary>
     public string? DetectDisplayNameRegex { get; set; }
     public string? DetectPublisherRegex { get; set; }
+}
+
+/// <summary>
+/// Ask the tray agent to download a user-context update's installer ahead of its install, in its own session (added after
+/// 1.1.58): the user's application is running at the update's install turn, and the user is asked to close it only once
+/// the installer is on disk (<c>WingetProvider.PrefetchInstallerAsync</c>, with the user's winget and its download folder).
+/// The agent acknowledges at once with an <see cref="AckMessage"/>, reports the download's progress as
+/// <see cref="UserInstallProgressMessage"/>s and answers with a <see cref="UserPrefetchResultMessage"/>. An older tray does
+/// not know the discriminator and never acknowledges; the service then asks first, as before.
+/// </summary>
+public sealed class RunUserPrefetchMessage : IpcMessage
+{
+    public required PendingUpdate Update { get; set; }
+    public int TimeoutMinutes { get; set; } = 30;
+}
+
+/// <summary>
+/// Ask the tray agent to delete an installer it downloaded ahead (<see cref="RunUserPrefetchMessage"/>) that is no longer
+/// wanted: its update was installed with another installer, superseded, dropped, or the download grew too old (added after
+/// 1.1.58). The service never deletes in a user's profile itself; the agent deletes only a SHA-256-named file in a package
+/// folder under its own winget temp folder (<c>WingetPrefetch.IsOwnInstallerPath</c>). No answer. An older tray ignores it.
+/// </summary>
+public sealed class DiscardUserPrefetchMessage : IpcMessage
+{
+    public string UpdateKey { get; set; } = string.Empty;
+    public string Path { get; set; } = string.Empty;
 }
 
 /// <summary>Instruct the tray agent to check the given apps in user context (winget --scope user, HKCU inventory).</summary>

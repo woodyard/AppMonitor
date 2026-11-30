@@ -94,6 +94,12 @@ public sealed class UserContextExecutor : IHostedService
             case RunUserInstallMessage install:
                 _ = RunInstallAsync(install);
                 break;
+            case RunUserPrefetchMessage prefetch:
+                _ = RunPrefetchAsync(prefetch);
+                break;
+            case DiscardUserPrefetchMessage discard:
+                DiscardPrefetch(discard);
+                break;
             case RunUserScanMessage scan:
                 EnqueueScan(scan);
                 break;
@@ -232,6 +238,76 @@ public sealed class UserContextExecutor : IHostedService
         }
     }
 
+    /// <summary>
+    /// Downloads a user-context update's installer ahead of its install, in this session, with the user's winget into the
+    /// user's winget download folder (<see cref="WingetProvider.PrefetchInstallerAsync"/>), while the application keeps
+    /// running: the service asks the user to close it only once the installer is on disk. Acknowledged at once (the service
+    /// tells an agent that downloads from an older one by that), progress as <see cref="UserInstallProgressMessage"/>s (the
+    /// service broadcasts it; the card shows it from there), the result as a <see cref="UserPrefetchResultMessage"/>. Nothing
+    /// is closed and nothing installed here. Never throws.
+    /// </summary>
+    private async Task RunPrefetchAsync(RunUserPrefetchMessage message)
+    {
+        var update = message.Update;
+        var key = update.Key;
+        await _ipc.SendAsync(new AckMessage { InReplyTo = message.MessageId, Ok = true, Message = "Downloading" }).ConfigureAwait(true);
+        _log.LogInformation("Downloading the installer of {App} {Version} ahead of its install ({Key})", update.DisplayName, update.AvailableVersion, key);
+        InstallerPrefetchResult result;
+        try
+        {
+            using var reporter = new InstallProgressReporter(this, update, showLocally: false);
+            var options = new ProviderOptions
+            {
+                WingetEnabled = true,
+                WebSourcesEnabled = false,
+                DownloadDirectory = AppInfo.DownloadDirectory,
+                InstallerLogDirectory = System.IO.Path.Combine(AppInfo.LogDirectory, "Installers"),
+                InstallTimeout = TimeSpan.FromMinutes(Math.Max(1, message.TimeoutMinutes)),
+            };
+            var context = CurrentContext();
+            var policy = ToPolicy(update);
+            var token = _cts.Token;
+            result = await Task.Run(async () =>
+            {
+                var provider = new WingetProvider(_loggerFactory.CreateLogger<WingetProvider>(), options);
+                return await provider.PrefetchInstallerAsync(policy, update, context, reporter.Lines, token).ConfigureAwait(false);
+            }, token).ConfigureAwait(true);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch (Exception ex)
+        {
+            _log.LogError(ex, "Downloading the installer of {App} ahead failed unexpectedly", update.DisplayName);
+            result = InstallerPrefetchResult.Fail(ex.Message);
+        }
+        _log.LogInformation("Download ahead of {App}: success={Success} {Message} {Path}", update.DisplayName, result.Success, result.Message, result.FilePath ?? string.Empty);
+        await _ipc.SendAsync(new UserPrefetchResultMessage { InReplyTo = message.MessageId, UpdateKey = key, Result = result }).ConfigureAwait(true);
+    }
+
+    /// <summary>
+    /// Deletes an installer this agent downloaded ahead that the service no longer wants - only a SHA-256-named file in a
+    /// package folder under this user's own winget temp folders (<see cref="WingetPrefetch.IsOwnInstallerPath"/>). Never throws.
+    /// </summary>
+    private void DiscardPrefetch(DiscardUserPrefetchMessage message)
+    {
+        try
+        {
+            if (!WingetPrefetch.IsOwnInstallerPath(message.Path, InstallProgressTracker.DefaultWingetTempRoots()))
+            {
+                _log.LogWarning("Not deleting '{Path}' for {Key}: not an installer this agent downloaded ahead", message.Path, message.UpdateKey);
+                return;
+            }
+            var deleted = WingetPrefetch.DeleteInstaller(message.Path);
+            _log.LogInformation("The installer downloaded ahead for {Key} is no longer needed: {Action} {Path}", message.UpdateKey, deleted ? "deleted" : "already gone:", message.Path);
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning(ex, "Deleting the installer downloaded ahead for {Key} failed", message.UpdateKey);
+        }
+    }
+
     private async Task<InstallResult> ExecuteInstallAsync(RunUserInstallMessage message)
     {
         var update = message.Update;
@@ -325,11 +401,14 @@ public sealed class UserContextExecutor : IHostedService
         private bool _flushScheduled;
         private bool _handedOver;
         private bool _disposed;
+        /// <summary>False for a download ahead of the install: only the service is told, and the card shows it from its broadcast.</summary>
+        private readonly bool _showLocally;
 
         /// <summary>Created on the UI thread: both progress sinks post back to it, so everything below runs there.</summary>
-        public InstallProgressReporter(UserContextExecutor owner, PendingUpdate update)
+        public InstallProgressReporter(UserContextExecutor owner, PendingUpdate update, bool showLocally = true)
         {
             _owner = owner;
+            _showLocally = showLocally;
             _key = update.Key;
             _ui = SynchronizationContext.Current ?? new SynchronizationContext();
             var snapshots = new Progress<InstallProgress>(OnSnapshot);
@@ -359,7 +438,7 @@ public sealed class UserContextExecutor : IHostedService
             _lastLine = line;
             if (_tracker is null)
             {
-                _owner.SetStatus(_key, line);
+                if (_showLocally) _owner.SetStatus(_key, line);
                 var now = DateTimeOffset.UtcNow;
                 if (now - _lastLineSentUtc < ProgressInterval) return;
                 _lastLineSentUtc = now;
@@ -392,7 +471,8 @@ public sealed class UserContextExecutor : IHostedService
 
         private void Publish(InstallProgress progress)
         {
-            _owner._store.SetLocalProgress(_key, new LocalInstallProgress(progress.Phase, progress.DownloadedBytes, progress.DownloadTotalBytes, _startedUtc));
+            if (_showLocally)
+                _owner._store.SetLocalProgress(_key, new LocalInstallProgress(progress.Phase, progress.DownloadedBytes, progress.DownloadTotalBytes, _startedUtc));
             _owner._log.LogDebug("Install progress for {Key}: {Phase} {Downloaded}/{Total} bytes",
                 _key, progress.Phase, progress.DownloadedBytes?.ToString() ?? "?", progress.DownloadTotalBytes?.ToString() ?? "?");
             _ = _owner._ipc.SendAsync(new UserInstallProgressMessage

@@ -187,6 +187,37 @@ public sealed class PendingUpdate
     /// </summary>
     public DateTimeOffset? WaitingForInstallerSinceUtc { get; set; }
 
+    // ---- the installer downloaded ahead of the close prompt (added after 1.1.58; a state file or an IPC message without
+    // them means nothing was downloaded ahead). When the application is running at the install turn, winget downloads the
+    // installer first (winget download, into winget's own download folder under the installer's SHA-256) and the user is
+    // asked to close the application only once it is on disk; the install then finds the file and does not download again.
+
+    /// <summary>
+    /// Set while the installer is being downloaded ahead of the close prompt (the update holds its install turn; nothing is
+    /// closed or installed yet). The tray's card says so, with the download's progress. Cleared when the download ends; not
+    /// meaningful in a state file read back after a restart.
+    /// </summary>
+    public DateTimeOffset? PrefetchingSinceUtc { get; set; }
+
+    /// <summary>The <see cref="AvailableVersion"/> whose installer was downloaded ahead (see <see cref="PrefetchedInstallerPath"/>).</summary>
+    public string? PrefetchedVersion { get; set; }
+
+    /// <summary>
+    /// Where the installer downloaded ahead lies: winget's download folder for the package and version, under the installer's
+    /// SHA-256 as its name - the name winget looks for before it downloads. Only this file is ever deleted by the agent.
+    /// </summary>
+    public string? PrefetchedInstallerPath { get; set; }
+
+    /// <summary>When the installer was downloaded ahead; a download older than <c>PolicyEngine.PrefetchMaxAge</c> is not relied on.</summary>
+    public DateTimeOffset? PrefetchedAtUtc { get; set; }
+
+    /// <summary>
+    /// The <see cref="AvailableVersion"/> for which downloading ahead failed or does not apply (an MSIX package winget installs
+    /// by streaming, a package winget cannot show): that version is closed for and installed as before, with winget
+    /// downloading after the close, and the download is not tried again at every turn. A newer version tries again.
+    /// </summary>
+    public string? PrefetchSkippedVersion { get; set; }
+
     /// <summary>Set when the user chose "Dismiss" on a non-mandatory update; re-notified after the interval.</summary>
     public bool Dismissed { get; set; }
     /// <summary>

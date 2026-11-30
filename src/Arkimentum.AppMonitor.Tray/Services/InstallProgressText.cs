@@ -45,13 +45,35 @@ public static class InstallProgressText
     /// <summary>Beyond this many times the usual duration the estimate is dropped rather than look wrong.</summary>
     public const double ExpectedOverrunFactor = 3;
 
-    /// <summary>The status line and bar for one update; <see cref="InstallProgressView.Unknown"/> unless it is installing.</summary>
+    /// <summary>
+    /// The status line and bar for one update; <see cref="InstallProgressView.Unknown"/> unless it is installing or its installer
+    /// is being downloaded ahead of the close prompt (<see cref="PendingUpdate.PrefetchingSinceUtc"/>, see <see cref="Prefetching"/>).
+    /// </summary>
     public static InstallProgressView Format(PendingUpdate update, DateTimeOffset nowUtc, LocalInstallProgress? local = null)
     {
         if (local is not null)
             return Format(local.Phase, local.DownloadedBytes, local.DownloadTotalBytes, local.StartedUtc, update.ExpectedInstallSeconds, nowUtc);
+        if (IsPrefetching(update)) return Prefetching(update);
         if (update.State != UpdateState.Installing) return InstallProgressView.Unknown;
         return Format(update.InstallPhase, update.DownloadedBytes, update.DownloadTotalBytes, update.InstallStartedUtc, update.ExpectedInstallSeconds, nowUtc);
+    }
+
+    /// <summary>The installer of <paramref name="update"/> is being downloaded ahead of its close prompt (and it is not installing).</summary>
+    public static bool IsPrefetching(PendingUpdate update) =>
+        update.PrefetchingSinceUtc is not null && update.State is not (UpdateState.Installing or UpdateState.Installed);
+
+    /// <summary>
+    /// The card's line while the installer is downloaded ahead of the close prompt: the download as for an install
+    /// ("Downloading · 312 of 825 MB", "Verifying the download"; "Downloading" before winget has said more), and that the
+    /// user is asked to close the application once it is on disk. Pure.
+    /// </summary>
+    public static InstallProgressView Prefetching(PendingUpdate update)
+    {
+        var download = update.InstallPhase is InstallPhase.Downloading or InstallPhase.Verifying
+            ? Format(update.InstallPhase, update.DownloadedBytes, update.DownloadTotalBytes, update.PrefetchingSinceUtc, null, update.PrefetchingSinceUtc ?? DateTimeOffset.UtcNow)
+            : new InstallProgressView(Strings.InstallPhaseDownloading, null);
+        var app = string.IsNullOrWhiteSpace(update.DisplayName) ? update.AppId : update.DisplayName;
+        return download with { Status = $"{download.Status}{Strings.StatusSeparator}{Strings.PrefetchCloseLater(app)}" };
     }
 
     /// <summary>

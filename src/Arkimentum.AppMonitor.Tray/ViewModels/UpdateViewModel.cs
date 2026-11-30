@@ -180,7 +180,7 @@ public sealed class UpdateViewModel : ObservableObject
     private InstallProgressView _progress;
 
     /// <summary>The bar under the status line while the update installs; determinate only while a download visibly runs.</summary>
-    public bool ShowInstallProgress => _update.State == UpdateState.Installing || _localProgress is not null;
+    public bool ShowInstallProgress => _update.State == UpdateState.Installing || _localProgress is not null || InstallProgressText.IsPrefetching(_update);
 
     public bool IsProgressIndeterminate => _progress.IsIndeterminate;
 
@@ -220,6 +220,7 @@ public sealed class UpdateViewModel : ObservableObject
     /// </summary>
     public bool ShowInstall =>
         _localStatus is null
+        && !InstallProgressText.IsPrefetching(_update)
         && _update.State is not (UpdateState.Installing or UpdateState.Installed or UpdateState.WaitingForClose)
         && !(_update.State == UpdateState.Scheduled && _update.PrioritizedUtc is not null);
 

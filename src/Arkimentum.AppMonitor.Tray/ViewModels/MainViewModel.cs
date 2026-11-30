@@ -141,6 +141,14 @@ public sealed class MainViewModel : ObservableObject, IUpdateActions
         _round.Observe(_store.Updates);
 
         var inProgress = _store.UpdatesInProgress;
+        // An installer downloaded ahead of its close prompt: the application still runs, and the user is asked once it is on disk.
+        var prefetching = _store.Updates.FirstOrDefault(InstallProgressText.IsPrefetching);
+        if (inProgress.Count == 0 && prefetching is not null && _store.IsConnected)
+        {
+            ShowProgressBanner = true;
+            ProgressText = Strings.ProgressPrefetching(prefetching.DisplayName);
+            return;
+        }
         if (inProgress.Count == 0)
         {
             // A check shows the same banner as an install, so "Check now" visibly does something for the whole
@@ -154,6 +162,8 @@ public sealed class MainViewModel : ObservableObject, IUpdateActions
         var installing = _store.CurrentInstall;
         var head = installing is not null
             ? Strings.ProgressInstalling(installing.DisplayName)
+            : prefetching is not null
+                ? Strings.ProgressPrefetching(prefetching.DisplayName)
             : inProgress.Any(u => u.WaitingForInstallerSinceUtc is not null)
                 ? Strings.ProgressWaitingForInstaller
                 : inProgress.Any(u => u.State == UpdateState.WaitingForClose)

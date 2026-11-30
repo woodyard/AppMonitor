@@ -132,10 +132,13 @@ public sealed class InstallProgressFeed(TimeSpan? byteInterval = null)
         };
     }
 
-    /// <summary>Lays the running install's progress over a copy of its tracked update (only while it is installing).</summary>
+    /// <summary>
+    /// Lays the running install's progress over a copy of its tracked update (only while it is installing, or while its
+    /// installer is downloaded ahead of the close prompt, see <see cref="PendingUpdate.PrefetchingSinceUtc"/>).
+    /// </summary>
     public void Apply(PendingUpdate copy)
     {
-        if (copy.State != UpdateState.Installing || Latest(copy.Key) is not { } p) return;
+        if ((copy.State != UpdateState.Installing && copy.PrefetchingSinceUtc is null) || Latest(copy.Key) is not { } p) return;
         copy.InstallPhase = p.Phase;
         copy.DownloadedBytes = p.DownloadedBytes;
         copy.DownloadTotalBytes = p.DownloadTotalBytes;

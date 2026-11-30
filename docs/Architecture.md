@@ -412,6 +412,37 @@ is tried), the tray carries the flag back in `UserInstallResultMessage`, and the
 history entry, cloud event or "failed" toast. The check runs before every install, since winget's installer
 type is not known up front.
 
+**Download first, then ask.** When an application of the update is running at its turn and the turn would ask
+the user to close it (`TurnAction.PromptClose`) or close it itself (`CloseAndInstall`), the installer is
+downloaded first, while the application keeps running, and the user is asked only once it is on disk
+(`PolicyEngine.ShouldPrefetchAtTurn`). A turn that yields to the installs ahead downloads nothing yet, and a
+turn with nothing to close runs one `winget upgrade` as before. The turn in full: mislabeled-package check ->
+Windows Installer wait -> blocking check -> (download ahead -> Windows Installer wait again) -> blocking check
+-> prompt / close / install. The policy tick's own close prompt (an `AutoInstall` or mandatory update found
+blocked) goes to the turn instead while the installer is not on disk (`PolicyEngine.RoutesPromptToTurn`), and
+the turn then installs only an update that installs by itself once unblocked (`InstallsWhenUnblocked`), as the
+tick would. The mechanism is winget's own (`Workflows/DownloadFlow.cpp`): before every download, for install,
+upgrade and download alike, `CheckForExistingInstaller` looks in `<temp>\WinGet[\defaultState]\<id>.<version>`
+for a file named by the selected installer's SHA-256 and uses it when the hash matches ("Existing installer
+file hash matches. Will use existing installer." in winget's log). `WingetProvider.PrefetchInstallerAsync`
+runs `winget show` for the same selection as the install (first candidate id, the available version, source,
+`--scope machine` as SYSTEM / `--scope user` in the tray, and `--installer-type`/`--architecture`/`--locale`
+from `WingetExtraArgs`, never `--custom`/`--override`), skips MSIX and Store installers (winget streams those),
+runs `winget download --skip-dependencies` into a folder of its own, checks the hash, and moves the installer
+into winget's `<id>.<version>` folder (the one the download just wrote, `WingetPrefetch.ResolveTempFolder`)
+under its SHA-256. A machine-wide update is downloaded by the service, a per-user one by the user's tray
+(`RunUserPrefetchMessage`, acknowledged at once; an agent that does not acknowledge within 30 s is asked
+first, as before). Web-source updates are not downloaded ahead: `WebProvider.InstallAsync` downloads inside
+the install. While it downloads the update carries `PrefetchingSinceUtc` (the card: "Downloading · 312 of
+825 MB · you'll be asked to close Git when it's ready"; nothing is closed, the turn is held), then
+`PrefetchedVersion`/`PrefetchedInstallerPath`/`PrefetchedAtUtc`; the turn after "Close apps and update" or a
+forced close finds the file and downloads nothing. A download that the network refused is a network hold;
+any other failure (or an MSIX installer) sets `PrefetchSkippedVersion` and the turn asks first, as before.
+After the install the file is gone (winget renamed and removed it) or, when the upgrade selected another
+installer (it prefers the installed copy's type, which `download` does not know), deleted; a download whose
+update is superseded, installed, dropped or older than 7 days is deleted at the next scan. Only the agent's
+own hash-named file is ever deleted.
+
 **Shortest first.** The install lock is a turn gate (`InstallTurnGate`): when an install ends, the waiting
 one with the highest priority goes next - an update the user picked on its own first (the *Update* pill on
 its tray card, a toast's *Install now*, *Close apps and update*: `InstallNowMessage.Prioritize`, kept as

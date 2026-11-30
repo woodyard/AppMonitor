@@ -429,10 +429,12 @@ public sealed class UpdateCoordinator : IAsyncDisposable
             try
             {
                 CorrectMsixBundleVersions(outcomes);
+                var prefetchedBefore = PrefetchedInstallers();
                 summary = PolicyEngine.Merge(_state.Updates, outcomes, checkedKeys, now);
                 var pruned = PolicyEngine.PruneUnconfigured(_state.Updates, apps);
                 if (pruned > 0)
                     _logger.LogInformation("Dropped {Count} tracked update(s) of applications that are no longer configured, enabled or valid", pruned);
+                DeleteStalePrefetches(prefetchedBefore, now);
                 RecordPresence(apps, outcomes, now);
                 // History from before icons existed (or backfilled from the log) gets the icon this scan found for the app.
                 if (InstallHistory.FillIconPaths(_state.InstallHistory, outcomes
@@ -694,6 +696,15 @@ public sealed class UpdateCoordinator : IAsyncDisposable
                         if (PolicyEngine.IsReadyToInstall(u, now, blocking.Count > 0)) readyInstallQueued = true;
                         break;
                     case PolicyActionKind.PromptClose:
+                        // The installer is not on disk yet: the install turn downloads it first, while the application keeps
+                        // running, and asks only then (PolicyEngine.ShouldPrefetchAtTurn). Not counted as ready: it only asks.
+                        if (PolicyEngine.RoutesPromptToTurn(action, u, PrefetchReady(u, now)) && CanPrefetchFor(u))
+                        {
+                            _logger.LogDebug("Policy: {App} ({Context}) goes to its install turn to download the installer before asking to close {Processes}",
+                                u.DisplayName, u.Context, string.Join(", ", blocking));
+                            toInstall.Add(u);
+                            break;
+                        }
                         prompts.Add((u, action, blocking, details));
                         break;
                     case PolicyActionKind.Notify:
@@ -784,6 +795,9 @@ public sealed class UpdateCoordinator : IAsyncDisposable
     /// </summary>
     private bool AnotherInstallReady(string? exceptKey, DateTimeOffset now)
     {
+        // An installer being downloaded ahead of its close prompt holds the install turn and asks as soon as it is on disk:
+        // another prompt now would only have its user close an application and then wait for that download.
+        if (_prefetching.Keys.Any(k => !string.Equals(k, exceptKey, StringComparison.OrdinalIgnoreCase))) return true;
         List<string> keys;
         lock (_installsInFlight) keys = _installsInFlight.Where(k => !string.Equals(k, exceptKey, StringComparison.OrdinalIgnoreCase)).ToList();
         foreach (var k in keys)
@@ -967,6 +981,40 @@ public sealed class UpdateCoordinator : IAsyncDisposable
                 }
             }
 
+            // An application of the update is running and the turn would ask the user to close it (or close it): the installer
+            // is downloaded first, while the application keeps running, and the user is asked only once it is on disk - as
+            // close to the install as possible. The install then finds the file in winget's download folder and does not
+            // download again. A turn that yields to the installs ahead downloads nothing yet; it does so when it would ask.
+            var sessionId = u.Context == InstallContext.User ? SessionFor(u.UserSid) : null;
+            var runningNow = ProcessHelper.GetRunningDetails(u.ProcessNames, sessionId);
+            if (runningNow.Count > 0)
+            {
+                var wouldDo = PolicyEngine.DecideAtTurn(u, now, true, AnotherInstallReady(key, now));
+                if (PolicyEngine.ShouldPrefetchAtTurn(u, wouldDo, true, PrefetchReady(u, now)) && CanPrefetchFor(u))
+                {
+                    if (!await PrefetchAtTurnAsync(u, policy, settings, runningNow, ct).ConfigureAwait(false)) return;
+                    // The download may have taken minutes: a scan, a deferral or a removal may have come in meanwhile, and
+                    // another installation may have taken Windows Installer since.
+                    u = Get(key);
+                    if (u is null || u.State is UpdateState.Installing or UpdateState.Installed) return;
+                    now = DateTimeOffset.UtcNow;
+                    if (u.IsDeferred(now))
+                    {
+                        _logger.LogInformation("{App}: deferred while its installer was downloaded; not asking or installing now (the download is kept)", u.DisplayName);
+                        return;
+                    }
+                    var afterDownload = await WaitForWindowsInstallerAsync(u, ct).ConfigureAwait(false);
+                    if (!afterDownload.Free) return;
+                    if (afterDownload.WasBusy)
+                    {
+                        u = Get(key);
+                        if (u is null || u.State is UpdateState.Installing or UpdateState.Installed) return;
+                        now = DateTimeOffset.UtcNow;
+                        if (u.IsDeferred(now)) return;
+                    }
+                }
+            }
+
             // The waits are over and the install begins: from here until its result is recorded the agent does not replace
             // itself - unless it already began to, possibly during those waits, and then this update stays queued instead.
             if (!_runningInstallers.TryBegin(key, u.DisplayName, AgentReplacementUnderway, out var replacement))
@@ -979,10 +1027,17 @@ public sealed class UpdateCoordinator : IAsyncDisposable
             // looks across every interactive session (sessionId is null), which is why a pwsh running elevated or under
             // another user used to land here again and again: no tray agent can close either, so the prompt came
             // straight back. Session 0 never counts (ProcessHelper.IsBlocking).
-            var sessionId = u.Context == InstallContext.User ? SessionFor(u.UserSid) : null;
             var details = ProcessHelper.GetRunningDetails(u.ProcessNames, sessionId);
             var blocking = details.Select(d => d.ProcessName).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-            switch (PolicyEngine.DecideAtTurn(u, now, blocking.Count > 0, blocking.Count > 0 && AnotherInstallReady(key, now)))
+            var turnAction = PolicyEngine.DecideAtTurn(u, now, blocking.Count > 0, blocking.Count > 0 && AnotherInstallReady(key, now));
+            // A close prompt the tick sent here to download first (PolicyEngine.RoutesPromptToTurn) for an update that does not
+            // install by itself: its application was closed meanwhile, and the tick decides what follows, as it always has.
+            if (turnAction == TurnAction.Install && !PolicyEngine.InstallsWhenUnblocked(u, now))
+            {
+                _logger.LogInformation("{App}: nothing of it runs any more and it does not install by itself; not installing now", u.DisplayName);
+                return;
+            }
+            switch (turnAction)
             {
                 case TurnAction.Yield:
                     // Stays queued (or available); the tick queues it again, and it asks once nothing is ahead of it.
@@ -1073,6 +1128,10 @@ public sealed class UpdateCoordinator : IAsyncDisposable
             }
         }
         finally { turn.Dispose(); }
+
+        // An installer downloaded ahead has done its part: winget took it (and renamed it, and removes it after a successful
+        // install), or it selected another installer and the file is left over. Either way it is not ours to keep.
+        await ReleasePrefetchAfterInstallAsync(key, result, ct).ConfigureAwait(false);
 
         // A partial upgrade (above the version before, below the target) is a success for the version it reached; the update
         // for the target stays pending. Only when the versions bear the provider's word out.
@@ -1326,6 +1385,272 @@ public sealed class UpdateCoordinator : IAsyncDisposable
     }
 
     // =====================================================================================================================
+    // Downloading the installer ahead of the close prompt
+    // =====================================================================================================================
+
+    /// <summary>The updates whose installer is being downloaded ahead right now (they hold the install turn).</summary>
+    private readonly ConcurrentDictionary<string, byte> _prefetching = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>A download a tray agent was asked for (<see cref="RunUserPrefetchMessage"/>): its acknowledgement, then its result.</summary>
+    private sealed class UserPrefetchWait(string connectionId, string key)
+    {
+        public string ConnectionId { get; } = connectionId;
+        public string Key { get; } = key;
+        public TaskCompletionSource<bool> Acknowledged { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<InstallerPrefetchResult?> Result { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    /// <summary>Downloads asked of tray agents, by the request's message id.</summary>
+    private readonly ConcurrentDictionary<string, UserPrefetchWait> _pendingUserPrefetches = new();
+
+    /// <summary>Tray connections that did not acknowledge a download request (an agent older than this service): they are asked first, as before.</summary>
+    private readonly ConcurrentDictionary<string, byte> _prefetchUnsupported = new();
+
+    /// <summary>How long the service waits for a tray agent to acknowledge a download request before it asks the user first instead.</summary>
+    private static readonly TimeSpan UserPrefetchAckTimeout = TimeSpan.FromSeconds(30);
+
+    /// <summary>The update carries a usable installer downloaded ahead (<see cref="PolicyEngine.HasUsablePrefetch"/>), and the file is still there.</summary>
+    private static bool PrefetchReady(PendingUpdate u, DateTimeOffset now) =>
+        PolicyEngine.HasUsablePrefetch(u, now) && File.Exists(u.PrefetchedInstallerPath);
+
+    /// <summary>
+    /// Whether the installer of <paramref name="u"/> can be downloaded ahead now: by the service itself for a machine-wide
+    /// update, by the user's tray agent for a per-user one - when one is connected that has not shown it ignores the request.
+    /// </summary>
+    private bool CanPrefetchFor(PendingUpdate u) =>
+        u.Context == InstallContext.System
+        || (ClientFor(u.UserSid) is { } client && !_prefetchUnsupported.ContainsKey(client.ConnectionId));
+
+    /// <summary>An installer downloaded ahead that a tracked update points at, with whose winget folder it lies in.</summary>
+    private readonly record struct PrefetchedInstaller(string Key, string Path, InstallContext Context, string? UserSid);
+
+    /// <summary>The installers downloaded ahead that the tracked updates point at.</summary>
+    private List<PrefetchedInstaller> PrefetchedInstallers() =>
+        _state.Updates.Values.Where(u => !string.IsNullOrWhiteSpace(u.PrefetchedInstallerPath))
+            .Select(u => new PrefetchedInstaller(u.Key, u.PrefetchedInstallerPath!, u.Context, u.UserSid)).ToList();
+
+    /// <summary>
+    /// Gets rid of an installer downloaded ahead that is no longer wanted, and says what happened for the log. SYSTEM's own
+    /// (a machine-wide update's) the service deletes itself, and only in SYSTEM's winget temp folders. A per-user one lies in
+    /// the user's profile, where the service - LocalSystem - never deletes anything a user could have pointed elsewhere: the
+    /// user's tray agent is asked to (<see cref="DiscardUserPrefetchMessage"/>), and deletes only under its own winget folder.
+    /// </summary>
+    private string DiscardPrefetchedInstaller(string key, InstallContext context, string? userSid, string path)
+    {
+        if (context == InstallContext.System)
+        {
+            if (!WingetPrefetch.IsOwnInstallerPath(path, InstallProgressTracker.DefaultWingetTempRoots())) return "left alone (not in SYSTEM's winget folder):";
+            return WingetPrefetch.DeleteInstaller(path) ? "deleted" : "already gone:";
+        }
+        if (!File.Exists(path)) return "already gone:";
+        if (ClientFor(userSid) is not { } client) return "left in the user's winget folder (no tray agent connected):";
+        _ = _pipe.SendAsync(client, new DiscardUserPrefetchMessage { UpdateKey = key, Path = path });
+        return "asked the user's tray agent to delete";
+    }
+
+    /// <summary>
+    /// Gets rid of the installers downloaded ahead that a change to the tracked updates left without use
+    /// (<see cref="PolicyEngine.StalePrefetches"/>: the update is gone, installed, superseded by a newer version, or the
+    /// download grew too old; see <see cref="DiscardPrefetchedInstaller"/>) and forgets them on the update. Called under the
+    /// policy lock; the caller saves.
+    /// </summary>
+    private void DeleteStalePrefetches(IReadOnlyList<PrefetchedInstaller> before, DateTimeOffset now)
+    {
+        if (before.Count == 0) return;
+        var stale = PolicyEngine.StalePrefetches(before.Select(p => (p.Key, p.Path)), _state.Updates, now);
+        foreach (var (key, path) in stale)
+        {
+            var owner = before.First(p => string.Equals(p.Key, key, StringComparison.OrdinalIgnoreCase) && string.Equals(p.Path, path, StringComparison.OrdinalIgnoreCase));
+            var action = DiscardPrefetchedInstaller(key, owner.Context, owner.UserSid, path);
+            if (_state.Updates.TryGetValue(key, out var u) && string.Equals(u.PrefetchedInstallerPath, path, StringComparison.OrdinalIgnoreCase))
+                PolicyEngine.ClearPrefetch(u);
+            _logger.LogInformation("{Key}: the installer downloaded ahead is no longer needed (installed, superseded by a newer version, dropped, or too old); {Action} {Path}",
+                key, action, path);
+        }
+    }
+
+    /// <summary>
+    /// After an install attempt: the installer downloaded ahead is forgotten. When it is still there under the agent's name,
+    /// winget did not take it - its upgrade selected another installer (one of the installed copy's type) or another version -
+    /// and downloaded for itself; it is discarded (<see cref="DiscardPrefetchedInstaller"/>). Gone means winget found it,
+    /// renamed it and (after a successful install) removed it. An attempt refused before it could install (Windows Installer
+    /// busy, the network gone) keeps it for the next one.
+    /// </summary>
+    private async Task ReleasePrefetchAfterInstallAsync(string key, InstallResult result, CancellationToken ct)
+    {
+        if (Get(key) is not { PrefetchedInstallerPath: { } path } u) return;
+        var stillThere = File.Exists(path);
+        if (!result.Success && (result.InstallerBusy || result.NetworkUnavailable) && stillThere)
+        {
+            _logger.LogDebug("{App}: keeping the installer downloaded ahead for the next attempt: {Path}", u.DisplayName, path);
+            return;
+        }
+        if (stillThere)
+            _logger.LogInformation("{App}: winget did not use the installer downloaded ahead: it selected another installer or version and downloaded for itself; {Action} {Path}",
+                u.DisplayName, DiscardPrefetchedInstaller(key, u.Context, u.UserSid, path), path);
+        else
+            _logger.LogInformation("{App}: winget used the installer downloaded ahead (it is no longer at {Path})", u.DisplayName, path);
+        await MutateAsync(key, PolicyEngine.ClearPrefetch, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Downloads the installer of <paramref name="u"/> ahead of its close prompt, at its install turn: by the service itself
+    /// (<see cref="WingetProvider.PrefetchInstallerAsync"/> as SYSTEM) for a machine-wide update, by the user's tray agent for
+    /// a per-user one. The card says "Downloading … you'll be asked to close it when it's ready"
+    /// (<see cref="PendingUpdate.PrefetchingSinceUtc"/>), with the download's progress. Nothing is closed and nothing is
+    /// installed here, and a failed download never prompts or closes anything by itself: the network gone is a network hold
+    /// (<see cref="PolicyEngine.MarkNetworkUnavailable"/>; false is returned and the turn ends); winget's own failure (or an
+    /// installer winget does not download first, MSIX) is remembered for the version (<see cref="PolicyEngine.MarkPrefetchSkipped"/>);
+    /// a tray agent that could not be reached is not. Either way the turn goes on as before: it asks, and winget downloads
+    /// after the close. True when the turn goes on.
+    /// </summary>
+    private async Task<bool> PrefetchAtTurnAsync(PendingUpdate u, AppPolicy policy, AgentSettings settings, IReadOnlyList<BlockingProcessInfo> running, CancellationToken ct)
+    {
+        var key = u.PendingKey();
+        var version = u.AvailableVersion;
+        var stale = u.PrefetchedInstallerPath;
+        _logger.LogInformation("{App}: {Processes} running; downloading the {Version} installer first ({Context}), the user is asked to close it once it is on disk",
+            u.DisplayName, BlockingProcessInfo.Describe(running), version, u.Context == InstallContext.User ? $"in the session of {u.UserSid}" : "as SYSTEM");
+        // A download of this update that is gone or no longer usable (another version, too old) is not kept next to the new one.
+        if (stale is not null)
+            _logger.LogInformation("{App}: the earlier installer downloaded ahead is not usable any more; {Action} {Path}", u.DisplayName,
+                DiscardPrefetchedInstaller(key, u.Context, u.UserSid, stale), stale);
+
+        _prefetching[key] = 0;
+        _progress.Begin(key);
+        var sw = Stopwatch.StartNew();
+        InstallerPrefetchResult result;
+        var transport = false;
+        var finished = false;
+        try
+        {
+            await MutateAsync(key, x => { PolicyEngine.ClearPrefetch(x); x.PrefetchingSinceUtc = DateTimeOffset.UtcNow; }, ct).ConfigureAwait(false);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromMinutes(Math.Max(1, settings.InstallTimeoutMinutes) + 5));
+            try
+            {
+                if (u.Context == InstallContext.System)
+                {
+                    // SYSTEM's winget downloads the way WingetDownloader says (a no-op once applied), as it will at the install.
+                    if (_wingetDownloader is not null)
+                        await _wingetDownloader.EnsureAppliedAsync(settings, ct).ConfigureAwait(false);
+                    var options = ProviderOptions.From(settings);
+                    var provider = new WingetProvider(_loggerFactory.CreateLogger<WingetProvider>(), options) { WingetPathOverride = options.WingetPath };
+                    using var tracker = CreateProgressTracker(key, u, options);
+                    var progress = new LineProgress(line => { _logger.LogDebug("[{App}] {Line}", u.DisplayName, line); tracker.Report(line); });
+                    result = await provider.PrefetchInstallerAsync(policy, u, ExecutionContextInfo.System, progress, timeout.Token).ConfigureAwait(false);
+                }
+                else
+                {
+                    (result, transport) = await RequestUserPrefetchAsync(u, settings, timeout.Token).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                result = InstallerPrefetchResult.Fail($"The download took longer than {Math.Max(1, settings.InstallTimeoutMinutes) + 5} minutes.");
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning(ex, "{App}: downloading the installer ahead failed", u.DisplayName);
+                result = InstallerPrefetchResult.Fail(ex.Message);
+            }
+            finished = true;
+        }
+        finally
+        {
+            _prefetching.TryRemove(key, out _);
+            _progress.End(key);
+            // Stopped midway (the service stops, the agent replaces itself): the card must not keep saying "Downloading".
+            if (!finished)
+            {
+                try { await MutateAsync(key, x => x.PrefetchingSinceUtc = null, CancellationToken.None).ConfigureAwait(false); }
+                catch (Exception ex) { _logger.LogDebug(ex, "{App}: could not clear the download state", u.DisplayName); }
+            }
+        }
+
+        var at = DateTimeOffset.UtcNow;
+        var latest = Get(key);
+        if (result.Success && result.FilePath is { } path)
+        {
+            // A scan may have brought a newer version meanwhile: this download is of no use for it.
+            if (latest is null || !string.Equals(latest.AvailableVersion, version, StringComparison.OrdinalIgnoreCase))
+            {
+                _logger.LogInformation("{App}: the {Version} installer was downloaded, but the update {Now} meanwhile; {Action} {Path}", u.DisplayName, version,
+                    latest is null ? "was dropped" : $"offers {latest.AvailableVersion}", DiscardPrefetchedInstaller(key, u.Context, u.UserSid, path), path);
+                if (latest is not null) await MutateAsync(key, x => x.PrefetchingSinceUtc = null, ct).ConfigureAwait(false);
+                return latest is not null;
+            }
+            _logger.LogInformation("{App}: the {Version} installer is on disk after {Duration} ({Type}, {Size}): {Path}; asking for the application to be closed now",
+                u.DisplayName, version, InstallHistory.FormatDuration(sw.Elapsed), result.InstallerType ?? "type unknown",
+                result.Bytes is { } b ? InstallProgressFeed.FormatBytes(b) : "size unknown", path);
+            await MutateAsync(key, x => PolicyEngine.MarkPrefetched(x, version!, path, at), ct).ConfigureAwait(false);
+            return true;
+        }
+
+        if (result.NetworkUnavailable && latest is not null && PolicyEngine.HoldsForNetwork(latest, at))
+        {
+            // As for an install the network refused: nothing about the update, not a failure; asked again in NetworkRetryDelay.
+            var reason = result.Message ?? "The network was unavailable, so the installer could not be downloaded.";
+            _logger.LogWarning("{App}: the installer could not be downloaded ahead of the close prompt after {Duration}; nothing was closed, trying again in about {Retry} min (not counted as a failure): {Message}",
+                u.DisplayName, InstallHistory.FormatDuration(sw.Elapsed), (int)PolicyEngine.NetworkRetryDelay.TotalMinutes, reason);
+            await MutateAsync(key, x => { x.PrefetchingSinceUtc = null; PolicyEngine.MarkNetworkUnavailable(x, reason, at); }, ct).ConfigureAwait(false);
+            return false;
+        }
+
+        if (transport)
+        {
+            // The tray agent could not be asked (gone, or too old to answer): nothing about the package, so not remembered.
+            _logger.LogInformation("{App}: the installer could not be downloaded ahead in the user's session ({Reason}); asking for the application to be closed first, winget downloads after that",
+                u.DisplayName, result.Message);
+            if (latest is not null) await MutateAsync(key, x => x.PrefetchingSinceUtc = null, ct).ConfigureAwait(false);
+            return latest is not null;
+        }
+        if (result.NotApplicable)
+            _logger.LogInformation("{App}: the installer is not downloaded ahead ({Reason}); asking for the application to be closed first, winget downloads after that",
+                u.DisplayName, result.Message);
+        else
+            _logger.LogWarning("{App}: downloading the installer ahead failed after {Duration} ({Reason}); asking for the application to be closed first, as before - winget downloads after that. Not tried ahead again for {Version}",
+                u.DisplayName, InstallHistory.FormatDuration(sw.Elapsed), result.Message, version);
+        if (latest is not null) await MutateAsync(key, x => PolicyEngine.MarkPrefetchSkipped(x, version), ct).ConfigureAwait(false);
+        return latest is not null;
+    }
+
+    /// <summary>
+    /// Asks the tray agent of the update's user to download the installer ahead in its session (<see cref="RunUserPrefetchMessage"/>):
+    /// first its acknowledgement (at most <see cref="UserPrefetchAckTimeout"/>; an older agent never gives one, and is then not
+    /// asked again on that connection), then its result. <c>Transport</c> is true when the agent could not be asked or did not
+    /// answer (none connected, no acknowledgement, disconnected): that says nothing about the package. Never throws for a
+    /// missing or vanished agent.
+    /// </summary>
+    private async Task<(InstallerPrefetchResult Result, bool Transport)> RequestUserPrefetchAsync(PendingUpdate u, AgentSettings settings, CancellationToken ct)
+    {
+        var client = ClientFor(u.UserSid);
+        if (client is null) return (InstallerPrefetchResult.Skip("no tray agent is connected for the user"), true);
+        var message = new RunUserPrefetchMessage { Update = u.Clone(), TimeoutMinutes = settings.InstallTimeoutMinutes };
+        var wait = new UserPrefetchWait(client.ConnectionId, u.PendingKey());
+        _pendingUserPrefetches[message.MessageId] = wait;
+        try
+        {
+            if (!await _pipe.SendAsync(client, message, ct).ConfigureAwait(false))
+                return (InstallerPrefetchResult.Fail("Could not reach the tray agent"), true);
+            await Task.WhenAny(wait.Acknowledged.Task, wait.Result.Task, Task.Delay(UserPrefetchAckTimeout, ct)).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            if (!wait.Acknowledged.Task.IsCompleted && !wait.Result.Task.IsCompleted)
+            {
+                _prefetchUnsupported[client.ConnectionId] = 0;
+                _logger.LogInformation("{Client} did not acknowledge the download of {App}'s installer within {Seconds:F0} s (an agent older than the service?); its users are asked first, as before",
+                    client, u.DisplayName, UserPrefetchAckTimeout.TotalSeconds);
+                return (InstallerPrefetchResult.Skip("the tray agent does not download installers ahead"), true);
+            }
+            var answer = await wait.Result.Task.WaitAsync(ct).ConfigureAwait(false);
+            return answer is null
+                ? (InstallerPrefetchResult.Fail("The tray agent disconnected during the download"), true)
+                : (answer, false);
+        }
+        finally { _pendingUserPrefetches.TryRemove(message.MessageId, out _); }
+    }
+
+    // =====================================================================================================================
     // Install progress
     // =====================================================================================================================
 
@@ -1350,7 +1675,8 @@ public sealed class UpdateCoordinator : IAsyncDisposable
     {
         try
         {
-            if (Get(key) is not { State: UpdateState.Installing }) return;
+            // An install, or the download of its installer ahead of the close prompt.
+            if (Get(key) is not { } tracked || (tracked.State != UpdateState.Installing && tracked.PrefetchingSinceUtc is null)) return;
             var (broadcast, step) = _progress.Offer(key, progress, DateTimeOffset.UtcNow);
             if (step is not null) _logger.LogInformation("{App}: {Step}", displayName, step);
             if (broadcast) _ = BroadcastProgressAsync();
@@ -1471,6 +1797,12 @@ public sealed class UpdateCoordinator : IAsyncDisposable
             kv.Value.Tcs.TrySetResult(InstallResult.Fail("The tray agent disconnected during the install"));
         foreach (var kv in _pendingCloses.Where(kv => kv.Value.ConnectionId == conn.ConnectionId))
             kv.Value.Tcs.TrySetResult(new ProcessesClosedMessage { UpdateKey = string.Empty });
+        foreach (var kv in _pendingUserPrefetches.Where(kv => kv.Value.ConnectionId == conn.ConnectionId))
+        {
+            kv.Value.Acknowledged.TrySetResult(false);
+            kv.Value.Result.TrySetResult(null);
+        }
+        _prefetchUnsupported.TryRemove(conn.ConnectionId, out _);
         return Task.CompletedTask;
     }
 
@@ -1552,14 +1884,31 @@ public sealed class UpdateCoordinator : IAsyncDisposable
                 _logger.LogDebug("[{Key}] {Status}", m.UpdateKey, m.Status);
                 // Phase and bytes (trays after 1.1.41; older ones send only the status line): only for the install the
                 // service is waiting on from this very connection.
-                if (m.Phase is { } phase && Enum.IsDefined(phase) && _pendingUserInstalls.TryGetValue(m.UpdateKey, out var installing)
-                    && installing.ConnectionId == conn.ConnectionId && Get(m.UpdateKey) is { } target)
+                // The same for the download of its installer ahead of the close prompt (RunUserPrefetchMessage).
+                if (m.Phase is { } phase && Enum.IsDefined(phase)
+                    && ((_pendingUserInstalls.TryGetValue(m.UpdateKey, out var installing) && installing.ConnectionId == conn.ConnectionId)
+                        || _pendingUserPrefetches.Values.Any(w => w.ConnectionId == conn.ConnectionId && string.Equals(w.Key, m.UpdateKey, StringComparison.OrdinalIgnoreCase)))
+                    && Get(m.UpdateKey) is { } target)
                     PublishProgress(m.UpdateKey, target.DisplayName, new InstallProgress(phase,
                         m.DownloadedBytes is >= 0 ? m.DownloadedBytes : null, m.DownloadTotalBytes is > 0 ? m.DownloadTotalBytes : null));
                 break;
 
             case RequestSystemInstallMessage m:
                 await HandleSystemInstallRequestAsync(conn, m, ct).ConfigureAwait(false);
+                break;
+
+            case AckMessage ack when ack.InReplyTo is not null && _pendingUserPrefetches.TryGetValue(ack.InReplyTo, out var asked) && asked.ConnectionId == conn.ConnectionId:
+                asked.Acknowledged.TrySetResult(ack.Ok);
+                if (!ack.Ok) asked.Result.TrySetResult(InstallerPrefetchResult.Skip(ack.Message ?? "the tray agent declined the download"));
+                break;
+
+            case UserPrefetchResultMessage m:
+                if (m.InReplyTo is not null && _pendingUserPrefetches.TryGetValue(m.InReplyTo, out var downloaded) && downloaded.ConnectionId == conn.ConnectionId)
+                {
+                    downloaded.Acknowledged.TrySetResult(true);
+                    downloaded.Result.TrySetResult(m.Result);
+                }
+                else _logger.LogDebug("Ignoring a late or unexpected download result for {Key} from {Client}", m.UpdateKey, conn);
                 break;
 
             case UserInstallResultMessage m:
@@ -1942,7 +2291,12 @@ public sealed class UpdateCoordinator : IAsyncDisposable
         await _policyLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            if (_state.Updates.Remove(key)) _store.Save(_settings.Current, _state);
+            var prefetchedBefore = PrefetchedInstallers();
+            if (_state.Updates.Remove(key))
+            {
+                DeleteStalePrefetches(prefetchedBefore, DateTimeOffset.UtcNow);
+                _store.Save(_settings.Current, _state);
+            }
         }
         finally { _policyLock.Release(); }
         await BroadcastStateAsync(ct).ConfigureAwait(false);

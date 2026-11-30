@@ -421,6 +421,41 @@ about 30 min (not counted as a failure)*). *Update* tries at once. Only connecti
 progress); a certificate error or an HTTP 404 stays a plain failure. A network that stays away is reported
 after all: at the 7th refusal in a row, once the first one is a day old, the attempt is a normal failure.
 
+### "Downloading … you'll be asked to close … when it's ready" (the installer is downloaded before the prompt)
+
+From the release after 1.1.58, when an application of a winget update is running at its install turn, the
+installer is downloaded first and the user is asked to close the application only once it is on disk; the
+install then reuses the file. The sequence in the service log (machine-wide; a per-user update says *in the
+session of S-1-5-…*, and the tray log has *Downloading the installer of … ahead of its install* and
+*Download ahead of …: success=True*):
+
+1. *Git: git-bash (pid 1234, session 1, …) running; downloading the 2.56.1 installer first (as SYSTEM), the
+   user is asked to close it once it is on disk*
+2. *git: downloading the installer of 'Git.Git' 2.56.1 ahead of the install (inno, System scope) using …*, then
+   the progress steps (*Git: downloading (70 MB)*, *verifying the download*)
+3. *git: the installer of 'Git.Git' 2.56.1 (… bytes) is ready in C:\Windows\SystemTemp\WinGet\defaultState\Git.Git.2.56.1\<sha256> …*
+   and *Git: the 2.56.1 installer is on disk after 41 s (inno, 70 MB): …; asking for the application to be closed now*
+4. *Git: waiting for the user to close …* (the prompt), and after *Close apps and update* the usual
+   *Installing Git 2.55.0 -> 2.56.1* - its winget output has *Successfully verified installer hash* without a
+   *Downloading https://…* line, and winget's own log (SYSTEM's: `C:\Windows\SystemTemp\WinGet\defaultState\`…
+   or the `DiagOutputDir` of the user's App Installer package) has *Found existing installer file at '…'.
+   Verifying file hash.* and *Existing installer file hash matches. Will use existing installer.*
+5. After the install: *Git: winget used the installer downloaded ahead (it is no longer at …)*. The other
+   answer, *winget did not use the installer downloaded ahead (…): it selected another installer or version and
+   downloaded for itself; deleted it*, means `winget upgrade` chose another installer than `winget download`
+   (it prefers one of the installed copy's type) - harmless, the download simply happened twice; an
+   `--installer-type` in the application's `WingetExtraArgs` pins it for both.
+
+Not downloaded ahead, and asked first as before: web-source updates, MSIX and Store installers (*the
+installer is not downloaded ahead (winget installs the 'msix' installer … without downloading it first)*),
+a version winget cut short in its listing, and a version whose download ahead failed once (*downloading the
+installer ahead failed …; asking for the application to be closed first, as before … Not tried ahead again for
+2.56.1*; a newer version tries again). A network refusal during the download is a network hold (below):
+nothing is closed. A tray agent older than the service never acknowledges the request (*did not acknowledge
+the download of …'s installer within 30 s*); its user is asked first. A download whose update is superseded,
+installed, dropped or older than 7 days is deleted at the next scan (*the installer downloaded ahead is no
+longer needed …*). Only the agent's own SHA-256-named file in winget's folder is ever deleted.
+
 ### "The installer found its files in use" (Git: "The following process(es) use Git for Windows")
 
 Some installers refuse to run while processes use their files and, with their message box suppressed,

@@ -45,23 +45,40 @@ public static class ProcessHelper
         return processSessionId != 0;
     }
 
-    /// <summary>Returns the configured process names that are currently running (optionally only in <paramref name="sessionId"/>; see <see cref="IsBlocking"/>).</summary>
+    /// <summary>
+    /// Whether a running process counts as blocking: its session is the one asked for, or any interactive one (see the
+    /// overload above), and it matches <paramref name="wanted"/> - by name, or for an entry that is a full executable path
+    /// (see <see cref="ProcessSelector"/>) by its image path, read only when the name already fits.
+    /// </summary>
+    internal static bool IsBlocking(Process p, ProcessSelector wanted, int? sessionId)
+    {
+        var session = p.SessionId;
+        if (sessionId is { } s ? session != s : session == 0) return false;
+        return wanted.Matches(p.ProcessName, () => QueryImagePath(p.Id)) is not null;
+    }
+
+    /// <summary>
+    /// Returns the configured entries that match a running process (optionally only in <paramref name="sessionId"/>; see
+    /// <see cref="IsBlocking(string, int, HashSet{string}, int?)"/>): a plain name normalized ("pwsh"), a path entry as given
+    /// (see <see cref="ProcessSelector"/>), so passing the result on to <see cref="CloseAsync"/> closes exactly those.
+    /// </summary>
     public static IReadOnlyList<string> GetRunning(IEnumerable<string> processNames, int? sessionId = null)
     {
-        var wanted = new HashSet<string>(processNames.Select(Normalize), StringComparer.OrdinalIgnoreCase);
-        if (wanted.Count == 0) return [];
+        var wanted = new ProcessSelector(processNames);
+        if (wanted.IsEmpty) return [];
         var found = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var p in Process.GetProcesses())
         {
             try
             {
-                if (!IsBlocking(p.ProcessName, p.SessionId, wanted, sessionId)) continue;
-                found.Add(p.ProcessName);
+                var session = p.SessionId;
+                if (sessionId is { } s ? session != s : session == 0) continue;
+                if (wanted.Matches(p.ProcessName, () => QueryImagePath(p.Id)) is { } entry) found.Add(entry);
             }
             catch { }
             finally { p.Dispose(); }
         }
-        return wanted.Where(found.Contains).ToList();
+        return wanted.Entries.Where(found.Contains).ToList();
     }
 
     /// <summary>
@@ -69,16 +86,18 @@ public static class ProcessHelper
     /// The owner and the elevation flag are only readable when the caller may open the process token - SYSTEM can
     /// read every process, a medium-integrity tray agent cannot read an elevated one - so both are optional.
     /// </summary>
-    public static IReadOnlyList<BlockingProcessInfo> GetRunningDetails(IEnumerable<string> processNames, int? sessionId = null)
+    public static IReadOnlyList<BlockingProcessInfo> GetRunningDetails(IEnumerable<string> processNames, int? sessionId = null) =>
+        GetRunningDetails(new ProcessSelector(processNames), sessionId);
+
+    private static IReadOnlyList<BlockingProcessInfo> GetRunningDetails(ProcessSelector wanted, int? sessionId)
     {
-        var wanted = new HashSet<string>(processNames.Select(Normalize), StringComparer.OrdinalIgnoreCase);
-        if (wanted.Count == 0) return [];
+        if (wanted.IsEmpty) return [];
         var result = new List<BlockingProcessInfo>();
         foreach (var p in Process.GetProcesses())
         {
             try
             {
-                if (!IsBlocking(p.ProcessName, p.SessionId, wanted, sessionId)) continue;
+                if (!IsBlocking(p, wanted, sessionId)) continue;
                 result.Add(Inspect(p));
             }
             catch { }
@@ -93,8 +112,7 @@ public static class ProcessHelper
     /// </summary>
     public static async Task<IReadOnlyList<string>> CloseAsync(IEnumerable<string> processNames, int? sessionId, TimeSpan gracefulWait, bool force, CancellationToken ct)
     {
-        var wanted = new HashSet<string>(processNames.Select(Normalize), StringComparer.OrdinalIgnoreCase);
-        var targets = Collect(wanted, sessionId);
+        var targets = Collect(new ProcessSelector(processNames), sessionId);
 
         try
         {
@@ -133,11 +151,11 @@ public static class ProcessHelper
     /// </summary>
     public static async Task<KillOutcome> KillAsync(IEnumerable<string> processNames, int? sessionId, TimeSpan settleWait, CancellationToken ct)
     {
-        var wanted = new HashSet<string>(processNames.Select(Normalize), StringComparer.OrdinalIgnoreCase);
+        var wanted = new ProcessSelector(processNames);
         var killed = new List<BlockingProcessInfo>();
         var survivors = new List<BlockingProcessInfo>();
         var restarted = new List<BlockingProcessInfo>();
-        if (wanted.Count == 0) return new KillOutcome(killed, survivors, restarted);
+        if (wanted.IsEmpty) return new KillOutcome(killed, survivors, restarted);
 
         var targets = Collect(wanted, sessionId);
         // Every pid we saw before the kill; anything outside this set afterwards is a NEW instance, not a survivor.
@@ -213,15 +231,15 @@ public static class ProcessHelper
     }
 
     /// <summary>Opens every live process whose name matches, optionally narrowed to one session. The caller disposes them.</summary>
-    private static List<Process> Collect(HashSet<string> wanted, int? sessionId)
+    private static List<Process> Collect(ProcessSelector wanted, int? sessionId)
     {
         var targets = new List<Process>();
-        if (wanted.Count == 0) return targets;
+        if (wanted.IsEmpty) return targets;
         foreach (var p in Process.GetProcesses())
         {
             try
             {
-                if (IsBlocking(p.ProcessName, p.SessionId, wanted, sessionId)) targets.Add(p);
+                if (IsBlocking(p, wanted, sessionId)) targets.Add(p);
                 else p.Dispose();
             }
             catch { p.Dispose(); }
@@ -321,8 +339,24 @@ public static class ProcessHelper
         return false;
     }
 
+    /// <summary>
+    /// The image path and session of a live process whose name is <paramref name="expectedName"/> (so a pid reused by
+    /// another program does not count), or null when it is gone, is another program or cannot be read. Never throws.
+    /// </summary>
+    public static (string ImagePath, int SessionId)? ImageOf(int processId, string expectedName)
+    {
+        try
+        {
+            using var p = Process.GetProcessById(processId);
+            if (!string.Equals(p.ProcessName, Normalize(expectedName), StringComparison.OrdinalIgnoreCase)) return null;
+            var path = QueryImagePath(processId);
+            return string.IsNullOrWhiteSpace(path) ? null : (path, p.SessionId);
+        }
+        catch { return null; }
+    }
+
     /// <summary>The full image path of a process, or null when it cannot be read.</summary>
-    private static string? QueryImagePath(int processId)
+    internal static string? QueryImagePath(int processId)
     {
         var handle = NativeMethods.OpenProcess(NativeMethods.PROCESS_QUERY_LIMITED_INFORMATION, false, processId);
         if (handle == IntPtr.Zero) return null;

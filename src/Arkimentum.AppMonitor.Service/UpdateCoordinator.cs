@@ -818,7 +818,8 @@ public sealed class UpdateCoordinator : IAsyncDisposable
             var targets = TargetsFor(u).ToList();
             var closeTasks = targets.Select(async c =>
             {
-                var msg = new CloseProcessesMessage { UpdateKey = u.Key, ProcessNames = [.. still], Force = true, GracefulWaitSeconds = 30 };
+                // Path entries (executables an installer named) stay qualified, so the tray closes only those very files.
+                var msg = new CloseProcessesMessage { UpdateKey = u.Key, ProcessNames = [.. ProcessSelector.Qualify(still, u.ProcessNames)], Force = true, GracefulWaitSeconds = 30 };
                 var tcs = new TaskCompletionSource<ProcessesClosedMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
                 _pendingCloses[msg.MessageId] = (tcs, c.ConnectionId);
                 try
@@ -1102,6 +1103,33 @@ public sealed class UpdateCoordinator : IAsyncDisposable
             await MutateAsync(key, x => PolicyEngine.MarkInstallerBusy(x, doneAt), ct).ConfigureAwait(false);
             return;
         }
+        if (!result.Success && result.NetworkUnavailable && Get(key) is { } offline && PolicyEngine.HoldsForNetwork(offline, doneAt))
+        {
+            // The download server could not be reached (a sleeping VM, a lost Wi-Fi): nothing was installed and nothing is
+            // wrong with the update. Not a failure - no failure count, history entry, cloud event or "failed" toast; the reason
+            // is the update's LastError, and it is tried again in NetworkRetryDelay. A network that stays away for long is
+            // reported after all (PolicyEngine.HoldsForNetwork), through the failure below.
+            _logger.LogWarning("{App}: the installer could not be downloaded{Took}; trying again in about {Retry} min (not counted as a failure): {Message}",
+                snapshot.DisplayName, took is { } offlineAfter ? $" (after {InstallHistory.FormatDuration(offlineAfter)})" : "",
+                (int)PolicyEngine.NetworkRetryDelay.TotalMinutes, result.Message);
+            var reason = result.Message ?? "The network was unavailable, so the installer could not be downloaded.";
+            await MutateAsync(key, x => PolicyEngine.MarkNetworkUnavailable(x, reason, doneAt), ct).ConfigureAwait(false);
+            return;
+        }
+        if (!result.Success && result.ProcessesInUse is { Count: > 0 } inUse && Get(key) is { } refused && PolicyEngine.HoldsForProcessesInUse(refused))
+        {
+            // The installer would not run while processes used its files (Git for Windows and orphaned Git Bash tools).
+            // Nothing was installed. Not a failure: the executables still running join the update's processes, so the next
+            // turn asks for them to be closed (user sessions only), and the automatic install waits a little meanwhile.
+            var paths = result.ProcessesInUsePaths ?? [];
+            _logger.LogWarning("{App}: the installer refused to run while {Processes} used its files{Took}; {Next} (not counted as a failure)",
+                snapshot.DisplayName, string.Join(", ", inUse), took is { } refusedAfter2 ? $" (after {InstallHistory.FormatDuration(refusedAfter2)})" : "",
+                paths.Count > 0 ? $"asking for {string.Join(", ", paths)} to be closed before the next attempt"
+                    : $"none of them runs in a user session any more; trying again in about {(int)PolicyEngine.ProcessesInUseRetryDelay.TotalMinutes} min");
+            var reason = result.Message ?? $"The installer refused to run while {string.Join(", ", inUse)} used its files.";
+            await MutateAsync(key, x => PolicyEngine.MarkProcessesInUse(x, paths, reason, doneAt), ct).ConfigureAwait(false);
+            return;
+        }
         if (!result.Success && result.TechnologyMismatch)
         {
             // winget refused the version for its installer type and the take-over is off: nothing was installed, and every
@@ -1160,7 +1188,13 @@ public sealed class UpdateCoordinator : IAsyncDisposable
             _logger.LogError("Install of {App} failed (exit {Code}): {Message}{Took}", snapshot.DisplayName, result.ExitCode, result.Message,
                 took is { } failedAfter ? $" (after {InstallHistory.FormatDuration(failedAfter)})" : "");
             var error = result.Message ?? $"exit code {result.ExitCode}";
-            await FinishAsync(key, snapshot, x => PolicyEngine.MarkFailed(x, error, doneAt), x => InstallHistory.Failed(x, error, doneAt), ct).ConfigureAwait(false);
+            // An uninstaller of the installed version that fails is a failure, but one no automatic retry gets past
+            // (PolicyEngine.MarkPreviousUninstallFailed): only the update's own Update tries again.
+            await FinishAsync(key, snapshot, x =>
+            {
+                PolicyEngine.MarkFailed(x, error, doneAt);
+                if (result.PreviousUninstallFailed) PolicyEngine.MarkPreviousUninstallFailed(x);
+            }, x => InstallHistory.Failed(x, error, doneAt), ct).ConfigureAwait(false);
             RecordEvent(ReportedEventKind.InstallFailed, snapshot.AppId,
                 InstallFailedEventText(snapshot.DisplayName, error, took), snapshot.InstalledVersion, snapshot.AvailableVersion);
             if (settings.NotificationsEnabled && Get(key) is { } failed)
@@ -1489,6 +1523,10 @@ public sealed class UpdateCoordinator : IAsyncDisposable
                 var picked = m.Prioritize || m.CloseBlockingProcesses;
                 await HandleUserActionAsync(conn, m.CloseBlockingProcesses ? "close apps and update" : picked ? "update this one first" : "install now", m.UpdateKey, m.MessageId, u =>
                 {
+                    // "Update all" (a request that does not pick this one) leaves out an update whose installed version's
+                    // uninstaller fails: it would only fail again. Its own Update button still tries.
+                    if (!picked && u.NeedsManualUninstall())
+                        return $"{u.DisplayName} is not part of \"Update all\": the uninstaller of the installed {u.InstalledVersion} fails. Use its own Update button after repairing or uninstalling it.";
                     PolicyEngine.RequestInstall(u, picked ? DateTimeOffset.UtcNow : null);
                     if (m.CloseBlockingProcesses) PolicyEngine.RequestForcedClose(u, DateTimeOffset.UtcNow);
                     return null;
@@ -2165,6 +2203,14 @@ public sealed class UpdateCoordinator : IAsyncDisposable
     };
 
     /// <summary>
+    /// The text of a prerequisite repair event: "Repaired with …: winget 1.30.300 available", or for a failed repair
+    /// "Repair failed: winget 1.30.300 available - &lt;reason&gt;". A blank reason is never written as a dangling " -" (an
+    /// H-PARALLELSVM event of 2026-11-17 read "Repair failed: winget 1.30.300 available -"). Pure.
+    /// </summary>
+    public static string PrerequisiteEventText(string action, string summary, string? error) =>
+        string.IsNullOrWhiteSpace(error) ? $"{action}: {summary}" : $"{action}: {summary} - {error.Trim()}";
+
+    /// <summary>
     /// Checks the winget prerequisite and repairs it (as SYSTEM) when allowed. <paramref name="force"/> repairs even when
     /// auto-install is disabled (used by the admin console's explicit request).
     /// </summary>
@@ -2185,7 +2231,7 @@ public sealed class UpdateCoordinator : IAsyncDisposable
             if (status.IsHealthy) Providers.WingetLocator.ResetCache();
             if (status.LastAction is { } action && !SkippedRepairActions.Contains(action))
                 RecordEvent(ReportedEventKind.PrerequisiteRepaired, null,
-                    $"{action}: {status.Summary}{(status.LastError is null ? "" : " - " + status.LastError)}", toVersion: status.WingetVersion);
+                    PrerequisiteEventText(action, status.Summary, status.LastError), toVersion: status.WingetVersion);
             return status;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }

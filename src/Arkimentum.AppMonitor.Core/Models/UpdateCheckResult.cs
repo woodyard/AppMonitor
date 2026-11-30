@@ -100,6 +100,41 @@ public sealed record InstallResult
     public bool TechnologyMismatch { get; init; }
 
     /// <summary>
+    /// A failure that is no fault of the update: the device could not reach the download server (a WinINet/WinHTTP or
+    /// Winsock connectivity error, see <see cref="Providers.InstallFailureClassifier.NetworkErrors"/>). Nothing was installed.
+    /// The service holds the update for a while (<c>PolicyEngine.MarkNetworkUnavailable</c>) instead of counting a failure;
+    /// only a network that stays unavailable for long becomes a failure. H-PARALLELSVM, a VM that sleeps and loses its
+    /// network (November 2026): about half of all failures, and they used up every automatic retry. Added after 1.1.58; an
+    /// IPC message without it means false.
+    /// </summary>
+    public bool NetworkUnavailable { get; init; }
+
+    /// <summary>
+    /// The processes the installer named when it refused to run because they used its files (Git for Windows: "The following
+    /// process(es) use Git for Windows: grep (PID 22352) ..."), by name, as named. Non-empty means the install was refused
+    /// for them and nothing was installed: the service holds the update and asks for them to be closed before the next
+    /// attempt (<c>PolicyEngine.MarkProcessesInUse</c>) instead of counting a failure. Null otherwise. Added after 1.1.58; an
+    /// IPC message without it means null.
+    /// </summary>
+    public List<string>? ProcessesInUse { get; init; }
+
+    /// <summary>
+    /// The executables of <see cref="ProcessesInUse"/> that were still running in an interactive session right after the
+    /// refusal (full image paths, read by pid): what the next install turn checks for and may close. A process that had
+    /// already ended, or that runs in session 0, is not here. Null or empty when none was. Added after 1.1.58.
+    /// </summary>
+    public List<string>? ProcessesInUsePaths { get; init; }
+
+    /// <summary>
+    /// A failure that the agent cannot get past by retrying: winget runs the installed version's uninstaller before the
+    /// installer (the package's <c>UpgradeBehavior: uninstallPrevious</c>) and that uninstaller failed (0x8A150030, "Uninstall
+    /// failed with exit code: …"). Windows ADK on H-PARALLELSVM, ten identical failures (November 2026). Still a failure
+    /// (history, event, toast), but not retried automatically and not part of "Update all" while the same version is
+    /// installed (<c>PolicyEngine.MarkPreviousUninstallFailed</c>). Added after 1.1.58; an IPC message without it means false.
+    /// </summary>
+    public bool PreviousUninstallFailed { get; init; }
+
+    /// <summary>
     /// The MSIX package family the service's take-over (<c>WingetReplaceOnMismatch</c>, as LocalSystem) just staged and
     /// provisioned for all users, e.g. <c>Microsoft.PowerShell_8wekyb3d8bbwe</c>. Windows registers a provisioned package
     /// for existing users only at their next sign-in, so the service asks the tray agents of the signed-in users to
@@ -128,6 +163,19 @@ public sealed record InstallResult
     /// <summary>A refusal because another installation is in progress (see <see cref="InstallerBusy"/>).</summary>
     public static InstallResult Busy(string message, int exitCode) =>
         new() { Success = false, ExitCode = exitCode, Message = message, InstallerBusy = true };
+
+    /// <summary>
+    /// This failure with the classification of <paramref name="from"/> (busy, network, uninstaller, processes in use): for a
+    /// path that builds its own message around the result of a winget run.
+    /// </summary>
+    public InstallResult WithClassificationOf(InstallResult from) => this with
+    {
+        InstallerBusy = from.InstallerBusy,
+        NetworkUnavailable = from.NetworkUnavailable,
+        PreviousUninstallFailed = from.PreviousUninstallFailed,
+        ProcessesInUse = from.ProcessesInUse,
+        ProcessesInUsePaths = from.ProcessesInUsePaths,
+    };
 }
 
 /// <summary>Describes the security context the provider is running in.</summary>

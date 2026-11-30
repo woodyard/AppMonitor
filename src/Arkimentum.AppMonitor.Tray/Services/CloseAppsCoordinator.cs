@@ -611,7 +611,9 @@ public sealed class CloseAppsCoordinator : IHostedService, ICloseAppsLauncher
         var sent = false;
         try
         {
-            sent = await CloseThenInstallAsync(update, names).ConfigureAwait(true);
+            // Executables an installer named are path entries of the update: close only those very files, not every
+            // process of that name (another product's grep).
+            sent = await CloseThenInstallAsync(update, [.. ProcessSelector.Qualify(names, update.ProcessNames)]).ConfigureAwait(true);
         }
         finally
         {

@@ -141,6 +141,46 @@ public sealed class PendingUpdate
     public string? TechnologyMismatchVersion { get; set; }
 
     /// <summary>
+    /// The last attempt could not reach the download server (<see cref="InstallResult.NetworkUnavailable"/>): no automatic
+    /// install, close prompt or forced close before this time (see <c>PolicyEngine.Decide</c>). Not a failure;
+    /// <see cref="LastError"/> says what happened. "Update" and a newer version clear it. Added after 1.1.58; a state file or
+    /// an IPC message without it means no wait.
+    /// </summary>
+    public DateTimeOffset? NetworkRetryUtc { get; set; }
+
+    /// <summary>When the current run of network refusals began (see <see cref="NetworkRetryUtc"/>); null when there is none.</summary>
+    public DateTimeOffset? NetworkUnavailableSinceUtc { get; set; }
+
+    /// <summary>How many attempts in a row the network refused (see <see cref="NetworkRetryUtc"/>).</summary>
+    public int NetworkRefusals { get; set; }
+
+    /// <summary>
+    /// Executables (full image paths) the installer refused to run beside (<see cref="InstallResult.ProcessesInUsePaths"/>),
+    /// learned at the last refused attempt. They are part of <see cref="ProcessNames"/> as path entries (see
+    /// <c>Native.ProcessSelector</c>), so the install turn asks for them to be closed like the configured processes, and
+    /// closes only those very executables. Cleared with a newer version and an installed update. Added after 1.1.58.
+    /// </summary>
+    public List<string> InUseProcessPaths { get; set; } = [];
+
+    /// <summary>
+    /// The last attempt's installer refused to run while processes used its files (<see cref="InstallResult.ProcessesInUse"/>):
+    /// no automatic install before this time (see <c>PolicyEngine.Decide</c>); a close prompt for them is still allowed.
+    /// Not a failure. "Update" and a newer version clear it. Added after 1.1.58; a state file without it means no wait.
+    /// </summary>
+    public DateTimeOffset? InUseRetryUtc { get; set; }
+
+    /// <summary>How many attempts in a row the installer refused for processes in use (see <see cref="InUseRetryUtc"/>).</summary>
+    public int InUseRefusals { get; set; }
+
+    /// <summary>
+    /// The installed version whose uninstaller failed when winget ran it before the update's installer
+    /// (<see cref="InstallResult.PreviousUninstallFailed"/>). While that version is still the installed one the failed update
+    /// is not retried automatically and stays out of "Update all" (see <see cref="NeedsManualUninstall"/>); its own Update
+    /// button still tries. Cleared by a newer available version and an installed update. Added after 1.1.58.
+    /// </summary>
+    public string? UninstallFailedVersion { get; set; }
+
+    /// <summary>
     /// Set while this update holds the install turn and waits for another installation to release Windows Installer,
     /// before anything is closed or started; the tray's card says so. Cleared when the wait ends. Not meaningful in a
     /// state file read back after a restart. Added after 1.1.48; an older service leaves it null.
@@ -212,6 +252,20 @@ public sealed class PendingUpdate
     /// <summary>True while an automatic attempt waits out a busy Windows Installer (see <see cref="InstallerBusyUntilUtc"/>).</summary>
     public bool IsHeldForInstaller(DateTimeOffset now) => InstallerBusyUntilUtc is { } u && now < u;
 
+    /// <summary>True while an automatic attempt waits for the network (see <see cref="NetworkRetryUtc"/>).</summary>
+    public bool IsHeldForNetwork(DateTimeOffset now) => NetworkRetryUtc is { } u && now < u;
+
+    /// <summary>True while an automatic install waits after an installer refused for processes in use (see <see cref="InUseRetryUtc"/>).</summary>
+    public bool IsHeldForProcessesInUse(DateTimeOffset now) => InUseRetryUtc is { } u && now < u;
+
+    /// <summary>
+    /// True while the installed version is the one whose uninstaller failed (see <see cref="UninstallFailedVersion"/>):
+    /// only the user's own Update for this update tries again.
+    /// </summary>
+    public bool NeedsManualUninstall() =>
+        UninstallFailedVersion is { } broken && !string.IsNullOrWhiteSpace(InstalledVersion)
+        && Versioning.VersionComparer.Compare(broken, InstalledVersion) == 0;
+
     /// <summary>True while an automatic attempt waits for winget's package to be corrected (see <see cref="MislabeledUntilUtc"/>).</summary>
     public bool IsHeldAsMislabeled(DateTimeOffset now) => MislabeledUntilUtc is { } u && now < u;
 
@@ -237,6 +291,7 @@ public sealed class PendingUpdate
         c.DeferralOptionsMinutes = [.. DeferralOptionsMinutes];
         c.ProcessNames = [.. ProcessNames];
         c.BlockingProcesses = [.. BlockingProcesses];
+        c.InUseProcessPaths = [.. InUseProcessPaths];
         c.BlockingDetails = [.. BlockingDetails.Select(d => d.Clone())];
         return c;
     }

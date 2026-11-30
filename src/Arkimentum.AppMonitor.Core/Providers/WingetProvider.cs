@@ -863,6 +863,12 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
             _logger.LogWarning("{AppId}: winget upgrade of '{WingetId}' was refused because another installation is in progress - {Message}", app.AppId, wingetId, result.Message);
             return UpgradeOutcome.Final(result);
         }
+        // The download server could not be reached: final as well, another id or a fallback would download just the same.
+        if (result.NetworkUnavailable)
+        {
+            _logger.LogWarning("{AppId}: winget upgrade of '{WingetId}' could not download the installer - {Message}", app.AppId, wingetId, result.Message);
+            return UpgradeOutcome.Final(result);
+        }
 
         // Read the version winget now reports so the caller can record what actually got installed - and so a
         // "no applicable upgrade" / "success" answer can be checked against reality. With several installs of the package
@@ -928,6 +934,7 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
 
         if (!result.Success)
         {
+            result = ClassifyInstallerRefusal(app, update, wingetId, result, run, log);
             _logger.LogError("{AppId}: winget upgrade failed - {Message}", app.AppId, result.Message);
             return UpgradeOutcome.Final(result);
         }
@@ -1238,7 +1245,7 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
         {
             var message = $"{prefix} Installing over it with 'winget install --force' failed as well: {result.Message}";
             _logger.Log(result.InstallerBusy ? LogLevel.Warning : LogLevel.Error, "{AppId}: {Message}", app.AppId, message);
-            return InstallResult.Fail(message, run.ExitCode) with { InstallerBusy = result.InstallerBusy };
+            return InstallResult.Fail(message, run.ExitCode).WithClassificationOf(result);
         }
         if (stillOutdated && !result.RebootRequired)
         {
@@ -1369,8 +1376,14 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
                 _logger.LogWarning("{AppId}: {Message}", app.AppId, message);
                 // Nothing ran when there was no answer (or the service refused): "no applicable installer", as before.
                 var code = reply is null || reply.ExitCode == 0 ? refusalCode : reply.ExitCode;
-                // The service's install was refused because Windows Installer was busy: a later attempt may well work.
-                return InstallResult.Fail(message, code) with { InstallerBusy = reply is not null && WingetOutputParser.IsInstallerBusy(reply.ExitCode, reply.Message) };
+                // The service's install was refused because Windows Installer was busy, or could not download: a later
+                // attempt may well work.
+                var busy = reply is not null && WingetOutputParser.IsInstallerBusy(reply.ExitCode, reply.Message);
+                return InstallResult.Fail(message, code) with
+                {
+                    InstallerBusy = busy,
+                    NetworkUnavailable = !busy && reply is not null && InstallFailureClassifier.IsNetworkFailure(reply.ExitCode, reply.Message),
+                };
             }
         }
     }
@@ -1608,7 +1621,7 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
         if (exitCode != 0 && IsNoApplicableInstaller(exitCode, run?.CombinedOutput))
             return InstallResult.Fail($"winget has no installer for the package even without a scope filter (exit 0x{exitCode:X8}).", exitCode);
         var result = InterpretWingetExitCode(exitCode, run);
-        if (result.Success || result.InstallerBusy) return result;
+        if (result.Success || result.InstallerBusy || result.NetworkUnavailable) return result;
         var detail = run?.LastLines() ?? string.Empty;
         return InstallResult.Fail($"winget install failed with exit code {exitCode} (0x{exitCode:X8})." +
             (string.IsNullOrWhiteSpace(detail) ? string.Empty : $" Output: {detail}"), exitCode);
@@ -2037,7 +2050,7 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
             var outcome = result.Success ? $"reported success (exit 0x{run.ExitCode:X8})" : $"failed (exit 0x{run.ExitCode:X8}): {result.Message}";
             var message = $"{prefix} 'winget install --id {wingetId}' {outcome}, but {found}, expected {update.AvailableVersion}.";
             _logger.Log(result.InstallerBusy ? LogLevel.Warning : LogLevel.Error, "{AppId}: {Message}", app.AppId, message);
-            return InstallResult.Fail(message, run.ExitCode) with { InstallerBusy = result.InstallerBusy };
+            return InstallResult.Fail(message, run.ExitCode).WithClassificationOf(result);
         }
 
         if (!result.Success)
@@ -3026,6 +3039,21 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
                 $"Another installation was in progress, so Windows Installer refused this one (exit 0x{exitCode:X8}, MSI 1618)." +
                 (string.IsNullOrWhiteSpace(detail) ? string.Empty : $" Output: {detail}"),
                 exitCode);
+        var success = exitCode is 0 or WingetOutputParser.ExitNoApplicableUpgrade or WingetOutputParser.ExitRebootRequiredToFinish
+            or WingetOutputParser.ExitRebootRequiredForInstall or WingetOutputParser.ExitRebootInitiated or InstallerRunner.ExitRebootRequired or InstallerRunner.ExitRebootInitiated;
+        // The download server could not be reached: nothing about the update, so the service holds it for a while.
+        if (!success && InstallFailureClassifier.NetworkErrorCode(exitCode, run?.CombinedOutput) is { } network)
+            return InstallResult.Fail(
+                $"The network was unavailable, so the installer could not be downloaded ({InstallFailureClassifier.DescribeNetworkError(network)}; winget exit 0x{exitCode:X8})." +
+                (string.IsNullOrWhiteSpace(detail) ? string.Empty : $" Output: {detail}"),
+                exitCode) with { NetworkUnavailable = true };
+        // The installed version's uninstaller, which winget runs first for packages that replace the previous version, failed.
+        if (!success && InstallFailureClassifier.IsPreviousUninstallFailure(exitCode, run?.CombinedOutput))
+            return InstallResult.Fail(
+                $"winget upgrade failed with exit code {exitCode} (0x{exitCode:X8}): the uninstaller of the installed version failed" +
+                (InstallFailureClassifier.UninstallerExitCode(run?.CombinedOutput) is { } uninstallExit ? $" (exit {InstallFailureClassifier.FormatExitCode(uninstallExit)})." : ".") +
+                (string.IsNullOrWhiteSpace(detail) ? string.Empty : $" Output: {detail}"),
+                exitCode) with { PreviousUninstallFailed = true };
         return exitCode switch
         {
             0 => InstallResult.Ok("Installed successfully."),

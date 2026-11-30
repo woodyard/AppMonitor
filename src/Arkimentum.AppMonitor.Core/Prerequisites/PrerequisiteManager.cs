@@ -137,7 +137,23 @@ public sealed partial class PrerequisiteManager
                 "provision" => "Provisioned the App Installer bundle and dependencies with Add-AppxProvisionedPackage",
                 _ => $"Repaired ({method})",
             }, null);
-        return ("Repair failed", failure ?? run.LastLines(3));
+        return ("Repair failed", RepairFailureReason(run, failure));
+    }
+
+    /// <summary>
+    /// Why the repair script failed, never blank: its <c>FAILED=</c> text, else its last output lines, else why it did not
+    /// start, else its exit code. A blank reason once reached the cloud as "Repair failed: winget 1.30.300 available -"
+    /// (H-PARALLELSVM, 2026-11-17). Pure.
+    /// </summary>
+    internal static string RepairFailureReason(ProcessRunResult run, string? failure)
+    {
+        if (!string.IsNullOrWhiteSpace(failure)) return failure.Trim();
+        if (!run.Started) return $"the repair script could not be started: {run.StartFailure}";
+        var lines = run.LastLines(3);
+        if (!string.IsNullOrWhiteSpace(lines)) return $"exit {run.ExitCode}: {lines}";
+        return run.ExitCode == 0
+            ? "the repair script ended without reporting a repair method (no output)"
+            : $"the repair script exited with {run.ExitCode} and no output";
     }
 
     /// <summary>

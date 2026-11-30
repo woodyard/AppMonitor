@@ -92,6 +92,34 @@ public static class PolicyEngine
     /// week), and each check costs a <c>winget show</c>; the installer's version is read only once per installer URL.
     /// </summary>
     public static readonly TimeSpan MislabeledRetryDelay = TimeSpan.FromHours(2);
+    /// <summary>
+    /// How long an update waits after an attempt that could not reach the download server (<see cref="MarkNetworkUnavailable"/>)
+    /// before it is tried again automatically. H-PARALLELSVM (a VM that sleeps and loses its network, November 2026): about
+    /// half of all failures were 0x80072EE7/EFD/EFE/EFF/F19, each used up a retry and raised a "failed" toast, and Chrome,
+    /// Acrobat Reader and Firefox ran out of their three automatic retries that way.
+    /// </summary>
+    public static readonly TimeSpan NetworkRetryDelay = TimeSpan.FromMinutes(30);
+    /// <summary>
+    /// A network that stays unavailable is reported after all: once at least <see cref="MaxNetworkHolds"/> attempts in a row
+    /// were refused for it and the first of them is <see cref="NetworkHoldLimit"/> old, the next one is a failure (history,
+    /// event, toast, retry count) - a download server that is gone for good (a dead URL that no longer resolves) must not be
+    /// retried silently forever. Both, so a device that wakes from a long sleep is not failed by its first attempt.
+    /// </summary>
+    public const int MaxNetworkHolds = 6;
+    public static readonly TimeSpan NetworkHoldLimit = TimeSpan.FromHours(24);
+    /// <summary>
+    /// How long an automatic install waits after an installer refused to run while processes used its files
+    /// (<see cref="MarkProcessesInUse"/>). A close prompt for them is not held back. Long enough that tools started and
+    /// ended by a script are gone; Git for Windows on CPC-hsk-HSNE00X (2026-11-20..25) refused five times for grep, cut and
+    /// tail that had been left running for days.
+    /// </summary>
+    public static readonly TimeSpan ProcessesInUseRetryDelay = TimeSpan.FromMinutes(10);
+    /// <summary>
+    /// Refusals for processes in use in a row after which the next one is a failure: the processes were never seen by the
+    /// install turn (they start and end between the turn's check and the installer's, or run in session 0, which no one is
+    /// asked to close), so holding again would only repeat it.
+    /// </summary>
+    public const int MaxProcessesInUseHolds = 3;
 
     public static TimeSpan NotificationIntervalFor(PendingUpdate update, AppPolicy? policy, AgentSettings settings) =>
         policy?.NotificationIntervalMinutes is > 0 and var m ? TimeSpan.FromMinutes(m) : settings.NotificationInterval;
@@ -243,6 +271,9 @@ public static class PolicyEngine
                 if (existing.AppRestartPending) restartsEnded.Add(key);
                 existing.InstallVerified = false;
                 existing.InstallerBusyUntilUtc = null;
+                ClearNetworkHold(existing);
+                ClearProcessesInUse(existing);
+                existing.UninstallFailedVersion = null;
                 ClearMislabeled(existing);
                 ClearTechnologyMismatch(existing);
                 existing.NothingToInstall = false;
@@ -251,6 +282,15 @@ public static class PolicyEngine
             }
 
             var versionChanged = !string.Equals(existing.AvailableVersion, r.AvailableVersion, StringComparison.OrdinalIgnoreCase);
+            if (versionChanged)
+            {
+                // What the last attempts learned belongs to the version they tried: the network is asked again at once, the
+                // processes an installer named are no longer waited for (before ApplyPolicy, which merges them into the
+                // process names), and an uninstaller that failed gets one attempt with the new package.
+                ClearNetworkHold(existing);
+                ClearProcessesInUse(existing);
+                existing.UninstallFailedVersion = null;
+            }
             ApplyPolicy(existing, o.Policy, r, now);
             existing.LastSeenUtc = now;
             if (versionChanged)
@@ -269,7 +309,10 @@ public static class PolicyEngine
                 // A newer version superseded the one that failed: allow automatic retries again.
                 if (existing.State == UpdateState.Failed) { existing.State = UpdateState.Available; existing.FailureCount = 0; existing.LastError = null; }
             }
-            else if (existing.State == UpdateState.Failed && existing.FailureCount < MaxAutomaticRetries && IsAutomaticRetryDue(existing, now))
+            // The installed version's uninstaller fails (PreviousUninstallFailed): every automatic retry would fail alike, so
+            // only the user's own Update tries again while that version is installed.
+            else if (existing.State == UpdateState.Failed && existing.FailureCount < MaxAutomaticRetries && IsAutomaticRetryDue(existing, now)
+                     && !existing.NeedsManualUninstall())
             {
                 existing.State = UpdateState.Available; // retry on the next opportunity
             }
@@ -378,7 +421,8 @@ public static class PolicyEngine
         p.ForceCloseAtDeadline = policy.ForceCloseAtDeadline;
         p.CloseGracePeriodMinutes = policy.CloseGracePeriodMinutes;
         p.DeferralOptionsMinutes = [.. policy.DeferralOptionsMinutes];
-        p.ProcessNames = [.. policy.ProcessNames];
+        // The configured processes, and the executables an installer refused to run beside (path entries, see ProcessSelector).
+        p.ProcessNames = [.. policy.ProcessNames, .. p.InUseProcessPaths.Where(e => !policy.ProcessNames.Contains(e, StringComparer.OrdinalIgnoreCase))];
         p.DeadlineUtc = policy.Mandatory && policy.DeadlineHours > 0 ? p.FirstDetectedUtc.AddHours(policy.DeadlineHours) : null;
         p.WingetId = r.WingetId ?? policy.WingetId;
         p.WingetIdAlternatives = policy.WingetId;
@@ -404,6 +448,10 @@ public static class PolicyEngine
         NotificationMode mode = NotificationMode.Reminders)
     {
         var action = DecideCore(u, now, notificationInterval, blockingProcessesRunning, mode);
+        // The last installer refused to run while processes used its files and none of them is in sight now: the automatic
+        // install waits (scripted tools come and go); while they run, the close prompt for them goes ahead as usual.
+        // Once the user was asked to close them (WaitingForClose) and has, the install goes ahead at once.
+        if (action.Kind == PolicyActionKind.Install && u.IsHeldForProcessesInUse(now) && u.State != UpdateState.WaitingForClose) return PolicyAction.None;
         // The last attempt found Windows Installer busy with someone else's installation: nothing that leads to an install
         // - the install itself, a close prompt, a forced close - until the retry time. Notifications go on as usual, and a
         // mandatory update past its deadline keeps its deadline: it simply cannot install before Windows Installer is free.
@@ -411,7 +459,7 @@ public static class PolicyEngine
         // And for a version winget refuses for its installer type while the take-over is off: until a newer version, the
         // take-over or the user's own "Update", every attempt would be refused alike.
         return action.Kind is PolicyActionKind.Install or PolicyActionKind.ForceClose or PolicyActionKind.PromptClose
-               && (u.IsHeldForInstaller(now) || u.IsHeldAsMislabeled(now) || u.IsHeldAsTechnologyMismatch())
+               && (u.IsHeldForInstaller(now) || u.IsHeldForNetwork(now) || u.IsHeldAsMislabeled(now) || u.IsHeldAsTechnologyMismatch())
             ? PolicyAction.None
             : action;
     }
@@ -604,6 +652,9 @@ public static class PolicyEngine
         // and checks winget's package again.
         u.InstallerBusyUntilUtc = null;
         u.MislabeledUntilUtc = null;
+        // So does a wait for the network or for an installer's processes; the turn still asks to close those that run.
+        u.NetworkRetryUtc = null;
+        u.InUseRetryUtc = null;
         // A version winget refused for its installer type is tried again when the user asks: it may simply be refused again.
         ClearTechnologyMismatch(u);
     }
@@ -622,6 +673,9 @@ public static class PolicyEngine
         u.DownloadTotalBytes = null;
         u.WaitingForInstallerSinceUtc = null;
         u.InstallerBusyUntilUtc = null;
+        // The counts of refusals in a row and the learned processes stay: they belong to the version, not to one attempt.
+        u.NetworkRetryUtc = null;
+        u.InUseRetryUtc = null;
         ClearMislabeled(u);
         u.TechnologyMismatchVersion = null;
         if (expectedInstallSeconds is not null) u.ExpectedInstallSeconds = expectedInstallSeconds;
@@ -664,6 +718,9 @@ public static class PolicyEngine
         // The installed version stays the one still registered (the result's); Merge holds the update until it moves.
         u.AppRestartPending = result.AppRestartPending;
         u.InstallerBusyUntilUtc = null;
+        ClearNetworkHold(u);
+        ClearProcessesInUse(u);
+        u.UninstallFailedVersion = null;
         ClearMislabeled(u);
         u.TechnologyMismatchVersion = null;
         ClearInstallProgress(u);
@@ -695,6 +752,9 @@ public static class PolicyEngine
         u.BlockingProcesses = [];
         u.BlockingDetails = [];
         u.InstallerBusyUntilUtc = null;
+        ClearNetworkHold(u);
+        ClearProcessesInUse(u);
+        u.UninstallFailedVersion = null;
         ClearMislabeled(u);
         u.TechnologyMismatchVersion = null;
         ClearInstallProgress(u);
@@ -712,6 +772,10 @@ public static class PolicyEngine
         u.InstallRequested = false;
         u.PrioritizedUtc = null;
         u.InstallerBusyUntilUtc = null; // the failure's own retry interval applies now
+        ClearNetworkHold(u);
+        u.InUseRetryUtc = null;
+        u.InUseRefusals = 0;
+        u.UninstallFailedVersion = null; // MarkPreviousUninstallFailed sets it again when that was the reason
         ClearMislabeled(u);
         u.TechnologyMismatchVersion = null;
         ClearInstallProgress(u);
@@ -783,6 +847,104 @@ public static class PolicyEngine
         if (u.State is UpdateState.Installing or UpdateState.Scheduled) u.State = UpdateState.Available;
         u.InstallerBusyUntilUtc = now + InstallerBusyRetryDelay;
         ClearInstallProgress(u);
+    }
+
+    /// <summary>
+    /// Whether an attempt the network refused (<see cref="InstallResult.NetworkUnavailable"/>) is to be held
+    /// (<see cref="MarkNetworkUnavailable"/>) or, the network having been unavailable for too long, counted as a failure
+    /// after all: at least <see cref="MaxNetworkHolds"/> refusals in a row before this one and the first of them at least
+    /// <see cref="NetworkHoldLimit"/> ago. Pure.
+    /// </summary>
+    public static bool HoldsForNetwork(PendingUpdate u, DateTimeOffset now) =>
+        u.NetworkRefusals < MaxNetworkHolds || u.NetworkUnavailableSinceUtc is not { } since || now - since < NetworkHoldLimit;
+
+    /// <summary>
+    /// The attempt could not reach the download server (<see cref="InstallResult.NetworkUnavailable"/>), so nothing was
+    /// installed. Not a failure: no <see cref="PendingUpdate.FailureCount"/>, history entry, event or toast. The update goes
+    /// back to Available with <paramref name="message"/> as its reason, and no automatic install, close prompt or forced
+    /// close happens before <see cref="NetworkRetryDelay"/> has passed (see <see cref="Decide"/>). The user's request, its
+    /// place in the queue and a "Close apps and update" stay, as for a busy Windows Installer: the attempt is simply repeated.
+    /// </summary>
+    public static void MarkNetworkUnavailable(PendingUpdate u, string message, DateTimeOffset now)
+    {
+        if (u.State is UpdateState.Installing or UpdateState.Scheduled) u.State = UpdateState.Available;
+        u.NetworkRetryUtc = now + NetworkRetryDelay;
+        u.NetworkUnavailableSinceUtc ??= now;
+        u.NetworkRefusals++;
+        u.LastError = message;
+        ClearInstallProgress(u);
+    }
+
+    private static void ClearNetworkHold(PendingUpdate u)
+    {
+        // The hold's reason goes with it, unless a failure has written its own since.
+        if (u.NetworkRefusals > 0 && u.State != UpdateState.Failed) u.LastError = null;
+        u.NetworkRetryUtc = null;
+        u.NetworkUnavailableSinceUtc = null;
+        u.NetworkRefusals = 0;
+    }
+
+    /// <summary>
+    /// Whether an attempt whose installer refused to run while processes used its files is to be held
+    /// (<see cref="MarkProcessesInUse"/>) or counted as a failure: after <see cref="MaxProcessesInUseHolds"/> such refusals in
+    /// a row the install turn evidently cannot see what holds the installer. Pure.
+    /// </summary>
+    public static bool HoldsForProcessesInUse(PendingUpdate u) => u.InUseRefusals < MaxProcessesInUseHolds;
+
+    /// <summary>
+    /// The installer refused to run while processes used its files (<see cref="InstallResult.ProcessesInUse"/>), so nothing
+    /// was installed. Not a failure: no <see cref="PendingUpdate.FailureCount"/>, history entry, event or toast. The
+    /// executables still running in a user session (<paramref name="paths"/>) join the update's process names as path entries,
+    /// so the next turn asks for them to be closed and closes only them; the automatic install waits
+    /// <see cref="ProcessesInUseRetryDelay"/> (a prompt for them does not). The update goes back to Available with
+    /// <paramref name="message"/> as its reason. A "Close apps and update" given for the processes the user was shown does not
+    /// extend to these: they are asked about first. The user's request and its place in the queue stay.
+    /// </summary>
+    public static void MarkProcessesInUse(PendingUpdate u, IReadOnlyList<string> paths, string message, DateTimeOffset now)
+    {
+        if (u.State is UpdateState.Installing or UpdateState.Scheduled) u.State = UpdateState.Available;
+        // New lists, never an edit of the ones a concurrent process check may be reading.
+        var learned = new List<string>(u.InUseProcessPaths);
+        var names = new List<string>(u.ProcessNames);
+        foreach (var path in paths)
+        {
+            if (string.IsNullOrWhiteSpace(path) || learned.Contains(path, StringComparer.OrdinalIgnoreCase)) continue;
+            learned.Add(path);
+            if (!names.Contains(path, StringComparer.OrdinalIgnoreCase)) names.Add(path);
+        }
+        u.InUseProcessPaths = learned;
+        u.ProcessNames = names;
+        u.InUseRetryUtc = now + ProcessesInUseRetryDelay;
+        u.InUseRefusals++;
+        u.LastError = message;
+        u.ForceCloseRequestedUtc = null;
+        ClearInstallProgress(u);
+    }
+
+    /// <summary>Forgets the processes an installer named (and takes them out of the process names) and the wait for them.</summary>
+    private static void ClearProcessesInUse(PendingUpdate u)
+    {
+        if (u.InUseRefusals > 0 && u.State != UpdateState.Failed) u.LastError = null;
+        // A new list, never an edit of the one a concurrent process check may be reading.
+        if (u.InUseProcessPaths.Count > 0)
+        {
+            var learned = u.InUseProcessPaths;
+            u.ProcessNames = [.. u.ProcessNames.Where(e => !learned.Contains(e, StringComparer.OrdinalIgnoreCase))];
+        }
+        u.InUseProcessPaths = [];
+        u.InUseRetryUtc = null;
+        u.InUseRefusals = 0;
+    }
+
+    /// <summary>
+    /// After <see cref="MarkFailed"/> for an install whose installed version's uninstaller failed
+    /// (<see cref="InstallResult.PreviousUninstallFailed"/>): remembers that version, so the update is not retried
+    /// automatically (see <see cref="Merge"/>) and stays out of "Update all" while it is installed
+    /// (<see cref="PendingUpdate.NeedsManualUninstall"/>). The update's own Update button still tries.
+    /// </summary>
+    public static void MarkPreviousUninstallFailed(PendingUpdate u)
+    {
+        u.UninstallFailedVersion = string.IsNullOrWhiteSpace(u.InstalledVersion) ? null : u.InstalledVersion;
     }
 
     /// <summary>

@@ -161,6 +161,8 @@ public sealed class AgentStateStore : IHostedService
     /// </summary>
     public IReadOnlyList<PendingUpdate> InstallableUpdates =>
         _updates.Where(u => u.State is not (UpdateState.Scheduled or UpdateState.Installing or UpdateState.Installed) &&
+                            // The installed version's uninstaller fails: only its own Update tries it, never "Update all".
+                            !u.NeedsManualUninstall() &&
                             GetLocalStatus(u.Key) is null)
                 .ToList();
 

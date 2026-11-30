@@ -53,7 +53,8 @@ public sealed record BlockingProcessSummary(bool IsElevated, bool IsInAnotherSes
     public static IReadOnlyList<string> NamesFor(PendingUpdate? update) =>
         update?.BlockingProcesses is { Count: > 0 } running
             ? [.. running.Where(n => !string.IsNullOrWhiteSpace(n))]
-            : [.. (update?.ProcessNames ?? []).Where(n => !string.IsNullOrWhiteSpace(n))];
+            : [.. (update?.ProcessNames ?? []).Where(n => !string.IsNullOrWhiteSpace(n)).Select(ProcessSelector.DisplayName)
+                .Distinct(StringComparer.OrdinalIgnoreCase)];
 
     /// <summary>
     /// A signature of the running instances, so the dialog only rebuilds its rows when something actually moved.

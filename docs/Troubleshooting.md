@@ -404,6 +404,55 @@ afterwards if the entry is still there with that value (tray log: *made the Inno
 silent*, *restored the quiet uninstall command of …*). The service never does this: its installs run in
 session 0, and it does not write HKLM.
 
+### "No network connection for the download" (0x80072EE7, 0x80072EFD, 0x80072EFF, …)
+
+winget could not reach the download server: *InternetOpenUrl() failed. 0x80072ee7 : The server name or
+address could not be resolved*, *0x80072efd : A connection with the server could not be established*,
+*0x80072efe/0x80072eff* (connection ended or reset), *0x80072f19* (the certificate revocation server could not
+be reached), also as an installer's own code (*Installer failed with exit code: 0x80072eff*, an MSIX that
+streams its payload). Typical for a laptop or VM that sleeps or changes networks (H-PARALLELSVM, November
+2026: about half of all failures, and Chrome, Acrobat Reader and Firefox used up their three automatic
+retries that way). From the release after 1.1.58 such an attempt is no failure: no retry used up, no
+history entry, InstallFailed event or "failed" toast; the update's LastError says the network was
+unavailable, the card says *No network connection for the download; trying again at …*, and it is tried
+again by itself after 30 minutes (service log: *the installer could not be downloaded …; trying again in
+about 30 min (not counted as a failure)*). *Update* tries at once. Only connectivity codes count
+(timeouts, name resolution, connect/abort/reset, revocation server, Delivery Optimization making no
+progress); a certificate error or an HTTP 404 stays a plain failure. A network that stays away is reported
+after all: at the 7th refusal in a row, once the first one is a day old, the attempt is a normal failure.
+
+### "The installer found its files in use" (Git: "The following process(es) use Git for Windows")
+
+Some installers refuse to run while processes use their files and, with their message box suppressed,
+simply cancel: Git for Windows exits with 1 (winget 0x8A150006, *Installer failed with exit code: 1*), and
+its log in `Logs\Installers` says *Defaulting to Cancel for suppressed message box (Retry/Cancel): The
+following process(es) use Git for Windows: grep (PID 22352) cut (PID 26720) tail (PID 14748) Please
+terminate those processes and retry.* On CPC-hsk-HSNE00X (2026-11-20..25) these were Git Bash tools left
+running for five days (same pids in all five failures), not in the catalog's `processNames` (`git-bash`,
+`git`, `bash` - bash itself was gone). From the release after 1.1.58 the agent reads that message from
+winget's output and the end of the installer log. Such an attempt is no failure (no retry, history entry,
+event or toast); the executables named that still run in a user session (never session 0) are added to the
+update's processes as full paths (`PendingUpdate.InUseProcessPaths`, e.g.
+`C:\Program Files\Git\usr\bin\grep.exe`), so the next turn asks the user to close *grep, cut, tail* like any
+blocking application, and *Close apps and update* closes exactly those executables - not another product's
+`grep.exe`. Without anything to ask about (the tools had already ended) the automatic install waits 10
+minutes; the card says *The installer found its files in use; trying again at …*. After three such refusals
+in a row that the turn never saw coming, the next one is a normal failure. A newer version or a successful
+install forgets the learned paths. The catalog's `git` entry was left as it is: listing `grep`/`tail` by name
+would match every MSYS2 or Cygwin tool on a developer machine, and the orphans are caught by the installer's
+own message instead.
+
+### "The uninstaller of the installed … fails" (0x8A150030, Windows ADK)
+
+For packages whose manifest says `UpgradeBehavior: uninstallPrevious`, winget runs the installed version's
+uninstaller before the new installer. When that uninstaller fails, winget exits 0x8A150030 with *Starting
+package uninstall... Uninstall failed with exit code: 2148077575* (0x80091007; Windows ADK 10.1.28000.1 on
+H-PARALLELSVM, ten identical failures in November 2026). No retry can get past that, so from the release
+after 1.1.58 it is a failure (history entry, event, toast) with a reason that says what to do - *Repair or
+uninstall … by hand, then use its Update button* - and while the same version is installed it is not
+retried automatically and is left out of *Update all* (`PendingUpdate.UninstallFailedVersion`); the card's
+own *Update* still tries. A newer package gets one automatic attempt.
+
 ## winget found no applicable upgrade, but winget upgrade lists the application
 
 Symptom: an update fails with *winget found no applicable upgrade for 'X' (User scope); installed

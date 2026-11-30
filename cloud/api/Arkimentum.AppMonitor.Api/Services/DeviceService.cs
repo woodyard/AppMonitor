@@ -237,7 +237,24 @@ public sealed class DeviceService(
                 LastError = Truncate(Normalize(u.LastError), 2000),
             }));
 
-        db.DeviceEvents.AddRange(report.Events.Select(e => new DeviceEvent
+        // An agent keeps the events of a report whose answer it did not get and sends them again with the next one, so an
+        // event stored by a report whose response was lost on the way back arrives twice (H-PARALLELSVM, a VM that loses its
+        // network: two identical "Google Chrome failed" events, same OccurredUtc to the tick). The agent stamps each event once,
+        // so the same time, kind, application and text already stored for this device is that same event.
+        var fresh = report.Events;
+        if (report.Events.Count > 0)
+        {
+            var recent = await db.DeviceEvents.AsNoTracking()
+                .Where(e => e.DeviceId == device.Id)
+                .OrderByDescending(e => e.Id)
+                .Take(Math.Max(MaxEvents, options.MaxEventsPerDevice))
+                .Select(e => new { e.OccurredUtc, e.Kind, e.AppId, e.Message })
+                .ToListAsync(ct);
+            var known = new HashSet<string>(recent.Select(e => EventIdentity(e.OccurredUtc, e.Kind, e.AppId, e.Message)), StringComparer.Ordinal);
+            fresh = [.. report.Events.Where(e => known.Add(EventIdentity(e.OccurredUtc, e.Kind, Truncate(Normalize(e.AppId), 128), Truncate(Normalize(e.Message), 2000))))];
+        }
+
+        db.DeviceEvents.AddRange(fresh.Select(e => new DeviceEvent
         {
             DeviceId = device.Id,
             OrganizationId = device.OrganizationId,
@@ -322,6 +339,13 @@ public sealed class DeviceService(
     }
 
     private static string? Normalize(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+
+    /// <summary>
+    /// What makes a reported event the same one again: its time to the millisecond (UTC; the SQLite store used in tests and
+    /// local development keeps less than the agent's ticks), kind, application and text (as stored: normalized, truncated).
+    /// </summary>
+    private static string EventIdentity(DateTimeOffset occurredUtc, ReportedEventKind kind, string? appId, string? message) =>
+        $"{occurredUtc.UtcTicks / TimeSpan.TicksPerMillisecond}|{(int)kind}|{appId?.ToUpperInvariant()}|{message}";
 
     private static string? Truncate(string? value, int max) =>
         value is null ? null : value.Length <= max ? value : value[..max];

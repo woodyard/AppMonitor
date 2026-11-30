@@ -138,6 +138,12 @@ public sealed class UpdateViewModel : ObservableObject
                 // The last attempt found Windows Installer busy; it is tried again by itself, so say when.
                 UpdateState.Available when _update.InstallerBusyUntilUtc is { } retry && _update.IsHeldForInstaller(DateTimeOffset.UtcNow)
                     => Strings.StateInstallerBusyRetry(TimeFormat.Absolute(retry)),
+                // The download server could not be reached; tried again by itself.
+                UpdateState.Available when _update.NetworkRetryUtc is { } offline && _update.IsHeldForNetwork(DateTimeOffset.UtcNow)
+                    => Strings.StateNetworkRetry(TimeFormat.Absolute(offline)),
+                // The installer would not run beside processes that used its files; asked to close them, or tried again.
+                UpdateState.Available when _update.InUseRetryUtc is { } inUse && _update.IsHeldForProcessesInUse(DateTimeOffset.UtcNow)
+                    => Strings.StateProcessesInUseRetry(TimeFormat.Absolute(inUse)),
                 // winget's package would only reinstall the installed version; the service checks it again at each turn.
                 UpdateState.Available when _update.MislabeledInstallerVersion is { } carried
                     => Strings.StateMislabeled(_update.AvailableVersion ?? string.Empty, carried),

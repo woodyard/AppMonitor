@@ -363,6 +363,7 @@ public sealed class DeviceServiceTests : IDisposable
         var identity = await EnrolledDeviceAsync();
         await _harness.Devices.ReportAsync(identity.Identity, NewReport(), "{}", default);
 
+        _harness.Time.Advance(TimeSpan.FromMinutes(5)); // a new event, not the first one again
         var second = NewReport();
         second.InstalledApps = [new ReportedApp { DisplayName = "Only one left", Context = InstallContext.System }];
         second.Updates = [];
@@ -375,6 +376,46 @@ public sealed class DeviceServiceTests : IDisposable
         var device = await _harness.Db.Devices.AsNoTracking().SingleAsync();
         Assert.Equal(0, device.PendingUpdateCount);
         Assert.Equal(0, device.FailedUpdateCount);
+    }
+
+    [Fact]
+    public async Task Report_SentAgainAfterALostAnswer_DoesNotDuplicateItsEvents()
+    {
+        // H-PARALLELSVM 2026-11-18 05:43:32: one "Google Chrome failed after 53 min 19 s" event stored twice - the agent kept the
+        // events of a report whose answer it never got and sent them again with the next one.
+        var identity = await EnrolledDeviceAsync();
+        var at = new DateTimeOffset(2026, 11, 18, 5, 43, 32, TimeSpan.Zero).AddTicks(8126316);
+        var failed = new ReportedEvent
+        {
+            OccurredUtc = at,
+            Kind = ReportedEventKind.InstallFailed,
+            AppId = "chrome",
+            Message = "Google Chrome failed after 53 min 19 s: winget upgrade failed with exit code -2147012889 (0x80072EE7).",
+            FromVersion = "157.0.8103.79",
+            ToVersion = "158.0.8127.37",
+        };
+        var first = NewReport();
+        first.Events = [failed];
+        await _harness.Devices.ReportAsync(identity.Identity, first, "{}", default);
+
+        var again = NewReport();
+        var later = new ReportedEvent { OccurredUtc = at.AddMinutes(81), Kind = ReportedEventKind.InstallFailed, AppId = "chrome", Message = "second" };
+        // The same Chrome event, an identical one within the report, and a new one.
+        again.Events = [failed, new ReportedEvent { OccurredUtc = at, Kind = ReportedEventKind.InstallFailed, AppId = "chrome", Message = "  " + failed.Message + " " }, later];
+        await _harness.Devices.ReportAsync(identity.Identity, again, "{}", default);
+
+        var stored = await _harness.Db.DeviceEvents.AsNoTracking().Where(e => e.AppId == "chrome").ToListAsync();
+        Assert.Equal(2, stored.Count);
+        Assert.Single(stored, e => e.Message == "second");
+        // Another kind, or another text, at the same moment is another event (two users' updates found by one scan).
+        var third = NewReport();
+        third.Events =
+        [
+            new ReportedEvent { OccurredUtc = at, Kind = ReportedEventKind.UpdateDetected, AppId = "chrome" },
+            new ReportedEvent { OccurredUtc = at, Kind = ReportedEventKind.InstallFailed, AppId = "chrome", Message = "for another user" },
+        ];
+        await _harness.Devices.ReportAsync(identity.Identity, third, "{}", default);
+        Assert.Equal(4, await _harness.Db.DeviceEvents.CountAsync(e => e.AppId == "chrome"));
     }
 
     [Fact]

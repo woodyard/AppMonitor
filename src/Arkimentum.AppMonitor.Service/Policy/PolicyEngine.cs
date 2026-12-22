@@ -798,6 +798,20 @@ public static class PolicyEngine
         u.PrefetchingSinceUtc = null;
     }
 
+    /// <summary>
+    /// The attempt ended without a result (an exception, the service stopping): an update still marked as installing is
+    /// available again, as after a restart of the service. A running countdown belonged to that attempt; what the user
+    /// asked for stays. Returns false, changing nothing, for an update in any other state.
+    /// </summary>
+    public static bool ReleaseInterrupted(PendingUpdate u)
+    {
+        if (u.State != UpdateState.Installing) return false;
+        u.State = UpdateState.Available;
+        u.ForceCloseAtUtc = null;
+        ClearInstallProgress(u);
+        return true;
+    }
+
     public static void MarkInstalled(PendingUpdate u, InstallResult result, DateTimeOffset now)
     {
         u.State = UpdateState.Installed;

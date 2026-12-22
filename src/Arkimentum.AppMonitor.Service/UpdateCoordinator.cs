@@ -67,6 +67,9 @@ public sealed class UpdateCoordinator : IAsyncDisposable
     private ServiceState _state = new();
     private volatile bool _scanInProgress;
     private volatile bool _scanRequested;
+    /// <summary>Set once <see cref="Initialize"/> has completed: only then is the state this instance holds the device's, to be saved at the end.</summary>
+    private volatile bool _initialized;
+    private int _disposed;
 
     public static readonly string ServiceVersion =
         Assembly.GetExecutingAssembly().GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion?.Split('+')[0]
@@ -118,6 +121,7 @@ public sealed class UpdateCoordinator : IAsyncDisposable
         BackfillInstallHistory(s);
         ImpersonationGuard.EnableDebugPrivilege(_logger);
         _pipe.Start();
+        _initialized = true;
         _logger.LogInformation("{Product} service {Version} started (pid {Pid}, user {User})",
             AgentSettings.ProductName, ServiceVersion, Environment.ProcessId, Environment.UserName);
     }
@@ -164,9 +168,10 @@ public sealed class UpdateCoordinator : IAsyncDisposable
 
     /// <summary>
     /// Loads the persisted state without starting the named-pipe server, for command-line entry points
-    /// (<c>--report-now</c>) that must not collide with the Windows service instance already serving the pipe.
+    /// (<c>--report-now</c>) that must not collide with the Windows service instance already serving the pipe. Read only:
+    /// the state belongs to that instance, so it is not saved again when this one is disposed.
     /// </summary>
-    public void LoadStateForCli() => _state = _store.Load(_settings.Reload());
+    public void LoadStateForCli() => _state = _store.Load(_settings.Reload(), readOnly: true);
 
     // =====================================================================================================================
     // Observation surface for the cloud sync service (additive; nothing else in the service uses these)
@@ -430,8 +435,11 @@ public sealed class UpdateCoordinator : IAsyncDisposable
             {
                 CorrectMsixBundleVersions(outcomes);
                 var prefetchedBefore = PrefetchedInstallers();
-                summary = PolicyEngine.Merge(_state.Updates, outcomes, checkedKeys, now);
-                var pruned = PolicyEngine.PruneUnconfigured(_state.Updates, apps);
+                // On a copy that then replaces the dictionary: other threads enumerate it without the lock (ServiceState.Updates).
+                var tracked = new Dictionary<string, PendingUpdate>(_state.Updates, StringComparer.OrdinalIgnoreCase);
+                summary = PolicyEngine.Merge(tracked, outcomes, checkedKeys, now);
+                var pruned = PolicyEngine.PruneUnconfigured(tracked, apps);
+                _state.Updates = tracked;
                 if (pruned > 0)
                     _logger.LogInformation("Dropped {Count} tracked update(s) of applications that are no longer configured, enabled or valid", pruned);
                 DeleteStalePrefetches(prefetchedBefore, now);
@@ -915,9 +923,27 @@ public sealed class UpdateCoordinator : IAsyncDisposable
         try { await InstallAtTurnAsync(snapshot, turnWait, ct).ConfigureAwait(false); }
         finally
         {
+            await ReleaseInterruptedInstallAsync(snapshot).ConfigureAwait(false);
             _runningInstallers.End(snapshot.PendingKey());
             _progress.End(snapshot.PendingKey());
         }
+    }
+
+    /// <summary>
+    /// The end of an attempt that never recorded a result (an exception on the way, the service stopping): an update still
+    /// marked as installing goes back to the queue. Left like that nothing would touch it again until the next start, since
+    /// neither a scan nor the policy tick changes an update that is being installed. Never throws.
+    /// </summary>
+    private async Task ReleaseInterruptedInstallAsync(PendingUpdate snapshot)
+    {
+        try
+        {
+            var key = snapshot.PendingKey();
+            if (Get(key) is not { State: UpdateState.Installing }) return;
+            _logger.LogWarning("{App}: the install attempt ended without a result; the update is available again", snapshot.DisplayName);
+            await MutateAsync(key, x => PolicyEngine.ReleaseInterrupted(x), CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex) { _logger.LogError(ex, "{App}: could not release the interrupted install", snapshot.DisplayName); }
     }
 
     /// <summary>What the agent's own update is doing while it replaces the agent (download included), or null.</summary>
@@ -2242,7 +2268,27 @@ public sealed class UpdateCoordinator : IAsyncDisposable
         return status;
     }
 
-    public Task BroadcastStateAsync(CancellationToken ct) => _pipe.BroadcastAsync(BuildState, ct);
+    /// <summary>
+    /// Sends every client its state. Never throws: it only tells the clients what has already happened, and a failure here
+    /// must not end the install or the scan that called it (they get the next one, a minute later at the latest).
+    /// </summary>
+    public async Task BroadcastStateAsync(CancellationToken ct)
+    {
+        try { await _pipe.BroadcastAsync(StateFor, ct).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { /* stopping; the caller's next wait says so */ }
+        catch (Exception ex) { _logger.LogWarning(ex, "Broadcasting the state failed"); }
+    }
+
+    /// <summary>The state for one client, or null when it could not be built: the other clients still get theirs.</summary>
+    private StateMessage? StateFor(PipeClientConnection conn)
+    {
+        try { return BuildState(conn); }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Building the state for {Client} failed", conn);
+            return null;
+        }
+    }
 
     // =====================================================================================================================
     // helpers
@@ -2292,8 +2338,11 @@ public sealed class UpdateCoordinator : IAsyncDisposable
         try
         {
             var prefetchedBefore = PrefetchedInstallers();
-            if (_state.Updates.Remove(key))
+            // On a copy, see ServiceState.Updates.
+            var tracked = new Dictionary<string, PendingUpdate>(_state.Updates, StringComparer.OrdinalIgnoreCase);
+            if (tracked.Remove(key))
             {
+                _state.Updates = tracked;
                 DeleteStalePrefetches(prefetchedBefore, DateTimeOffset.UtcNow);
                 _store.Save(_settings.Current, _state);
             }
@@ -2609,7 +2658,9 @@ public sealed class UpdateCoordinator : IAsyncDisposable
         _pipe.ClientConnected -= OnClientConnectedAsync;
         _pipe.ClientDisconnected -= OnClientDisconnectedAsync;
         _settings.Changed -= OnSettingsChanged;
-        _store.Save(_settings.Current, _state);
+        // Disposed twice when the service stops (Program and the host's container), and also in the command-line modes,
+        // which never loaded the state (or loaded it only to report it): saving there would replace the running service's.
+        if (Interlocked.Exchange(ref _disposed, 1) == 0 && _initialized) _store.Save(_settings.Current, _state);
         await Task.CompletedTask;
     }
 }

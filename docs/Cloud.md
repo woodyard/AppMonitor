@@ -213,7 +213,7 @@ in the tray shortens that: the agent pulls the configuration (commands included)
 | --- | --- | --- |
 | Scan now | `ScanNow` | Runs a full scan immediately, out of band with the scan interval. |
 | Report now | `ReportNow` | Sends a report from the current state without scanning first. |
-| Repair prerequisites | `RepairPrerequisites` | Runs the same check and repair as `--prerequisites` / `AutoInstallPrerequisites`. |
+| Repair prerequisites | `RepairPrerequisites` | Runs the same check and repair as `--prerequisites`, also with `AutoInstallPrerequisites = 0`; not with `WingetEnabled = 0`. |
 | Update agent | `UpdateAgent` | Runs the self-update check and installs a newer release if there is one, regardless of `AgentAutoUpdate`. |
 
 Each command carries a `commandId`. The agent lists the ones it has processed in

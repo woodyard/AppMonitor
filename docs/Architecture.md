@@ -319,7 +319,8 @@ flowchart TD
 - Outbound HTTPS required: `github.com` and `objects.githubusercontent.com` (the release assets),
   `aka.ms` (redirects), `nuget.org` (the VCLibs / UI.Xaml dependency packages) and the PowerShell
   Gallery (`www.powershellgallery.com`, `psg-prod-eastus.azureedge.net`) for the module route. With
-  `AutoInstallPrerequisites = 0` nothing of this runs and winget has to be provisioned in the image.
+  `AutoInstallPrerequisites = 0` the agent does none of this on its own, so winget has to be provisioned in the image; a
+  repair an administrator asks for still runs, unless `WingetEnabled = 0`.
 
 Settings: `AutoInstallPrerequisites`, `PrerequisiteCheckIntervalHours`, `WingetMinimumVersion` - see
 [Registry.md](Registry.md#prerequisites).

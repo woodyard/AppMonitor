@@ -254,8 +254,9 @@ survives its own parent exiting. It is run with:
 from the console, uses `$PSScriptRoot` only as the *default* for `-SourceRoot`, and skips the tray-agent
 launch when it is running as SYSTEM. Pass `-LogFile` to capture a transcript when there is no console.
 
-The configuration, `state.json`, `device.credential` and `cloud-config.json` all live outside the
-install folder and survive the upgrade untouched.
+The configuration, `state.json`, `device.credential`, `cloud-config.json` and `cloud-commands.json` (the
+remote commands already carried out, so none runs twice) all live outside the install folder and survive the
+upgrade untouched.
 
 `minimumSupportedVersion` is **advisory**: an agent below it logs a warning and updates; it is not a
 gate the server enforces.
@@ -277,8 +278,8 @@ forms and the manifest schema are in [`SelfUpdate.md`](SelfUpdate.md).
 
 ### Per-device keys
 
-The enrollment key is an **organization** secret, used exactly once per device and then never sent
-again. What authenticates every later call is a **per-device key** that only that device has:
+The enrollment key is an **organization** secret, used to enrol a device - and again only if the device
+ever has to re-enrol. What authenticates every other call is a **per-device key**:
 
 - issued by the server at enrolment and returned exactly once;
 - stored DPAPI-protected (`DataProtectionScope.LocalMachine`, with an application-specific entropy
@@ -290,9 +291,23 @@ again. What authenticates every later call is a **per-device key** that only tha
 - rotated by re-enrolling: delete `device.credential` and the agent enrols again, receives a new key
   and re-attaches to the same device record through `MachineGuid`.
 
-Compromise of the enrollment key lets someone register a *new* device in the organization - it does not
-let them read another device's data or impersonate it. Rotate it on the Enrollment page when a device
-that carried it is lost; devices that have already enrolled are unaffected.
+What the enrollment key is good for, and what it is not:
+
+- Whoever holds a valid key can register a device in the organization, and can enrol under the identity
+  of an existing one if they also know its `MachineGuid`: enrolment matches on that value, issues a new
+  device key and ends the previous one. The device then notices that its own key is refused and enrols
+  again. Every enrolment of a known device is in the audit log (`device.reenrolled`), and the entry says
+  whether the device was still active at the time.
+- It gives no access to the admin API or to another organization.
+- The key is provisioned to `HKLM`, where local users of the machine can read it. Treat it as known to
+  the fleet, not as a secret between the server and an administrator.
+- **Deleting** a device in the console ends its device key, but a machine that still has a valid
+  enrollment key enrols again by itself. To keep a machine out, rotate the enrollment key on the
+  Enrollment page as well (or remove the `Cloud*` values or the agent from the machine).
+
+Rotating the key does not affect devices that have already enrolled. Provision the new key to them all the
+same: a device whose key no longer works needs it to re-enrol, and until then it keeps its stored
+credential and tries again later.
 
 ### Hashing
 
@@ -303,8 +318,10 @@ that carried it is lost; devices that have already enrolled are unaffected.
   device key exists only in the enrolment response and in `device.credential` - which is why the
   console can rotate an enrollment key but never show an existing one again
   (`EnrollmentInfoResponse.EnrollmentKey` is populated only immediately after creation or rotation).
-- **Enrolment is rate-limited** per client IP and per organization, so the enrolment endpoint cannot be
-  used to grind at a key.
+- **Enrolment is rate-limited** per client address, counted before the key is checked, so the enrolment
+  endpoint cannot be used to grind at a key; and per organization, counted once the key has been
+  verified, so failed attempts from elsewhere do not use up the organization's own budget. The agent
+  honours the `Retry-After` it is given.
 - **Release packages.** Every downloaded package is hashed with SHA-256 and compared with the
   manifest's `sha256` before anything is extracted or executed. A mismatch aborts the update and is
   logged as an error; nothing is installed.
@@ -664,10 +681,13 @@ Check all three values are present and in the *64-bit* view
 (`Get-ItemProperty 'HKLM:\SOFTWARE\Arkimentum\AppMonitor' | Select Cloud*`). A 32-bit script writes to
 `WOW6432Node`, where the agent does not look. Then `--cloud-enroll` and read the error it prints.
 
-**`device.credential` exists but every call returns 401/403.**
+**`device.credential` exists but every call returns 401.**
 The device key was revoked, or the device was deleted in the console. The agent handles this itself: it
 logs *the cloud API rejected the device credential … the device will re-enroll* and enrols again on the
-next attempt, re-attaching to the same record by `MachineGuid`. Force it with `--cloud-enroll`; deleting
+next attempt, re-attaching to the same record by `MachineGuid`. If that is refused (the enrollment key was
+rotated, say), it keeps the stored credential and alternates between the two with a growing wait. A 401 or
+403 that does not come from the API itself - a proxy, a sign-in page, a stopped function app - is an
+ordinary failure: it is retried, and the credential is left alone. Force it with `--cloud-enroll`; deleting
 `%ProgramData%\Arkimentum\AppMonitor\device.credential` first is only needed if the file is corrupt.
 
 **Enrolment fails with an invalid key.**

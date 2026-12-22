@@ -124,10 +124,15 @@ query is scoped by the `OrganizationId` that came out of that lookup - never by 
 
 Enrollment matches on `(OrganizationId, MachineGuid)`, so a re-imaged machine re-attaches to its own history
 instead of becoming a duplicate. Every enrollment issues a **new** device key and invalidates the old one, which
-is also how key rotation works: re-enrol.
+is also how key rotation works: re-enrol. The match rests on the enrollment key and the `MachineGuid` alone, so
+whoever knows both can re-attach as that device; the audit log records every `device.reenrolled` and says whether
+the device was still active when its key was replaced.
 
-`POST /device/enroll` is rate-limited in memory, per source address (default 20 per 10 minutes) and per
-organization (default 200 per 10 minutes). The limiter is per worker instance - it is a brute-force brake, not a
+`POST /device/enroll` is rate-limited in memory: per source address before anything is looked up (default 100 per
+10 minutes, enough for a site whose devices share one public address), and per organization once the enrollment key
+has been verified (default 200 per 10 minutes), so failed attempts do not use up an organization's budget. The source
+address is the last public one in `X-Forwarded-For` - the one the platform appends - not what a client may have put
+in front of it. The limiter is per worker instance - it is a brute-force brake, not a
 quota. Guessing a key is a 2^256 problem; the limiter exists so that a leaked *organization id* cannot be used to
 hammer the endpoint cheaply.
 
@@ -162,8 +167,8 @@ covers the cross-tenant cases directly.
 
 | Threat | Mitigation | Residual risk |
 | --- | --- | --- |
-| **Enrollment key leaks** (a script, a ticket, an escaped image) | The key only lets an attacker *enrol a device* into the organization. It cannot read configuration for another device, cannot read inventory, and cannot reach the admin API. Rotate with `Rotate-EnrollmentKey.ps1`; enrolled devices are unaffected. | Between leak and rotation, an attacker can register a fake device and read the organization's configuration (application list, deadlines, URLs). Treat the organization configuration as "confidential to the customer", not as a secret. |
-| **Device key leaks** (a stolen disk) | The key is DPAPI-protected per machine by the agent. It is scoped to one device: it reads configuration and posts reports for that device only. Delete the device in the console to revoke it instantly. | An attacker with the key can post false inventory for that one device. |
+| **Enrollment key leaks** (a script, a ticket, an escaped image) | The key allows enrolling into this one organization. It cannot read inventory and cannot reach the admin API. Every re-enrollment of a known device is in the audit log, active devices marked. Rotate with `Rotate-EnrollmentKey.ps1`; enrolled devices are unaffected. | The key sits in `HKLM` on every device, readable by local users. Until it is rotated, a holder can register a device, or re-attach as an existing one whose `MachineGuid` they know (the real device then re-enrolls), and read the organization's configuration (application list, deadlines, URLs). Treat the organization configuration as "confidential to the customer", not as a secret. |
+| **Device key leaks** (a stolen disk) | The key is DPAPI-protected per machine by the agent. It is scoped to one device: it reads configuration and posts reports for that device only. Deleting the device in the console ends the key at once. | Whoever has the key can post false inventory for that one device. A deleted device enrolls again by itself while its enrollment key is valid: rotate that key too to keep the machine out. |
 | **Cross-tenant access** | `tid` -> `Organizations.EntraTenantId`, checked on every call; `GlobalAdmin` gated on the operator tenant. | A customer administrator who is deliberately given the role by Arkimentum. |
 | **Config poisoning** | The configuration drives installs that run as SYSTEM, so writes require the `AppMonitor.Admin` role and are validated against `SettingsSchema` before being stored. Every write is versioned and kept in `OrganizationConfigHistory` with who/when/comment. | A compromised customer administrator account. Enable Conditional Access / PIM on the role assignment. |
 | **Report flooding** | Reports are capped (5000 apps, 2000 updates, 1000 events, 200 acknowledgements) and per-device events are pruned to the newest 500. | A device can still post often; the Flex Consumption plan absorbs it and Application Insights shows it. |
@@ -838,7 +843,7 @@ Two smaller observations, no change required:
 | --- | --- |
 | Rotate an enrollment key | `.\Rotate-EnrollmentKey.ps1 -ServerUrl ... -ApiClientId ... -OrganizationId ...` |
 | Add an organization | `.\New-Organization.ps1 -ServerUrl ... -ApiClientId ... -Name ... -EntraTenantId ...` |
-| Revoke one device | `DELETE /api/v1/admin/organizations/{id}/devices/{deviceId}` - soft-deletes, clears the key hash and drops the snapshot |
+| Revoke one device | `DELETE /api/v1/admin/organizations/{id}/devices/{deviceId}` - soft-deletes, clears the key hash and drops the snapshot. The device enrolls again by itself as long as the enrollment key it has is valid; rotate the enrollment key as well to keep it out |
 | Deactivate an organization | set `Organizations.IsActive = 0`; enrollment is refused and every device credential stops working |
 | See who changed what | `AuditLog`, and `GET .../config/history` for configuration |
 | Find a device's raw reports | Blob `reports/{organizationId}/{deviceId}/{yyyy}/{MM}/*.json` |

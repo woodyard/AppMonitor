@@ -106,14 +106,16 @@ public sealed class StateStoreRecoveryTests : IDisposable
     }
 
     [Fact]
-    public async Task A_file_that_is_open_elsewhere_for_a_moment_is_still_read()
+    public void A_file_that_is_open_elsewhere_for_a_moment_is_still_read()
     {
         _store.Save(_settings, With("a"));
         var held = new FileStream(_path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
-        var release = Task.Run(async () => { await Task.Delay(300); held.Dispose(); });
+        // A thread of its own: on a busy build agent the thread pool can take longer than the store waits.
+        var release = new Thread(() => { Thread.Sleep(300); held.Dispose(); });
+        release.Start();
 
         Assert.Equal(["a"], Apps(_store.Load(_settings)));
-        await release;
+        release.Join();
         Assert.False(File.Exists(StateStore.UnreadablePathFor(_settings)));
     }
 

@@ -44,8 +44,8 @@ else
             <span>Show advanced</span>
         </label>
         <span class="spacer"></span>
-        <button type="button" class="btn btn-quiet" @onclick="OpenCatalogAsync">Add from catalog</button>
-        <button type="button" class="btn btn-quiet" @onclick="() => { _customId = string.Empty; _addingCustom = true; }">Add custom</button>
+        <button type="button" class="btn btn-quiet" disabled="@Workspace.IsBusy" @onclick="OpenCatalogAsync">Add from catalog</button>
+        <button type="button" class="btn btn-quiet" disabled="@Workspace.IsBusy" @onclick="() => { _customId = string.Empty; _addingCustom = true; }">Add custom</button>
     </div>
 
     <div class="master-detail">
@@ -94,21 +94,23 @@ else
                         </p>
                     </div>
                     <div class="button-row">
-                        <button type="button" class="btn btn-quiet" @onclick="() => StartDuplicate(selected)">Duplicate</button>
-                        <button type="button" class="btn btn-danger" @onclick="() => _confirmRemove = true">Remove</button>
+                        <button type="button" class="btn btn-quiet" disabled="@Workspace.IsBusy" @onclick="() => StartDuplicate(selected)">Duplicate</button>
+                        <button type="button" class="btn btn-danger" disabled="@Workspace.IsBusy" @onclick="() => _confirmRemove = true">Remove</button>
                     </div>
                 </header>
 
-                @foreach (var group in selected.Groups.Where(g => g.IsShown(Workspace.ShowAdvanced)))
-                {
-                    <section class="setting-group">
-                        <h3>@group.Category</h3>
-                        @foreach (var row in group.Rows.Where(r => r.IsShown(Workspace.ShowAdvanced)))
-                        {
-                            <SettingRowEditor Row="row" OnChanged="StateHasChanged" />
-                        }
-                    </section>
-                }
+                <fieldset class="editor-fields" disabled="@Workspace.IsBusy">
+                    @foreach (var group in selected.Groups.Where(g => g.IsShown(Workspace.ShowAdvanced)))
+                    {
+                        <section class="setting-group">
+                            <h3>@group.Category</h3>
+                            @foreach (var row in group.Rows.Where(r => r.IsShown(Workspace.ShowAdvanced)))
+                            {
+                                <SettingRowEditor Row="row" OnChanged="StateHasChanged" />
+                            }
+                        </section>
+                    }
+                </fieldset>
             }
         </section>
     </div>
@@ -207,6 +209,12 @@ else
                         ? null
                         : Workspace.Editor.Apps.FirstOrDefault(a => a.AppId.Equals(InitialAppId, StringComparison.OrdinalIgnoreCase)))
                     ?? Workspace.Editor.Apps.FirstOrDefault();
+    }
+
+    protected override void OnOrganizationSwitched()
+    {
+        _selected = null;
+        _addingCatalog = _addingCustom = _duplicating = _confirmRemove = false;
     }
 
     protected override async Task OnInitializedAsync()

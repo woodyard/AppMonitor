@@ -75,7 +75,14 @@ else
     {
         if (OrganizationId is not { } id) return;
         var since = _sinceDays > 0 ? DateTimeOffset.UtcNow.AddDays(-_sinceDays) : (DateTimeOffset?)null;
-        _page = await Api.GetEventsAsync(id, since, _pageNumber, PageSize);
+        var page = await Api.GetEventsAsync(id, since, _pageNumber, PageSize);
+        if (id == OrganizationId) _page = page;
+    }
+
+    protected override void OnOrganizationSwitched()
+    {
+        _page = null;
+        _pageNumber = 1;
     }
 
     private async Task SinceChangedAsync(ChangeEventArgs args)

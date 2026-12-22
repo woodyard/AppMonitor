@@ -67,7 +67,10 @@ public sealed class OrganizationState
         {
             Me = await _api.GetMeAsync().ConfigureAwait(false);
             var remembered = await ReadRememberedAsync().ConfigureAwait(false);
-            Current = Organizations.FirstOrDefault(o => o.OrganizationId == remembered) ?? Organizations.FirstOrDefault();
+            // A re-read keeps the organization on screen; the remembered one is for the first load.
+            Current = Organizations.FirstOrDefault(o => o.OrganizationId == Current?.OrganizationId)
+                      ?? Organizations.FirstOrDefault(o => o.OrganizationId == remembered)
+                      ?? Organizations.FirstOrDefault();
         }
         catch (Exception ex)
         {
@@ -82,8 +85,9 @@ public sealed class OrganizationState
         var organization = Organizations.FirstOrDefault(o => o.OrganizationId == organizationId);
         if (organization is null || organization.OrganizationId == Current?.OrganizationId) return;
         Current = organization;
-        await WriteRememberedAsync(organizationId).ConfigureAwait(false);
+        // First tell the pages, then remember: nobody may work on with the previous organization's data meanwhile.
         Changed?.Invoke();
+        await WriteRememberedAsync(organizationId).ConfigureAwait(false);
     }
 
     /// <summary>Replaces the summary of the current organization after something changed its counters.</summary>

@@ -160,8 +160,16 @@ else
     protected override async Task LoadAsync()
     {
         if (OrganizationId is not { } id) return;
-        _items = await Api.GetInventoryAsync(id, null, _onlyUnmonitored);
+        var items = await Api.GetInventoryAsync(id, null, _onlyUnmonitored);
+        if (id != OrganizationId) return;
+        _items = items;
         _selected.RemoveWhere(key => !_items.Any(i => Key(i) == key && CanSelect(i)));
+    }
+
+    protected override void OnOrganizationSwitched()
+    {
+        _items = [];
+        _selected.Clear();
     }
 
     private async Task ToggleUnmonitoredAsync(ChangeEventArgs args)
@@ -212,10 +220,14 @@ else
     /// </summary>
     private async Task AddSelectedAsync()
     {
+        var organization = OrganizationId;
         await RunAsync(Workspace.EnsureLoadedAsync);
-        if (!Workspace.HasDocument)
+        if (organization != OrganizationId) return;   // the ticked rows belonged to the other organization
+        if (!Workspace.HasDocument || Workspace.IsBusy)
         {
-            Error = "The organization configuration could not be loaded, so nothing was added.";
+            Error = Workspace.IsBusy
+                ? "The organization configuration is being updated, so nothing was added. Try again in a moment."
+                : "The organization configuration could not be loaded, so nothing was added.";
             return;
         }
 

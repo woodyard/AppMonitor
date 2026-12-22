@@ -34,7 +34,7 @@
                         <td class="wrap">@Display.OrNone(entry.Comment)</td>
                         <td class="right">
                             <button type="button" class="btn btn-quiet" @onclick="() => ViewAsync(entry)">View</button>
-                            <button type="button" class="btn btn-quiet" disabled="@Workspace.IsCurrent(entry)"
+                            <button type="button" class="btn btn-quiet" disabled="@(Workspace.IsBusy || Workspace.IsCurrent(entry))"
                                     @onclick="() => RestoreAsync(entry)">Restore</button>
                         </td>
                     </tr>

@@ -46,16 +46,18 @@ else
         <span class="muted">@Workspace.Editor.GlobalRows.Count(r => r.IsOverridden) of @Workspace.Editor.GlobalRows.Count set</span>
     </div>
 
-    @foreach (var group in Groups)
-    {
-        <section class="card setting-group">
-            <h2>@group.Category</h2>
-            @foreach (var row in Rows(group))
-            {
-                <SettingRowEditor Row="row" OnChanged="StateHasChanged" />
-            }
-        </section>
-    }
+    <fieldset class="editor-fields" disabled="@Workspace.IsBusy">
+        @foreach (var group in Groups)
+        {
+            <section class="card setting-group">
+                <h2>@group.Category</h2>
+                @foreach (var row in Rows(group))
+                {
+                    <SettingRowEditor Row="row" OnChanged="StateHasChanged" />
+                }
+            </section>
+        }
+    </fieldset>
 
     @if (Groups.Count == 0)
     {

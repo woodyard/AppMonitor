@@ -16,6 +16,9 @@
     right: compact, dismissable, and a plain notice fades out by itself.
 *@
 
+@* Closing the tab, reloading or leaving for another site asks first while there is something unpublished. *@
+<NavigationLock ConfirmExternalNavigation="@Workspace.IsDirty" />
+
 @if (Workspace.HasDocument && (OnEditorPage || Workspace.IsDirty || Workspace.HasConflict))
 {
     <div class="publish-footer @(Workspace.IsDirty || Workspace.HasConflict ? "publish-open" : "publish-quiet")">
@@ -77,8 +80,8 @@
                     <div class="toast-title">Somebody else published first</div>
                     <div>@Workspace.Error</div>
                     <div class="toast-actions">
-                        <button type="button" class="btn btn-quiet" @onclick="Workspace.ResolveWithTheirsAsync">Reload theirs</button>
-                        <button type="button" class="btn btn-danger" @onclick="Workspace.ResolveWithMineAsync">Publish mine over it</button>
+                        <button type="button" class="btn btn-quiet" disabled="@Workspace.IsBusy" @onclick="Workspace.ResolveWithTheirsAsync">Reload theirs</button>
+                        <button type="button" class="btn btn-danger" disabled="@(!Workspace.CanPublishOver)" @onclick="PublishOverAsync">Publish mine over it</button>
                     </div>
                 </div>
             </div>
@@ -164,8 +167,18 @@
 
     private async Task PublishAsync()
     {
-        var comment = _comment;
-        await Workspace.PublishAsync(comment);
+        await Workspace.PublishAsync(_comment);
+        ClearCommentWhenDone();
+    }
+
+    private async Task PublishOverAsync()
+    {
+        await Workspace.ResolveWithMineAsync(_comment);
+        ClearCommentWhenDone();
+    }
+
+    private void ClearCommentWhenDone()
+    {
         if (!Workspace.IsDirty && !Workspace.HasConflict) _comment = string.Empty;
     }
 

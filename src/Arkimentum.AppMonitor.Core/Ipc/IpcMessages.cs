@@ -52,6 +52,11 @@ public enum IpcClientKind
     Tray = 0,
     /// <summary>An administrative or diagnostic client: may read state and request scans, never receives user-context work.</summary>
     Admin = 1,
+    /// <summary>
+    /// Assigned by the service, never sent by a client: one that claims to be more than a tray agent without running elevated
+    /// (<see cref="PipeServer.AcceptKind"/>). It may read state like a tray, but gets no user-context work and no admin rights.
+    /// </summary>
+    Observer = 2,
 }
 
 public sealed class HelloMessage : IpcMessage

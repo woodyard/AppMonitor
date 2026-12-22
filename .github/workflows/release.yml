@@ -20,35 +20,42 @@ permissions:
 
 # One release at a time: two runs for the same tag (a tag deleted and pushed again while the first run was still
 # going) once uploaded the zip from one build and the manifest from the other, and the agents refused the package
-# because the hashes did not match.
+# because the hashes did not match. Grouped by version, so a run started by hand for a version and the run of its tag wait
+# for each other: both groups are called release-v1.2.3 (the input is documented as being without the leading v).
 concurrency:
-  group: release-${{ github.ref }}
+  group: ${{ github.event_name == 'workflow_dispatch' && format('release-v{0}', inputs.version) || format('release-{0}', github.ref_name) }}
   cancel-in-progress: false
 
 jobs:
   release:
     name: Build and publish
     runs-on: windows-latest
+    # Actions are pinned to a commit: a tag such as v4 can be moved to other code, and this job publishes what every agent
+    # installs. Values from outside reach the scripts as environment variables, never as part of the script text.
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up .NET
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
         with:
           dotnet-version: '10.x'
 
       - name: Resolve version, tag and channel
         id: version
         shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          if ('${{ github.event_name }}' -eq 'workflow_dispatch') {
-            $version = '${{ inputs.version }}'.Trim().TrimStart('v')
+          if ($env:EVENT_NAME -eq 'workflow_dispatch') {
+            $version = $env:INPUT_VERSION.Trim().TrimStart('v')
             $tag = "v$version"
           } else {
-            $tag = '${{ github.ref_name }}'
+            $tag = $env:REF_NAME
             $version = $tag.TrimStart('v')
           }
-          if ($version -notmatch '^\d+\.\d+\.\d+(\.\d+)?(-[0-9A-Za-z.-]+)?$') {
+          if ($version -notmatch '\A\d+\.\d+\.\d+(\.\d+)?(-[0-9A-Za-z.-]+)?\z') {
             throw "Version '$version' is not a valid version number."
           }
           $channel = if ($tag -like '*-preview*') { 'preview' } else { 'stable' }
@@ -59,32 +66,40 @@ jobs:
 
       - name: Build release package
         shell: pwsh
-        run: ./deploy/Build-Release.ps1 -Version '${{ steps.version.outputs.version }}'
+        # Not named VERSION: MSBuild takes environment variables for properties of the same name.
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: ./deploy/Build-Release.ps1 -Version $env:RELEASE_VERSION
 
       - name: Write manifest.json
         id: manifest
         shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          RELEASE_CHANNEL: ${{ steps.version.outputs.channel }}
+          REPOSITORY: ${{ github.repository }}
         run: |
-          $version = '${{ steps.version.outputs.version }}'
-          $tag     = '${{ steps.version.outputs.tag }}'
+          $version = $env:RELEASE_VERSION
+          $tag     = $env:RELEASE_TAG
           $zip     = "artifacts/Arkimentum.AppMonitor-$version.zip"
           if (-not (Test-Path $zip)) { throw "Build-Release.ps1 did not produce $zip." }
           $file = Get-Item $zip
           $manifest = [ordered]@{
             version         = $version
-            channel         = '${{ steps.version.outputs.channel }}'
-            packageUrl      = "https://github.com/${{ github.repository }}/releases/download/$tag/Arkimentum.AppMonitor-$version.zip"
+            channel         = $env:RELEASE_CHANNEL
+            packageUrl      = "https://github.com/$env:REPOSITORY/releases/download/$tag/Arkimentum.AppMonitor-$version.zip"
             sha256          = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
             sizeBytes       = $file.Length
             publishedUtc    = (Get-Date).ToUniversalTime().ToString('o')
-            releaseNotesUrl = "https://github.com/${{ github.repository }}/releases/tag/$tag"
+            releaseNotesUrl = "https://github.com/$env:REPOSITORY/releases/tag/$tag"
           }
           $json = $manifest | ConvertTo-Json -Depth 5
           $json | Set-Content -Path 'artifacts/manifest.json' -Encoding utf8
           Write-Host $json
 
       - name: Publish GitHub release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           name: ${{ steps.version.outputs.tag }}

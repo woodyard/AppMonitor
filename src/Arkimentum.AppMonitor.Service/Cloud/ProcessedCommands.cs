@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Arkimentum.AppMonitor.Security;
 using Microsoft.Extensions.Logging;
 
 namespace Arkimentum.AppMonitor.Service.Cloud;
@@ -44,10 +45,7 @@ public sealed class ProcessedCommands
         if (_ids.Count > Capacity) _ids.RemoveRange(0, _ids.Count - Capacity);
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
-            var tmp = _path + ".tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(_ids));
-            File.Move(tmp, _path, overwrite: true);
+            AtomicFile.Write(_path, JsonSerializer.SerializeToUtf8Bytes(_ids));
         }
         catch (Exception ex)
         {

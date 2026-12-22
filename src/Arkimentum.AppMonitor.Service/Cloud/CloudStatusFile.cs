@@ -1,6 +1,7 @@
 using Arkimentum.AppMonitor.Cloud;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Arkimentum.AppMonitor.Security;
 using Microsoft.Extensions.Logging;
 
 namespace Arkimentum.AppMonitor.Service.Cloud;
@@ -45,10 +46,7 @@ public sealed class CloudStatusFile
         {
             lock (_lock)
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
-                var tmp = FilePath + ".tmp";
-                File.WriteAllText(tmp, JsonSerializer.Serialize(status, Json));
-                File.Move(tmp, FilePath, overwrite: true);
+                AtomicFile.Write(FilePath, JsonSerializer.SerializeToUtf8Bytes(status, Json));
             }
         }
         catch (Exception ex)

@@ -1097,10 +1097,14 @@ $svc = "$env:ProgramFiles\Arkimentum\AppMonitor\Service\Arkimentum.AppMonitor.Se
 
 ### Enrolled, but every call fails with 401 or 403
 
-The device key was revoked, or the device record was deleted in the console. The agent recovers on its
-own - the log says *the cloud API rejected the device credential … the device will re-enroll* and it
+A 401 from the API itself (code `unauthorized`) means that the device key was revoked, or the device record was
+deleted in the console. A 403, or a 401 that comes from something in between such as a proxy, says nothing about the
+credential: the agent keeps it and tries again later.
+
+After the API's own 401 the agent recovers on its own - the log says *the cloud API rejected the device credential … the device will re-enroll* and it
 enrols again on the next attempt, re-attaching to its existing record through `MachineGuid` rather than
-creating a duplicate. To force it now:
+creating a duplicate. When the enrollment is refused (the key was rotated, for example), the stored credential is kept
+and tried again. To force an enrollment now:
 
 ```powershell
 & "$env:ProgramFiles\Arkimentum\AppMonitor\Service\Arkimentum.AppMonitor.Service.exe" --cloud-enroll
@@ -1114,6 +1118,18 @@ unreadable.
 DPAPI could not unprotect the file - usually because it was copied from another machine (in a disk
 image, for example). Harmless: delete it and let the device enrol again. Never include
 `device.credential` in a reference image.
+
+### Files were moved to `SetAside`
+
+The data folder `%ProgramData%\Arkimentum\AppMonitor` may be written by SYSTEM and administrators only. The service checks
+that at every start. A file or folder that another account owns or could have changed is not used; it is moved to
+`SetAside\` (administrators only) and the log says so (`Data folder: ...`). Nothing needs to be done: the organization
+configuration is downloaded again, and the device enrolls again if its credential was among them. If `state.json` was
+moved, deferrals and deadlines start over; to keep them, look at the file, and if you trust it, copy it back from an
+elevated prompt while the service is stopped.
+
+`--cloud-status` shows *NOT USED* and the reason next to a cached configuration the service does not apply, for example one
+that belongs to another organization than the configured one.
 
 ### A published configuration has no effect
 
@@ -1196,22 +1212,22 @@ or inspects the body, or a package that is genuinely not the one that was publis
 ### It installed and now the service will not start
 
 The self-updater runs the installer from the extracted package:
-`Install-ArkimentumAppMonitor.ps1 -SourceRoot <temp> -NoSampleApps -SkipPrerequisites -Force`, detached
-as SYSTEM. Check, in order:
+`Install-ArkimentumAppMonitor.ps1 -SourceRoot <temp> -NoSampleApps -SkipPrerequisites`, detached
+as SYSTEM. Check, in order, from an **elevated** PowerShell (the package folders are closed to other users):
 
 ```powershell
 Get-Service ArkimentumAppMonitor | Format-List *
 sc.exe qc ArkimentumAppMonitor     # binPath must point into %ProgramFiles%\Arkimentum\AppMonitor\Service
 $upd = "$env:ProgramData\Arkimentum\AppMonitor\AgentUpdates"
 Get-ChildItem $upd -Recurse -Depth 1
-Get-Content (Join-Path $upd '<version>\install.log') -Tail 100   # the installer's own output
+Get-Content (Join-Path $upd '<version>-<random>\install.log') -Tail 100   # the installer's own output
 Get-Content "$env:ProgramData\Arkimentum\AppMonitor\update-pending.json"
 ```
 
 `install.log` is where the failure will be: the self-updater redirects the installer's output there.
 `update-pending.json` records the attempt, and the next service start turns it into either an *Agent
 updated* log line or a failed-update warning. The downloaded package and the extracted payload are
-kept under `AgentUpdates\<version>\` (the two most recent versions), so you can run the installer by
+kept under `AgentUpdates\<version>-<random>\` (the two most recent), so you can run the installer by
 hand from there - add `-LogFile` to capture a fresh transcript. Configuration, `state.json`,
 `device.credential` and `cloud-config.json` all live outside the install folder and are never touched
 by an upgrade.

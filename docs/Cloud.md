@@ -233,10 +233,10 @@ sequenceDiagram
         F-->>S: version, channel, packageUrl, sha256, sizeBytes,<br/>publishedUtc, minimumSupportedVersion, releaseNotesUrl
         S->>S: channel matches? version newer (or = AgentTargetVersion)?
         opt Yes
-            S->>F: GET packageUrl -> %ProgramData%\Arkimentum\AppMonitor\AgentUpdates\<version>\package.zip
+            S->>F: GET packageUrl -> %ProgramData%\Arkimentum\AppMonitor\AgentUpdates\<version>-<random>\
             S->>S: SHA-256 of the download == manifest sha256, else abort and log
-            S->>S: Extract to AgentUpdates\<version>\payload
-            S->>I: Start detached as SYSTEM:<br/>-SourceRoot <payload> -NoSampleApps -SkipPrerequisites -Force
+            S->>S: Extract into the same folder
+            S->>I: Start detached as SYSTEM:<br/>-SourceRoot <that folder> -NoSampleApps -SkipPrerequisites
             I->>I: Stop the service, mirror the binaries, reconfigure, start the service
         end
     end
@@ -247,8 +247,10 @@ survives its own parent exiting. It is run with:
 
 - `-SourceRoot <extracted folder>` - a temporary folder, not the install folder;
 - `-NoSampleApps` - an upgrade must never re-create the starter applications;
-- `-SkipPrerequisites` - winget was already dealt with by the running agent;
-- `-Force` - overwrite the binaries and reconfigure the service definition without asking.
+- `-SkipPrerequisites` - winget was already dealt with by the running agent.
+
+(Agents up to 1.1.58 also pass `-Force`. Since 1.1.59 that only concerns the sample applications; an existing service is
+always reconfigured in place.)
 
 `Install-ArkimentumAppMonitor.ps1` is written for exactly this: it asks no questions, reads nothing
 from the console, uses `$PSScriptRoot` only as the *default* for `-SourceRoot`, and skips the tray-agent
@@ -265,7 +267,7 @@ Before it hands over, the updater writes `update-pending.json` in the state dire
 to-version, start time). The next service start reads it: a changed version is logged as *Agent
 updated* and reported as an `AgentUpdated` event, and a version that has not changed after 30 minutes
 is logged as a failed update. The installer's own output is captured in
-`AgentUpdates\<version>\install.log`, and the two most recent package folders are kept so a failed
+`AgentUpdates\<version>-<random>\install.log` (readable only when elevated), and the two most recent package folders are kept so a failed
 update can be inspected.
 
 An update is postponed while an application install is running, or while a previous agent update
@@ -656,7 +658,7 @@ Get-Content "$env:ProgramData\Arkimentum\AppMonitor\cloud-status.json" | Convert
 ```
 
 Self-update state is kept separately: `update-pending.json` while an update is in flight, and
-`AgentUpdates\<version>\install.log` for the installer's own output.
+`AgentUpdates\<version>-<random>\install.log` for the installer's own output (readable only when elevated).
 
 ### Service switches
 
@@ -721,8 +723,8 @@ body, or a package that is not the one that was published. The download is delet
 installed. Re-run `--update-now`; if it repeats, the release itself is wrong.
 
 **Self-update ran but the new version is not there.**
-Read `%ProgramData%\Arkimentum\AppMonitor\AgentUpdates\<version>\install.log` - the installer's own
-output - and `update-pending.json`, which the next service start turns into either an *Agent updated*
+Read `%ProgramData%\Arkimentum\AppMonitor\AgentUpdates\<version>-<random>\install.log` (elevated) - the
+installer's own output - and `update-pending.json`, which the next service start turns into either an *Agent updated*
 log line or a failed-update warning. The extracted payload is still in that folder, so the installer
 can be re-run from it by hand.
 

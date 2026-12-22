@@ -17,12 +17,14 @@
          shortcut for the admin console (unless -NoAdminConsole). Should anything fail before the
          service is running again, it is started with the binaries in place and the script fails.
       3. Creates %ProgramData%\Arkimentum\AppMonitor\Logs (the service writes there as LocalSystem;
-         the tray agent logs to each user's %LOCALAPPDATA% and needs no shared folder).
-      4. Creates or reconfigures the ArkimentumAppMonitor service (LocalSystem, delayed auto-start)
-         including description and failure/restart actions.
+         the tray agent logs to each user's %LOCALAPPDATA% and needs no shared folder) and sets the
+         permissions of the data folder: SYSTEM and Administrators write, Users read.
+      4. Creates the ArkimentumAppMonitor service (LocalSystem, delayed auto-start), or reconfigures it
+         in place when it exists (it is never deleted here), including description and failure/restart
+         actions.
       5. Registers the "Arkimentum AppMonitor" event log source in the Application log.
       6. Writes default preferences under HKLM\SOFTWARE\Arkimentum\AppMonitor - only values that do not
-         exist yet (or all of them with -Force), plus optional sample app policies.
+         exist yet or that are passed on the command line - plus optional sample app policies.
       7. Adds the HKLM Run value ArkimentumAppMonitorTray as a logon fallback for the tray agent.
       8. Starts the service and launches the tray agent for the current interactive user.
       9. Runs the prerequisite check once (Arkimentum.AppMonitor.Service.exe --prerequisites), which
@@ -58,13 +60,16 @@
     Binaries land in <InstallDir>\Service, <InstallDir>\Tray and <InstallDir>\Admin.
 
 .PARAMETER ScanIntervalMinutes
-    Preference value ScanIntervalMinutes (5-10080). Default when not yet configured: 240.
+    Preference value ScanIntervalMinutes (5-10080). Default when not yet configured: 240. An existing
+    value is only replaced when you pass the parameter.
 
 .PARAMETER NotificationIntervalMinutes
-    Preference value NotificationIntervalMinutes (1-10080). Default when not yet configured: 240.
+    Preference value NotificationIntervalMinutes (1-10080). Default when not yet configured: 240. An
+    existing value is only replaced when you pass the parameter.
 
 .PARAMETER LogLevel
-    Preference value LogLevel. Default when not yet configured: Information.
+    Preference value LogLevel. Default when not yet configured: Information. An existing value is only
+    replaced when you pass the parameter.
 
 .PARAMETER CloudServerUrl
     Preference value CloudServerUrl (REG_SZ): base URL of the AppMonitor cloud API, for example
@@ -118,8 +123,10 @@
     per-machine pages (--local) and the headless --export / --import are deprecated.
 
 .PARAMETER Force
-    Overwrite existing preference values (including sample apps) instead of leaving them alone, and
-    re-create the service definition even if it already exists.
+    Overwrite the values of the sample apps that already exist instead of leaving them alone. Nothing
+    else: general preferences are only replaced by the parameters passed on the command line, and an
+    existing service is always reconfigured in place. (Agents up to 1.1.58 pass -Force when they update
+    themselves, together with -NoSampleApps.)
 
 .EXAMPLE
     .\Install-ArkimentumAppMonitor.ps1
@@ -250,6 +257,7 @@ $LogDirectory       = Join-Path $ProgramDataRoot 'Logs'
 $script:StepNumber = 0
 # True while this run has the service stopped (see the trap after "Stopping the service").
 $script:AgentDown = $false
+$script:ScExitCode = 0
 
 function Write-Step {
     param([Parameter(Mandatory)][string]$Message)
@@ -276,16 +284,102 @@ function Get-ServiceOrNull {
     Get-Service -Name $Name -ErrorAction SilentlyContinue
 }
 
+function ConvertTo-CommandLine {
+    <#
+        Joins arguments the way Windows programs take them apart again. Windows PowerShell does not do that for an argument
+        with quotes of its own: the quotes around the service path were lost, and the path was registered without them.
+    #>
+    param([Parameter(Mandatory)][AllowEmptyString()][string[]]$Arguments)
+    $quoted = foreach ($argument in $Arguments) {
+        if ($argument -and $argument -notmatch '[\s"]') { $argument; continue }
+        # Backslashes count double only in front of a quote, the closing one included.
+        '"' + (($argument -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"'
+    }
+    return ($quoted -join ' ')
+}
+
 function Invoke-Sc {
+    <# Runs sc.exe and returns its output; the exit code is in $script:ScExitCode. #>
     param(
         [Parameter(Mandatory)][string[]]$Arguments,
         [switch]$IgnoreFailure
     )
-    $output = & "$env:SystemRoot\System32\sc.exe" @Arguments 2>&1
-    if ($LASTEXITCODE -ne 0 -and -not $IgnoreFailure) {
-        throw ("sc.exe {0} failed with exit code {1}: {2}" -f ($Arguments -join ' '), $LASTEXITCODE, ($output -join ' '))
+    $start = New-Object System.Diagnostics.ProcessStartInfo
+    $start.FileName = "$env:SystemRoot\System32\sc.exe"
+    $start.Arguments = ConvertTo-CommandLine $Arguments
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $process = [System.Diagnostics.Process]::Start($start)
+    try {
+        $output = $process.StandardOutput.ReadToEnd().Trim()
+        $process.WaitForExit()
+        $script:ScExitCode = $process.ExitCode
+    } finally { $process.Dispose() }
+    if ($script:ScExitCode -ne 0 -and -not $IgnoreFailure) {
+        throw ("sc.exe {0} failed with exit code {1}: {2}" -f ($Arguments -join ' '), $script:ScExitCode, $output)
     }
     return $output
+}
+
+function Set-AgentService {
+    <#
+        Creates the service, or reconfigures the existing one in place, and returns which of the two it was. An existing
+        service is never deleted first: while any process holds a handle to it (the Services console, monitoring software)
+        Windows only marks it for deletion, a new one cannot be created, and the device is left without its agent. A service
+        that somebody else has marked for deletion is waited for.
+    #>
+    param([int]$TimeoutSeconds = 60)
+    $definition = @('binPath=', ('"{0}"' -f $serviceExe), 'start=', 'delayed-auto',
+                    'obj=', 'LocalSystem', 'DisplayName=', $ServiceDisplayName)
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ($true) {
+        $verb = if (Get-ServiceOrNull -Name $ServiceName) { 'config' } else { 'create' }
+        $output = Invoke-Sc -Arguments (@($verb, $ServiceName) + $definition) -IgnoreFailure
+        $code = $script:ScExitCode
+        if ($code -eq 0) { return $verb }
+        # 1060 = it has gone since it was looked up, 1072 = marked for deletion, 1073 = it exists after all
+        if (@(1060, 1072, 1073) -notcontains $code -or (Get-Date) -ge $deadline) {
+            throw ("sc.exe {0} {1} failed with exit code {2}: {3}" -f $verb, $ServiceName, $code, $output)
+        }
+        Start-Sleep -Seconds 2
+    }
+}
+
+function Protect-DataFolder {
+    <#
+        Sets the permissions of %ProgramData%\Arkimentum\AppMonitor (SYSTEM and Administrators write, Users read) and moves
+        aside what other accounts have put there. The installed service does the work (--protect-data), so the rules exist
+        once, and it does the same at every start; a failure here is therefore a warning, never a failed installation.
+        Returns $true when everything could be done.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Executable,
+        [int]$TimeoutSeconds = 120
+    )
+    try {
+        $start = New-Object System.Diagnostics.ProcessStartInfo
+        $start.FileName = $Executable
+        $start.Arguments = '--protect-data'
+        $start.UseShellExecute = $false
+        $start.CreateNoWindow = $true
+        $start.RedirectStandardOutput = $true
+        $process = [System.Diagnostics.Process]::Start($start)
+        try {
+            $reading = $process.StandardOutput.ReadToEndAsync()
+            if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
+                try { $process.Kill() } catch { }
+                throw "it did not finish within $TimeoutSeconds seconds"
+            }
+            foreach ($line in @($reading.Result -split "`r?`n" | Where-Object { $_ })) {
+                if ($line.StartsWith('WARNING: ')) { Write-Warning $line.Substring(9) } else { Write-Info $line }
+            }
+            return ($process.ExitCode -eq 0)
+        } finally { $process.Dispose() }
+    } catch {
+        Write-Warning ("The permissions of the data folder could not be set now: {0}. The service does it when it starts." -f $_.Exception.Message)
+        return $false
+    }
 }
 
 function Stop-AgentProcesses {
@@ -344,18 +438,19 @@ function Copy-Payload {
 function Set-PreferenceValue {
     <#
         Writes a value under HKLM\SOFTWARE\Arkimentum\AppMonitor.
-        Existing values are kept unless -Force was passed to the script or -Always is used.
+        Existing values are kept unless -Always is used, or -Overwritable for a value that the script's -Force may replace.
     #>
     param(
         [Parameter(Mandatory)][string]$Path,
         [Parameter(Mandatory)][string]$Name,
         [Parameter(Mandatory)][AllowEmptyString()]$Value,
         [Parameter(Mandatory)][ValidateSet('DWord', 'String', 'MultiString')][string]$Type,
-        [switch]$Always
+        [switch]$Always,
+        [switch]$Overwritable
     )
     if (-not (Test-Path -LiteralPath $Path)) { New-Item -Path $Path -Force | Out-Null }
     $existing = Get-ItemProperty -LiteralPath $Path -Name $Name -ErrorAction SilentlyContinue
-    if ($null -ne $existing -and -not $Force -and -not $Always) {
+    if ($null -ne $existing -and -not $Always -and -not ($Force -and $Overwritable)) {
         Write-Info ("Kept existing {0}\{1}" -f (Split-Path -Leaf $Path), $Name)
         return
     }
@@ -490,12 +585,17 @@ Stop-AgentProcesses
 
 # From here until the service is started again the device has no running agent. Whatever fails in between, it must
 # not stay that way (a self-update whose tray copy failed once left a device without its service until the next
-# reboot): the service is started again with whatever binaries are in place, and the installation still fails.
+# reboot): the service is started again with whatever binaries are in place - and registered again first, should it be
+# missing - and the installation still fails.
 $script:AgentDown = [bool]$existingService
 trap {
-    if ($script:AgentDown -and -not $NoStart -and (Get-ServiceOrNull -Name $ServiceName)) {
+    if ($script:AgentDown -and -not $NoStart) {
         Write-Warning ("The installation failed: {0}" -f $_.Exception.Message)
         try {
+            if (-not (Get-ServiceOrNull -Name $ServiceName)) {
+                Set-AgentService | Out-Null
+                Write-Warning 'The service was missing and has been registered again.'
+            }
             Start-Service -Name $ServiceName -ErrorAction Stop
             Write-Warning 'The service was started again with the binaries that are in place.'
         } catch {
@@ -554,35 +654,17 @@ Write-Step 'Creating data folders'
 if ($PSCmdlet.ShouldProcess($LogDirectory, 'Create log folder')) {
     New-Item -ItemType Directory -Path $LogDirectory -Force | Out-Null
     Write-Info "Service log folder: $LogDirectory"
-    Write-Info 'Default ACLs are correct: only the service (LocalSystem) writes here.'
+    if (Protect-DataFolder -Executable $serviceExe) {
+        Write-Info ("{0}: SYSTEM and Administrators write, Users read." -f $ProgramDataRoot)
+    }
     Write-Info 'Tray agents log to %LOCALAPPDATA%\Arkimentum\AppMonitor\Logs in each user profile.'
 }
 
 # --------------------------------------------------------------------------------- service
 
 Write-Step 'Creating / updating the Windows service'
-$existingService = Get-ServiceOrNull -Name $ServiceName
-if ($existingService -and $Force) {
-    if ($PSCmdlet.ShouldProcess($ServiceName, 'Delete service (-Force)')) {
-        Invoke-Sc -Arguments @('delete', $ServiceName) -IgnoreFailure | Out-Null
-        Start-Sleep -Seconds 2
-        $existingService = Get-ServiceOrNull -Name $ServiceName
-    }
-}
-
-$binPath = '"{0}"' -f $serviceExe
-if ($existingService) {
-    if ($PSCmdlet.ShouldProcess($ServiceName, 'Reconfigure service')) {
-        Invoke-Sc -Arguments @('config', $ServiceName, 'binPath=', $binPath, 'start=', 'delayed-auto',
-                               'obj=', 'LocalSystem', 'DisplayName=', $ServiceDisplayName) | Out-Null
-        Write-Info 'Existing service reconfigured.'
-    }
-} else {
-    if ($PSCmdlet.ShouldProcess($ServiceName, 'Create service')) {
-        Invoke-Sc -Arguments @('create', $ServiceName, 'binPath=', $binPath, 'start=', 'delayed-auto',
-                               'obj=', 'LocalSystem', 'DisplayName=', $ServiceDisplayName) | Out-Null
-        Write-Info 'Service created.'
-    }
+if ($PSCmdlet.ShouldProcess($ServiceName, 'Create or reconfigure service')) {
+    if ((Set-AgentService) -eq 'config') { Write-Info 'Existing service reconfigured.' } else { Write-Info 'Service created.' }
 }
 
 if ($PSCmdlet.ShouldProcess($ServiceName, 'Set description and recovery actions')) {
@@ -729,7 +811,7 @@ if ($NoSampleApps) {
             if (-not (Test-Path -LiteralPath $appKey)) { New-Item -Path $appKey -Force | Out-Null }
             Write-Info ("App: {0}" -f $app.AppId)
             foreach ($entry in $app.Values.GetEnumerator()) {
-                Set-PreferenceValue -Path $appKey -Name $entry.Key -Value $entry.Value.Value -Type $entry.Value.Type
+                Set-PreferenceValue -Path $appKey -Name $entry.Key -Value $entry.Value.Value -Type $entry.Value.Type -Overwritable
             }
         }
     }
@@ -848,7 +930,7 @@ if ($hasAdminPayload) {
     } else {
         Write-Host "  Start Menu       : $adminShortcut"
     }
-    Write-Host "  Admin log        : $LogDirectory\Arkimentum.AppMonitor.Admin_yyyyMMdd.log"
+    Write-Host '  Admin log        : %LOCALAPPDATA%\Arkimentum\AppMonitor\Logs\Arkimentum.AppMonitor.Admin_yyyyMMdd.log'
 } else {
     Write-Host '  Admin console    : not in this payload'
 }

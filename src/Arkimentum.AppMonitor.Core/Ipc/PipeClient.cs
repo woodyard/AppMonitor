@@ -13,16 +13,23 @@ public sealed class PipeClient : IAsyncDisposable
 {
     private readonly ILogger _logger;
     private readonly string _pipeName;
+    private readonly Func<NamedPipeClientStream, PipeServerIdentity.Check> _checkServer;
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private NamedPipeClientStream? _pipe;
     private StreamWriter? _writer;
     private CancellationTokenSource? _cts;
     private Task? _loop;
 
-    public PipeClient(ILogger<PipeClient> logger, string pipeName = AgentSettings.PipeName)
+    private string? _lastServerCheck;
+
+    public PipeClient(ILogger<PipeClient> logger, string pipeName = AgentSettings.PipeName) : this(logger, pipeName, PipeServerIdentity.CheckServer) { }
+
+    /// <summary>Test seam: <paramref name="checkServer"/> judges the process at the other end after each connect.</summary>
+    internal PipeClient(ILogger logger, string pipeName, Func<NamedPipeClientStream, PipeServerIdentity.Check> checkServer)
     {
         _logger = logger;
         _pipeName = pipeName;
+        _checkServer = checkServer;
     }
 
     public bool IsConnected => _pipe?.IsConnected == true;
@@ -50,6 +57,11 @@ public sealed class PipeClient : IAsyncDisposable
                 var pipe = new NamedPipeClientStream(".", _pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
                 await pipe.ConnectAsync(5000, ct).ConfigureAwait(false);
                 pipe.ReadMode = PipeTransmissionMode.Byte;
+                if (!IsAcceptableServer(pipe))
+                {
+                    pipe.Dispose();
+                    throw new IOException("The pipe is not served by the AppMonitor service");
+                }
                 _pipe = pipe;
                 _writer = new StreamWriter(pipe, new UTF8Encoding(false)) { AutoFlush = true, NewLine = "\n" };
                 delay = TimeSpan.FromSeconds(2);
@@ -93,6 +105,28 @@ public sealed class PipeClient : IAsyncDisposable
             try { await Task.Delay(delay, ct).ConfigureAwait(false); } catch (OperationCanceledException) { break; }
             delay = TimeSpan.FromSeconds(Math.Min(60, delay.TotalSeconds * 2));
         }
+    }
+
+    /// <summary>
+    /// Whether this really is the service, asked before anything is sent or believed. Only a definite "no" refuses; a check
+    /// that could not be made is logged and the connection goes on, because a wrong refusal would cut the user off from the
+    /// service. Logged when the answer changes, not at every reconnect.
+    /// </summary>
+    private bool IsAcceptableServer(NamedPipeClientStream pipe)
+    {
+        PipeServerIdentity.Check check;
+        try { check = _checkServer(pipe); }
+        catch (Exception ex) { check = new PipeServerIdentity.Check(PipeServerVerdict.Unknown, ex.Message); }
+        var refused = check.Verdict == PipeServerVerdict.Foreign;
+        var text = $"{check.Verdict}: {check.Reason}";
+        if (text != _lastServerCheck)
+        {
+            _lastServerCheck = text;
+            if (refused) _logger.LogError("Not connecting to pipe {Pipe}: {Reason}. Trying again later", _pipeName, check.Reason);
+            else if (check.Verdict == PipeServerVerdict.Unknown) _logger.LogWarning("Could not verify the server of pipe {Pipe} ({Reason}); connecting anyway", _pipeName, check.Reason);
+            else _logger.LogInformation("Server of pipe {Pipe} verified: {Reason}", _pipeName, check.Reason);
+        }
+        return !refused;
     }
 
     public async Task<bool> SendAsync(IpcMessage message, CancellationToken ct = default)

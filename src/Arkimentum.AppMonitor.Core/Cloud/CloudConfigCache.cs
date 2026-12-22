@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Arkimentum.AppMonitor.Configuration;
+using Arkimentum.AppMonitor.Security;
 using Microsoft.Extensions.Logging;
 
 namespace Arkimentum.AppMonitor.Cloud;
@@ -27,17 +28,53 @@ public sealed class CloudConfigCache
     private readonly object _lock = new();
     private CachedCloudConfig? _memory;
     private DateTime _memoryStamp;
+    private readonly Func<CachedCloudConfig, string?>? _rejection;
+    private string? _loggedRejection;
 
-    public CloudConfigCache(ILogger<CloudConfigCache> logger, string stateDirectory)
+    /// <param name="rejection">
+    /// Why the cached configuration must not be used here (see <see cref="RejectionReason"/>), or null when it may; asked at
+    /// every <see cref="Load"/>. Without it whatever is cached is returned, which is what the admin console shows.
+    /// </param>
+    public CloudConfigCache(ILogger<CloudConfigCache> logger, string stateDirectory, Func<CachedCloudConfig, string?>? rejection = null)
     {
         _logger = logger;
+        _rejection = rejection;
         _path = Path.Combine(stateDirectory, "cloud-config.json");
     }
 
     public string FilePath => _path;
 
-    /// <summary>Returns the cached configuration or null. Cheap: re-reads the file only when its timestamp changed.</summary>
+    /// <summary>
+    /// The cached configuration belongs to the organization this device is configured for and enrolled with. Anything else -
+    /// left from an earlier organization, or not from the cloud at all - is no configuration for this device; the next poll
+    /// fetches the right one. The enrollment does not need the network, so an offline start keeps its configuration. Pure.
+    /// </summary>
+    public static string? RejectionReason(CachedCloudConfig cached, DeviceCredential? credential, string? configuredServerUrl, string? configuredOrganizationId)
+    {
+        if (string.IsNullOrWhiteSpace(configuredServerUrl) || !Guid.TryParse(configuredOrganizationId, out var organization)) return "no cloud organization is configured";
+        if (credential is null) return "the device is not enrolled";
+        if (cached.OrganizationId != organization) return $"it belongs to organization {cached.OrganizationId}, not to the configured {organization}";
+        if (credential.OrganizationId != organization) return $"the device is enrolled with organization {credential.OrganizationId}, not with the configured {organization}";
+        return string.Equals(credential.ServerUrl.TrimEnd('/'), configuredServerUrl.Trim().TrimEnd('/'), StringComparison.OrdinalIgnoreCase)
+            ? null
+            : $"the device is enrolled with {credential.ServerUrl}, not with the configured {configuredServerUrl}";
+    }
+
+    /// <summary>Returns the cached configuration, or null when there is none or it may not be used here. Cheap: re-reads the file only when its timestamp changed.</summary>
     public CachedCloudConfig? Load()
+    {
+        var cached = Read();
+        if (cached is null || _rejection is null) return cached;
+        string? reason;
+        try { reason = _rejection(cached); }
+        catch (Exception ex) { reason = "it could not be checked: " + ex.Message; }
+        if (reason is not null && reason != _loggedRejection)
+            _logger.LogWarning("The cached organization configuration {Version} at {Path} is not used: {Reason}", cached.ConfigVersion, _path, reason);
+        _loggedRejection = reason;
+        return reason is null ? cached : null;
+    }
+
+    private CachedCloudConfig? Read()
     {
         lock (_lock)
         {
@@ -72,10 +109,7 @@ public sealed class CloudConfigCache
         };
         lock (_lock)
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
-            var tmp = _path + ".tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(cached, CloudJson.Options));
-            File.Move(tmp, _path, overwrite: true);
+            AtomicFile.Write(_path, JsonSerializer.SerializeToUtf8Bytes(cached, CloudJson.Options));
             _memory = cached;
             _memoryStamp = File.GetLastWriteTimeUtc(_path);
         }

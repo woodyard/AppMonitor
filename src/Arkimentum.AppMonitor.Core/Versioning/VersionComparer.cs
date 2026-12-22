@@ -5,8 +5,8 @@ namespace Arkimentum.AppMonitor.Versioning;
 /// <summary>
 /// Lenient version comparison for vendor version strings ("26.02.00.0", "153.0.8010.37", "v8.7.1", "1.2.3-beta", "2024.1").
 /// Numeric segments compare numerically; textual segments compare ordinal-ignore-case. Missing trailing segments count as
-/// zero ("1.2" == "1.2.0"). Text ranks below zero, so "1.2.3" &gt; "1.2.3-beta"; a single letter that does not follow a
-/// hyphen is a revision and ranks between zero and one ("1.1.1" &lt; "1.1.1w" &lt; "1.1.1.1").
+/// zero ("1.2" == "1.2.0"). Text ranks below zero, so "1.2.3" &gt; "1.2.3-beta"; a single letter is a revision and ranks
+/// between zero and one ("1.1.1" &lt; "1.1.1w" &lt; "1.1.1.1"), unless a hyphen precedes or a digit follows it ("3.13.0b1").
 /// A label says nothing about the order and is left out: build metadata ("7.7.0+abc123") and a parenthesised suffix
 /// ("9.0.1 (x64)"), unless it is a plain number ("21.0.5+11", "6.2.0 (46690)"), which is a segment like any other.
 /// </summary>
@@ -32,8 +32,12 @@ public static partial class VersionComparer
     {
         if (string.IsNullOrWhiteSpace(available)) return false;
         if (IsUnknown(installed)) return true;
-        var (c, x, y) = FirstDifference(available, installed);
-        return c > 0 && !(x.Number == 0 && y is { Text.Length: > 1, PreRelease: false });
+        if (Compare(available, installed) <= 0) return false;
+
+        var (newer, current) = (Tokenize(Normalize(available)), Tokenize(Normalize(installed)));
+        var at = 0;
+        while (at < newer.Count && at < current.Count && newer[at].CompareTo(current[at]) == 0) at++;
+        return !(at < current.Count && current[at] is { Text: not null, PreRelease: false, Revision: false } && newer.Skip(at).All(t => t.Number == 0));
     }
 
     public static bool IsUnknown(string? version) =>
@@ -49,16 +53,13 @@ public static partial class VersionComparer
         return v;
     }
 
-    public static int Compare(string? a, string? b) => FirstDifference(a, b).Result;
-
-    /// <summary>The comparison and the two segments that decided it.</summary>
-    private static (int Result, Token A, Token B) FirstDifference(string? a, string? b)
+    public static int Compare(string? a, string? b)
     {
         var na = Normalize(a);
         var nb = Normalize(b);
-        if (na.Length == 0 && nb.Length == 0) return default;
-        if (na.Length == 0) return (-1, default, default);
-        if (nb.Length == 0) return (1, default, default);
+        if (na.Length == 0 && nb.Length == 0) return 0;
+        if (na.Length == 0) return -1;
+        if (nb.Length == 0) return 1;
 
         var ta = Tokenize(na);
         var tb = Tokenize(nb);
@@ -68,9 +69,9 @@ public static partial class VersionComparer
             var x = i < ta.Count ? ta[i] : Token.Zero;
             var y = i < tb.Count ? tb[i] : Token.Zero;
             var c = x.CompareTo(y);
-            if (c != 0) return (c, x, y);
+            if (c != 0) return c;
         }
-        return default;
+        return 0;
     }
 
     private static List<Token> Tokenize(string v)
@@ -88,14 +89,18 @@ public static partial class VersionComparer
             }
             else
             {
-                var preRelease = (m.Index > 0 && v[m.Index - 1] == '-') || PreReleaseWords.Contains(s, StringComparer.OrdinalIgnoreCase);
-                list.Add(new Token(null, s, preRelease));
+                var afterHyphen = m.Index > 0 && v[m.Index - 1] == '-';
+                var beforeDigit = m.Index + s.Length < v.Length && char.IsAsciiDigit(v[m.Index + s.Length]);
+                list.Add(new Token(null, s,
+                    // "3.13.0b1", but not "9.0.1 x64"
+                    PreRelease: afterHyphen || PreReleaseWords.Contains(s, StringComparer.OrdinalIgnoreCase) || (s.Length == 1 && beforeDigit && s is not ("x" or "X")),
+                    Revision: s.Length == 1 && !afterHyphen && !beforeDigit));
             }
         }
         return list;
     }
 
-    private readonly record struct Token(decimal? Number, string? Text, bool PreRelease = false) : IComparable<Token>
+    private readonly record struct Token(decimal? Number, string? Text, bool PreRelease = false, bool Revision = false) : IComparable<Token>
     {
         public static readonly Token Zero = new(0, null);
 
@@ -108,6 +113,6 @@ public static partial class VersionComparer
         }
 
         /// <summary>Text, zero, a revision letter, any other number.</summary>
-        private int Rank => Number is { } n ? n == 0 ? 1 : 3 : Text is { Length: 1 } && !PreRelease ? 2 : 0;
+        private int Rank => Number is { } n ? n == 0 ? 1 : 3 : Revision ? 2 : 0;
     }
 }

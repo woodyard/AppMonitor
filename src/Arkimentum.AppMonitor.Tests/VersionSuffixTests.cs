@@ -31,6 +31,7 @@ public class VersionSuffixTests
     [InlineData("3.0.0rc1", "3.0.0", -1)]
     [InlineData("3.0 Beta 2", "3.0", -1)]
     [InlineData("3.0.0rc2", "3.0.0-rc1", 1)]
+    [InlineData("3.13.0b1", "3.13.0", -1)]
     // a hyphen before a number is only a separator
     [InlineData("7.1.1-43", "7.1.1", 1)]
     [InlineData("7.1.1-43", "7.1.1-44", -1)]
@@ -46,7 +47,11 @@ public class VersionSuffixTests
     [InlineData("1.1.1", "1.1.1w", false)]
     [InlineData("9.0.1", "9.0.1 (x64)", false)]
     [InlineData("9.0.1", "9.0.1 x64", false)]
+    [InlineData("9.0.1.0", "9.0.1 x64", false)]
     [InlineData("9.0.2", "9.0.1 (x64)", true)]
+    [InlineData("9.0.2", "9.0.1 x64", true)]
+    [InlineData("10.0.1", "10 Pro", true)]
+    [InlineData("3.13.0", "3.13.0b1", true)]
     [InlineData("7.7.0", "7.7.0+abc123", false)]
     [InlineData("1.2.3", "1.2.3-beta", true)]
     // a word only the available version carries: it installs without it
@@ -61,7 +66,7 @@ public class VersionSuffixTests
     [Fact]
     public void The_order_is_consistent_over_every_combination()
     {
-        string[] versions = ["1.1", "1.1.0", "1.1-beta", "1.1-beta.2", "1.1rc1", "1.1a", "1.1.a", "1.1a.1", "1.1.0a", "1.1.0.1", "1.1.1", "1.1.0-3", "1.1+7", "1.1+x7", "1.1 (x64)", "1.1.0-rc", "1.0.9z", "beta", "r12"];
+        string[] versions = ["1.1", "1.1.0", "1.1-beta", "1.1-beta.2", "1.1rc1", "1.1a", "1.1b1", "1.1 x64", "1.1.a", "1.1a.1", "1.1.0a", "1.1.0.1", "1.1.1", "1.1.0-3", "1.1+7", "1.1+x7", "1.1 (x64)", "1.1.0-rc", "1.0.9z", "beta", "r12"];
         int Sign(string a, string b) => Math.Sign(VersionComparer.Compare(a, b));
 
         foreach (var a in versions)

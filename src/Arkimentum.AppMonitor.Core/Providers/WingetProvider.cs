@@ -3085,8 +3085,7 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
         if (!string.IsNullOrWhiteSpace(extra)) args.Append(' ').Append(extra.Trim());
     }
 
-    private static string Quote(string value) =>
-        value.IndexOfAny([' ', '\t', '"']) >= 0 ? "\"" + value.Replace("\"", "\\\"") + "\"" : value;
+    private static string Quote(string value) => CommandLineArgument.Quote(value);
 
     private static string FirstNonEmpty(params string?[] values) =>
         values.FirstOrDefault(v => !string.IsNullOrWhiteSpace(v)) ?? string.Empty;

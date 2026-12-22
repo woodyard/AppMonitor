@@ -187,6 +187,10 @@ This needs outbound HTTPS to `github.com` (and `objects.githubusercontent.com`),
 `psg-prod-eastus.azureedge.net`). On devices that cannot reach them, provision App Installer in the
 image and set `AutoInstallPrerequisites = 0`.
 
+`AutoInstallPrerequisites = 0` keeps the agent from repairing winget on its own. An administrator's
+explicit request (the admin console's button, the organization's *Repair prerequisites* command)
+still repairs it. With `WingetEnabled = 0` nothing uses winget, and neither installs it.
+
 Run the check by hand with
 `Arkimentum.AppMonitor.Service.exe --prerequisites` (exit code 0 = healthy, 2 = unhealthy, 1 = error);
 the admin console shows the same status on its Overview page, with an *Install or repair

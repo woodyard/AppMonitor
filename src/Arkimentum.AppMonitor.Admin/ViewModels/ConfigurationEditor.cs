@@ -45,6 +45,7 @@ public sealed partial class ConfigurationEditor : ObservableObject
     private SettingsDocument _organization = new();
     private string? _organizationName;
     private string _savedJson = string.Empty;
+    private SortedDictionary<string, SettingValue> _unknownGlobal = UnknownSettings.None;
     private bool _showAdvanced;
     private bool _isDirty;
     private bool _suspend;
@@ -141,6 +142,7 @@ public sealed partial class ConfigurationEditor : ObservableObject
         try
         {
             foreach (var row in GlobalRows) row.ValueChanged -= OnGlobalChanged;
+            _unknownGlobal = UnknownSettings.Of(values.Global, SettingsSchema.FindGlobal);
             GlobalRows = SettingsSchema.Global
                 .Select(def => new SettingRowViewModel(def,
                     values.Global.TryGetValue(def.Name, out var p) ? p : null,
@@ -203,11 +205,18 @@ public sealed partial class ConfigurationEditor : ObservableObject
     {
         var document = new SettingsDocument { Description = saved.Description };
         foreach (var (name, value) in saved.Global) document.Global[name] = value;
-        foreach (var (appId, values) in saved.Apps) document.Apps[appId] = values;
+        foreach (var (appId, values) in saved.Apps)
+        {
+            var app = document.GetOrAddApp(appId);
+            foreach (var (name, value) in values) app[name] = value;
+        }
         return document.ToJson();
     }
 
-    /// <summary>The document the editor currently describes.</summary>
+    /// <summary>
+    /// The document the editor currently describes, including the settings it was given that this build does not know
+    /// (<see cref="UnknownSettings"/>).
+    /// </summary>
     public SettingsDocument ToDocument()
     {
         // The description travels with the document: the editor does not show it, so it must not silently drop it.
@@ -216,6 +225,7 @@ public sealed partial class ConfigurationEditor : ObservableObject
         {
             if (row.ToValue() is { } value) document.Global[row.Name] = value;
         }
+        UnknownSettings.AddTo(document.Global, _unknownGlobal);
         foreach (var app in Apps)
         {
             if (!app.IsEditable) continue;   // policy-only and organization-only apps are never written locally
@@ -371,7 +381,7 @@ public sealed partial class ConfigurationEditor : ObservableObject
         var problems = new List<string>();
         problems.AddRange(GlobalRows.Where(r => r.HasError).Select(r => r.Error!));
         foreach (var app in Apps) problems.AddRange(app.Problems.Select(p => $"{app.AppId}: {p}"));
-        if (problems.Count == 0) problems.AddRange(document.Validate());
+        if (problems.Count == 0) problems.AddRange(UnknownSettings.KnownPartOf(document).Validate());
         Problems = problems;
 
         OnPropertyChanged(nameof(Problems), nameof(HasProblems), nameof(ProblemSummary), nameof(CanApply), nameof(DirtyText));

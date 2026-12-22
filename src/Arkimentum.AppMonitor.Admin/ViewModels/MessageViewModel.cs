@@ -13,19 +13,39 @@ public enum DialogTone
     Critical,
 }
 
-/// <summary>The brand-styled replacement for MessageBox: a title, a body, and one or two buttons.</summary>
+/// <summary>How a question with an alternative was answered. Closing the window any other way is <see cref="Cancel"/>.</summary>
+public enum DialogChoice
+{
+    Cancel,
+    Accept,
+    Alternative,
+}
+
+/// <summary>The brand-styled replacement for MessageBox: a title, a body, and one to three buttons.</summary>
 public sealed class MessageViewModel : DialogViewModel
 {
-    public MessageViewModel(string title, string message, DialogTone tone, string acceptText, string? cancelText)
+    public MessageViewModel(string title, string message, DialogTone tone, string acceptText, string? cancelText,
+        string? alternativeText = null)
     {
         Title = title;
         Message = message;
         Tone = tone;
         AcceptText = acceptText;
         CancelText = cancelText;
-        AcceptCommand = new RelayCommand(() => Close(true));
+        AlternativeText = alternativeText;
+        AcceptCommand = new RelayCommand(() => Answer(DialogChoice.Accept));
+        AlternativeCommand = new RelayCommand(() => Answer(DialogChoice.Alternative));
         CancelCommand = new RelayCommand(() => Close(false));
     }
+
+    private void Answer(DialogChoice choice)
+    {
+        Choice = choice;
+        Close(true);
+    }
+
+    /// <summary>What was pressed; stays <see cref="DialogChoice.Cancel"/> for Esc, the X and the cancel button.</summary>
+    public DialogChoice Choice { get; private set; } = DialogChoice.Cancel;
 
     public string Title { get; }
 
@@ -38,6 +58,11 @@ public sealed class MessageViewModel : DialogViewModel
     public string? CancelText { get; }
 
     public bool HasCancel => !string.IsNullOrEmpty(CancelText);
+
+    /// <summary>The second way forward between cancel and accept; most messages have none.</summary>
+    public string? AlternativeText { get; }
+
+    public bool HasAlternative => !string.IsNullOrEmpty(AlternativeText);
 
     public string Glyph => Tone switch
     {
@@ -52,6 +77,8 @@ public sealed class MessageViewModel : DialogViewModel
     public bool IsWarning => Tone == DialogTone.Warning;
 
     public ICommand AcceptCommand { get; }
+
+    public ICommand AlternativeCommand { get; }
 
     public ICommand CancelCommand { get; }
 }

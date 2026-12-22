@@ -30,6 +30,9 @@ public sealed class AppEditorViewModel : ObservableObject
     private readonly IDetectionTester? _tester;
     private readonly RelayCommand _testCommand;
 
+    /// <summary>Settings of this application that this build does not know; written back unchanged.</summary>
+    private readonly SortedDictionary<string, SettingValue> _unknown;
+
     private AppPolicy? _catalogEntry;
     private readonly string? _organizationName;
     private bool _showAdvanced;
@@ -58,6 +61,7 @@ public sealed class AppEditorViewModel : ObservableObject
         _globalValue = globalValue;
         _tester = tester;
 
+        _unknown = UnknownSettings.Of(preference, SettingsSchema.FindApp);
         Rows = SettingsSchema.App
             .Select(def => new SettingRowViewModel(def,
                 preference.TryGetValue(def.Name, out var p) ? p : null,
@@ -166,7 +170,7 @@ public sealed class AppEditorViewModel : ObservableObject
     public SettingRowViewModel Row(string name) =>
         Rows.First(r => r.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
 
-    /// <summary>The values to write for this application (empty when nothing is overridden).</summary>
+    /// <summary>The values to write for this application (empty when nothing is overridden), with the ones this build does not know.</summary>
     public SortedDictionary<string, SettingValue> ToValues()
     {
         var values = new SortedDictionary<string, SettingValue>(StringComparer.OrdinalIgnoreCase);
@@ -174,6 +178,7 @@ public sealed class AppEditorViewModel : ObservableObject
         {
             if (row.ToValue() is { } value) values[row.Name] = value;
         }
+        UnknownSettings.AddTo(values, _unknown);
         return values;
     }
 

@@ -45,7 +45,10 @@
 
         <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="0,0,8,0">
             <StackPanel Margin="4,0,4,24">
-                <ItemsControl ItemsSource="{Binding Editor.GlobalGroups}" ItemTemplate="{StaticResource SettingGroupTemplate}" />
+                <!-- Not while a load or a publish runs: its answer rebuilds every row, and an edit typed meanwhile would be lost. -->
+                <ItemsControl ItemsSource="{Binding Editor.GlobalGroups}"
+                              ItemTemplate="{StaticResource SettingGroupTemplate}"
+                              IsEnabled="{Binding Configuration.IsBusy, Converter={StaticResource InverseBool}}" />
 
                 <!-- ==== version history -->
                 <Border Style="{StaticResource Card}" Margin="0,8,0,0">

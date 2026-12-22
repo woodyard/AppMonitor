@@ -462,6 +462,10 @@ public static class Strings
     public const string TipSignIn = "Sign in with Entra ID in your default browser";
     public const string TipSignOut = "Forget the cached token for this machine's user";
     public const string ConnectWorking = "Working…";
+    public const string ConnectBrowser = "Continue in your browser to sign in…";
+    public const string ConnectSignInCancelled = "The sign-in was cancelled.";
+    public const string CloudSignInTimedOut = "The sign-in was not completed in time. Press Sign in to try again.";
+    public const string TipCancelSignIn = "Stop waiting for the sign-in in the browser";
     public const string ConnectRestoring = "Restoring your previous sign-in…";
     public const string ConnectNotConnected = "Not connected.";
     public const string CloudSignInRequired = "Sign in to continue.";
@@ -608,6 +612,7 @@ public static class Strings
     public static string InventoryVersions(IEnumerable<string> parts) => string.Join(" · ", parts);
 
     public static string InventoryAdded(int added, int skipped) => DiscoverAdded(added, skipped);
+    public const string InventoryConfigurationBusy = "The organization configuration is being published, so nothing was added. Try again in a moment.";
     public const string InventoryConfigurationNotLoaded = "The organization configuration could not be loaded, so nothing was added. Open the Applications page, resolve the error shown there and try again.";
 
     // ---------------------------------------------------------------- organization configuration
@@ -629,6 +634,8 @@ public static class Strings
     public const string PublishCommentTitle = "Publish the organization configuration";
     public const string ConfirmDiscardOrganizationBody =
         "The organization configuration has unsaved changes. Leaving this page discards them.";
+    public const string ConfirmReloadOrganizationBody =
+        "The organization configuration has unsaved changes. Loading the published version again discards them.";
 
     public static string OrganizationConfigVersion(string version) => $"Version {version}";
 
@@ -638,9 +645,10 @@ public static class Strings
     public const string ConflictTitle = "The organization configuration changed";
     public const string ConflictBody =
         "Somebody else published a new version while you were editing. Reload to take their version (your edits are " +
-        "lost), or overwrite to publish yours on top of theirs.";
+        "lost), overwrite to publish yours on top of theirs, or keep editing and decide later.";
     public const string ConflictReload = "Reload";
     public const string ConflictOverwrite = "Overwrite";
+    public const string ConflictKeptNotice = "Not published: a newer version exists. Your edits are still here; publish again to choose.";
     public const string OverwroteNotice = "Published over the newer version.";
 
     public const string CardVersionHistory = "Version history";

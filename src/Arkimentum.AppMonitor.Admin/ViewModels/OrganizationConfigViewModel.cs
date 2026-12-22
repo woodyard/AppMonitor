@@ -93,7 +93,7 @@ public sealed class OrganizationConfigViewModel : ObservableObject
 
         _publishCommand = new RelayCommand(Publish, () => !_isBusy && HasDocument && Editor.CanApply);
         _discardCommand = new RelayCommand(Discard, () => !_isBusy && Editor.IsDirty);
-        _reloadCommand = new RelayCommand(Reload, () => !_isBusy && _session.OrganizationId is not null);
+        _reloadCommand = new RelayCommand(ReloadPressed, () => !_isBusy && _session.OrganizationId is not null);
         _restoreCommand = new RelayCommand<ConfigHistoryRowViewModel>(Restore, row => row is { CanRestore: true } && !_isBusy && HasDocument);
 
         Editor.Changed += OnEditorChanged;
@@ -179,7 +179,13 @@ public sealed class OrganizationConfigViewModel : ObservableObject
 
     private Task? _loadTask;
 
-    private void Reload() => _ = ReloadAsync();
+    /// <summary>The Reload button. Only the button asks: the other loads have no edits to lose, or have asked already.</summary>
+    private void ReloadPressed()
+    {
+        if (Editor.IsDirty &&
+            !_dialogs.Confirm(Strings.ConfirmDiscardTitle, Strings.ConfirmReloadOrganizationBody, Strings.Discard, Strings.KeepEditing)) return;
+        _ = ReloadAsync();
+    }
 
     /// <summary>One load at a time; a second request while one is running joins it instead of starting another.</summary>
     private Task ReloadAsync()
@@ -188,26 +194,41 @@ public sealed class OrganizationConfigViewModel : ObservableObject
         return _loadTask = ReloadCoreAsync();
     }
 
+    /// <summary>
+    /// Loads the selected organization's document. A load can outlast a switch to another organization (requests made
+    /// meanwhile join this task instead of starting their own), so an answer for an organization that is no longer
+    /// selected is dropped and the load starts over for the one that is.
+    /// </summary>
     private async Task ReloadCoreAsync()
     {
-        if (_session.OrganizationId is not { } id) return;
         IsBusy = true;
         Error = null;
         Notice = null;
         try
         {
-            var config = await _session.GetConfigAsync(CancellationToken.None).ConfigureAwait(true);
-            _store.Accept(config.Settings, config.ConfigVersion, config.UpdatedUtc, config.UpdatedBy);
-            Editor.Reload();
-            _loadedOrganization = id;
-            _log.LogInformation("Loaded organization configuration {Version} ({Global} global value(s), {Apps} application(s)).",
-                config.ConfigVersion, config.Settings.Global.Count, config.Settings.Apps.Count);
-            await LoadHistoryAsync().ConfigureAwait(true);
-        }
-        catch (Exception ex)
-        {
-            Error = CloudSession.Describe(ex);
-            _log.LogWarning(ex, "Loading the organization configuration failed.");
+            while (_session.OrganizationId is { } id)
+            {
+                try
+                {
+                    var config = await _session.GetConfigAsync(id, CancellationToken.None).ConfigureAwait(true);
+                    if (_session.OrganizationId == id)
+                    {
+                        _store.Accept(config.Settings, config.ConfigVersion, config.UpdatedUtc, config.UpdatedBy);
+                        Editor.Reload();
+                        _loadedOrganization = id;
+                        _log.LogInformation("Loaded organization configuration {Version} ({Global} global value(s), {Apps} application(s)).",
+                            config.ConfigVersion, config.Settings.Global.Count, config.Settings.Apps.Count);
+                        await LoadHistoryAsync(id).ConfigureAwait(true);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _log.LogWarning(ex, "Loading the organization configuration failed.");
+                    if (_session.OrganizationId == id) Error = CloudSession.Describe(ex);
+                }
+                if (_session.OrganizationId == id) break;
+                _log.LogInformation("Another organization was selected while the configuration of {Id} loaded; starting over.", id);
+            }
         }
         finally
         {
@@ -219,12 +240,13 @@ public sealed class OrganizationConfigViewModel : ObservableObject
     /// <summary>The newest page of history entries; the list is informational, so one page is enough.</summary>
     private const int HistoryPageSize = 20;
 
-    private async Task LoadHistoryAsync()
+    private async Task LoadHistoryAsync(Guid organization)
     {
         History.Clear();
         try
         {
-            var page = await _session.GetConfigHistoryAsync(1, HistoryPageSize, CancellationToken.None).ConfigureAwait(true);
+            var page = await _session.GetConfigHistoryAsync(organization, 1, HistoryPageSize, CancellationToken.None).ConfigureAwait(true);
+            if (_loadedOrganization != organization) return;
             foreach (var entry in page.Items.OrderByDescending(e => e.UpdatedUtc))
                 History.Add(new ConfigHistoryRowViewModel(entry, entry.ConfigVersion == _store.ConfigVersion));
             HistoryTotal = page.Total;
@@ -241,14 +263,20 @@ public sealed class OrganizationConfigViewModel : ObservableObject
 
     private async void Publish()
     {
+        if (_loadedOrganization is not { } organization) return;
         var comment = new TextInputViewModel(Strings.PublishCommentTitle, Strings.PublishCommentPrompt,
             string.Empty, Strings.ButtonPublish, _ => null);
         if (!_dialogs.ShowDialog(comment)) return;
-        await PublishAsync(comment.Text.Trim(), _store.ConfigVersion).ConfigureAwait(true);
+        await PublishAsync(organization, comment.Text.Trim(), _store.ConfigVersion).ConfigureAwait(true);
     }
 
-    private async Task PublishAsync(string? comment, string? baseVersion)
+    /// <summary>
+    /// Publishes the editor's document to <paramref name="organization"/>, the one it was loaded from. When another
+    /// organization has been selected meanwhile the editor no longer holds that document, and nothing is written.
+    /// </summary>
+    private async Task PublishAsync(Guid organization, string? comment, string? baseVersion)
     {
+        if (!StillEditing(organization)) return;
         IsBusy = true;
         Error = null;
         Notice = null;
@@ -257,26 +285,21 @@ public sealed class OrganizationConfigViewModel : ObservableObject
         {
             _log.LogInformation("Publishing the organization configuration ({Global} global value(s), {Apps} application(s)) over base version {Base}.",
                 document.Global.Count, document.Apps.Count, baseVersion ?? "(none)");
-            var response = await _session.PutConfigAsync(document, baseVersion, string.IsNullOrWhiteSpace(comment) ? null : comment,
+            var response = await _session.PutConfigAsync(organization, document, baseVersion, string.IsNullOrWhiteSpace(comment) ? null : comment,
                 CancellationToken.None).ConfigureAwait(true);
-            _store.Accept(response.Settings, response.ConfigVersion, response.UpdatedUtc, response.UpdatedBy);
-            Editor.Reload();
-            RestoredFrom = null;
-            Notice = Strings.PublishedNotice;
             _log.LogInformation("Published the organization configuration as version {Version}.", response.ConfigVersion);
-            await LoadHistoryAsync().ConfigureAwait(true);
+            await AcceptPublishedAsync(organization, response, Strings.PublishedNotice).ConfigureAwait(true);
         }
         catch (CloudException ex) when (ex.Status == HttpStatusCode.Conflict)
         {
             _log.LogInformation("The organization configuration was published by somebody else; asking what to do.");
             IsBusy = false;
-            await ResolveConflictAsync(comment, document).ConfigureAwait(true);
-            return;
+            await ResolveConflictAsync(organization, comment, document).ConfigureAwait(true);
         }
         catch (Exception ex)
         {
-            Error = CloudSession.Describe(ex);
             _log.LogWarning(ex, "Publishing the organization configuration failed.");
+            if (_loadedOrganization == organization) Error = CloudSession.Describe(ex);
         }
         finally
         {
@@ -285,38 +308,62 @@ public sealed class OrganizationConfigViewModel : ObservableObject
         }
     }
 
-    /// <summary>409: take theirs (Reload) or publish ours on top of theirs (Overwrite = re-GET, then PUT).</summary>
-    private async Task ResolveConflictAsync(string? comment, Configuration.SettingsDocument pending)
+    /// <summary>True while the editor holds this organization's document and it is still the selected one.</summary>
+    private bool StillEditing(Guid organization)
     {
-        var overwrite = _dialogs.Confirm(Strings.ConflictTitle, Strings.ConflictBody,
-            Strings.ConflictOverwrite, Strings.ConflictReload);
-        if (!overwrite)
+        if (_loadedOrganization == organization && _session.OrganizationId == organization) return true;
+        _log.LogWarning("Nothing was published: organization {Id} is no longer the one being edited.", organization);
+        return false;
+    }
+
+    /// <summary>The published document becomes the baseline, unless the editor has moved on to another organization.</summary>
+    private async Task AcceptPublishedAsync(Guid organization, OrganizationConfigResponse response, string notice)
+    {
+        if (_loadedOrganization != organization) return;
+        _store.Accept(response.Settings, response.ConfigVersion, response.UpdatedUtc, response.UpdatedBy);
+        Editor.Reload();
+        RestoredFrom = null;
+        Notice = notice;
+        await LoadHistoryAsync(organization).ConfigureAwait(true);
+    }
+
+    /// <summary>
+    /// 409: publish ours on top of theirs (Overwrite = re-GET, then PUT), take theirs (Reload), or - also what Esc and
+    /// the X mean - neither: the edits stay, on the version they started from, so the next publish asks again.
+    /// </summary>
+    private async Task ResolveConflictAsync(Guid organization, string? comment, Configuration.SettingsDocument pending)
+    {
+        if (_loadedOrganization != organization) return;
+        // Discarded while the publish was on its way (the administrator left the page): there is nothing left to choose.
+        var choice = Editor.IsDirty
+            ? _dialogs.Choose(Strings.ConflictTitle, Strings.ConflictBody, Strings.ConflictOverwrite, Strings.ConflictReload, Strings.KeepEditing)
+            : DialogChoice.Alternative;
+        if (choice == DialogChoice.Alternative)
         {
-            Reload();
+            await ReloadAsync().ConfigureAwait(true);
             return;
         }
+        if (choice != DialogChoice.Accept)
+        {
+            _log.LogInformation("Kept the pending edits over version {Base}; nothing was published.", _store.ConfigVersion ?? "(none)");
+            Notice = Strings.ConflictKeptNotice;
+            return;
+        }
+        if (!StillEditing(organization)) return;
 
         IsBusy = true;
         try
         {
-            var current = await _session.GetConfigAsync(CancellationToken.None).ConfigureAwait(true);
+            var current = await _session.GetConfigAsync(organization, CancellationToken.None).ConfigureAwait(true);
             _log.LogInformation("Overwriting organization configuration version {Version} with the pending edits.", current.ConfigVersion);
-            var response = await _session.PutConfigAsync(pending, current.ConfigVersion,
+            var response = await _session.PutConfigAsync(organization, pending, current.ConfigVersion,
                 string.IsNullOrWhiteSpace(comment) ? null : comment, CancellationToken.None).ConfigureAwait(true);
-            _store.Accept(response.Settings, response.ConfigVersion, response.UpdatedUtc, response.UpdatedBy);
-            Editor.Reload();
-            Notice = Strings.OverwroteNotice;
-            await LoadHistoryAsync().ConfigureAwait(true);
+            await AcceptPublishedAsync(organization, response, Strings.OverwroteNotice).ConfigureAwait(true);
         }
         catch (Exception ex)
         {
-            Error = CloudSession.Describe(ex);
             _log.LogWarning(ex, "Overwriting the organization configuration failed.");
-        }
-        finally
-        {
-            IsBusy = false;
-            RefreshHeader();
+            if (_loadedOrganization == organization) Error = CloudSession.Describe(ex);
         }
     }
 
@@ -324,7 +371,11 @@ public sealed class OrganizationConfigViewModel : ObservableObject
 
     private void Discard()
     {
-        if (!ConfirmDiscard()) return;
+        if (ConfirmDiscard()) DiscardEdits();
+    }
+
+    private void DiscardEdits()
+    {
         Editor.Discard();
         RestoredFrom = null;
         Notice = null;
@@ -338,7 +389,7 @@ public sealed class OrganizationConfigViewModel : ObservableObject
     /// </summary>
     private async void Restore(ConfigHistoryRowViewModel? row)
     {
-        if (row is not { CanRestore: true } || _session.OrganizationId is null) return;
+        if (row is not { CanRestore: true } || _loadedOrganization is not { } organization) return;
         if (Editor.IsDirty && !ConfirmDiscard()) return;
 
         IsBusy = true;
@@ -346,7 +397,8 @@ public sealed class OrganizationConfigViewModel : ObservableObject
         Notice = null;
         try
         {
-            var revision = await _session.GetConfigRevisionAsync(row.HistoryId, CancellationToken.None).ConfigureAwait(true);
+            var revision = await _session.GetConfigRevisionAsync(organization, row.HistoryId, CancellationToken.None).ConfigureAwait(true);
+            if (_loadedOrganization != organization) return;
             Editor.LoadPending(revision.Settings);
             RestoredFrom = revision.ConfigVersion;
             Notice = Strings.RestoredNotice(revision.ConfigVersion);
@@ -357,7 +409,7 @@ public sealed class OrganizationConfigViewModel : ObservableObject
         }
         catch (Exception ex)
         {
-            Error = CloudSession.Describe(ex);
+            if (_loadedOrganization == organization) Error = CloudSession.Describe(ex);
             _log.LogWarning(ex, "Loading configuration revision {HistoryId} failed.", row.HistoryId);
         }
         finally
@@ -381,8 +433,17 @@ public sealed class OrganizationConfigViewModel : ObservableObject
 
     public string RestoredBadge => Strings.RestoredFromVersion(_restoredFrom ?? string.Empty);
 
-    /// <summary>Called by the shell before it leaves an organization editor page with unsaved changes.</summary>
-    public bool ConfirmLeave() => !Editor.IsDirty || ConfirmDiscard();
+    /// <summary>
+    /// Called by the shell before it leaves an organization editor page, signs out or closes. A confirmed leave really
+    /// discards the edits: left in the editor they would go out with a later publish. False keeps the page open.
+    /// </summary>
+    public bool ConfirmLeave()
+    {
+        if (!Editor.IsDirty) return true;
+        if (!ConfirmDiscard()) return false;
+        DiscardEdits();
+        return true;
+    }
 
     private bool ConfirmDiscard() =>
         _dialogs.Confirm(Strings.ConfirmDiscardTitle, Strings.ConfirmDiscardOrganizationBody, Strings.Discard, Strings.KeepEditing);

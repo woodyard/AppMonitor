@@ -188,6 +188,10 @@ public sealed class OrganizationDevicesViewModel : ObservableObject
     private DeviceDetail? _detail;
     private Guid? _loadedOrganization;
 
+    private readonly LatestRequest _listRequests = new();
+    private readonly LatestRequest _detailRequests = new();
+    private int _busyCount;
+
     public OrganizationDevicesViewModel(ILogger<OrganizationDevicesViewModel> log, CloudSession session, IDialogService dialogs)
     {
         _log = log;
@@ -233,6 +237,19 @@ public sealed class OrganizationDevicesViewModel : ObservableObject
             if (SetProperty(ref _isBusy, value)) RaiseCanExecuteChanged();
         }
     }
+
+    /// <summary>
+    /// Requests overlap here (a search per keystroke, the details of a device clicked while another's load), so the page
+    /// is busy until the last of them has answered. The commands stay disabled that long: the pane may still show the
+    /// previous device.
+    /// </summary>
+    private void BeginBusy()
+    {
+        _busyCount++;
+        IsBusy = true;
+    }
+
+    private void EndBusy() => IsBusy = --_busyCount > 0;
 
     public string? Error
     {
@@ -354,11 +371,13 @@ public sealed class OrganizationDevicesViewModel : ObservableObject
     private async void Load(int page)
     {
         if (_session.OrganizationId is not { } id) return;
-        IsBusy = true;
+        var request = _listRequests.Begin();
+        BeginBusy();
         Error = null;
         try
         {
             var result = await _session.GetDevicesAsync(_search, Math.Max(1, page), PageSize, CancellationToken.None).ConfigureAwait(true);
+            if (!_listRequests.IsCurrent(request) || _session.OrganizationId != id) return;
             _page = Math.Max(1, page);
             _total = result.Total;
             _loadedOrganization = id;
@@ -374,12 +393,12 @@ public sealed class OrganizationDevicesViewModel : ObservableObject
         }
         catch (Exception ex)
         {
-            Error = CloudSession.Describe(ex);
             _log.LogWarning(ex, "Listing the organization's devices failed.");
+            if (_listRequests.IsCurrent(request) && _session.OrganizationId == id) Error = CloudSession.Describe(ex);
         }
         finally
         {
-            IsBusy = false;
+            EndBusy();
             OnPropertyChanged(nameof(HasDevices), nameof(PageText), nameof(PageCount), nameof(IsSignedIn));
             RaiseCanExecuteChanged();
         }
@@ -387,22 +406,30 @@ public sealed class OrganizationDevicesViewModel : ObservableObject
 
     private async void LoadDetail(Guid deviceId)
     {
-        IsBusy = true;
+        var request = _detailRequests.Begin();
+        // A late answer for a device that is no longer the selected one would fill the pane with it, while the commands
+        // act on the selection.
+        bool IsWanted() => _detailRequests.IsCurrent(request) && _selected?.DeviceId == deviceId;
+
+        BeginBusy();
         Error = null;
         try
         {
-            _detail = await _session.GetDeviceAsync(deviceId, CancellationToken.None).ConfigureAwait(true);
+            var detail = await _session.GetDeviceAsync(deviceId, CancellationToken.None).ConfigureAwait(true);
+            if (!IsWanted()) return;
+            _detail = detail;
             FillDetail();
         }
         catch (Exception ex)
         {
-            Error = CloudSession.Describe(ex);
             _log.LogWarning(ex, "Loading device {DeviceId} failed.", deviceId);
+            if (!IsWanted()) return;
+            Error = CloudSession.Describe(ex);
             ClearDetail();
         }
         finally
         {
-            IsBusy = false;
+            EndBusy();
         }
     }
 
@@ -461,7 +488,7 @@ public sealed class OrganizationDevicesViewModel : ObservableObject
     private async void Command(DeviceCommandKind kind, string label)
     {
         if (_selected is not { } device) return;
-        IsBusy = true;
+        BeginBusy();
         Error = null;
         Notice = null;
         try
@@ -469,7 +496,7 @@ public sealed class OrganizationDevicesViewModel : ObservableObject
             await _session.SendCommandAsync(device.DeviceId, kind, null, CancellationToken.None).ConfigureAwait(true);
             Notice = Strings.CommandQueued(label);
             _log.LogInformation("Queued {Kind} for device {DeviceId} ({Name}).", kind, device.DeviceId, device.DeviceName);
-            LoadDetail(device.DeviceId);
+            if (_selected?.DeviceId == device.DeviceId) LoadDetail(device.DeviceId);
         }
         catch (Exception ex)
         {
@@ -478,7 +505,7 @@ public sealed class OrganizationDevicesViewModel : ObservableObject
         }
         finally
         {
-            IsBusy = false;
+            EndBusy();
         }
     }
 
@@ -488,7 +515,7 @@ public sealed class OrganizationDevicesViewModel : ObservableObject
         if (!_dialogs.Confirm(Strings.ConfirmDeleteDeviceTitle, Strings.ConfirmDeleteDeviceBody(device.DeviceName),
                 Strings.ButtonDelete, Strings.Cancel)) return;
 
-        IsBusy = true;
+        BeginBusy();
         Error = null;
         Notice = null;
         try
@@ -496,8 +523,11 @@ public sealed class OrganizationDevicesViewModel : ObservableObject
             await _session.DeleteDeviceAsync(device.DeviceId, CancellationToken.None).ConfigureAwait(true);
             _log.LogInformation("Deleted device {DeviceId} ({Name}) from the organization.", device.DeviceId, device.DeviceName);
             Notice = Strings.DeviceDeleted(device.DeviceName);
-            _selected = null;
-            ClearDetail();
+            if (_selected?.DeviceId == device.DeviceId)
+            {
+                _selected = null;
+                ClearDetail();
+            }
             Load(_page);
         }
         catch (Exception ex)
@@ -507,7 +537,7 @@ public sealed class OrganizationDevicesViewModel : ObservableObject
         }
         finally
         {
-            IsBusy = false;
+            EndBusy();
         }
     }
 

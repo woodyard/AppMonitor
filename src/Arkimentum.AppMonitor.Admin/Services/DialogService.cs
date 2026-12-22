@@ -19,6 +19,13 @@ public interface IDialogService
 
     bool Confirm(string title, string message, string acceptText, string cancelText, DialogTone tone = DialogTone.Warning);
 
+    /// <summary>
+    /// A question with two ways forward and one way out. Esc and the window's X are the way out
+    /// (<see cref="DialogChoice.Cancel"/>), never one of the two actions.
+    /// </summary>
+    DialogChoice Choose(string title, string message, string acceptText, string alternativeText, string cancelText,
+        DialogTone tone = DialogTone.Warning);
+
     /// <summary>Shows the window that belongs to <paramref name="viewModel"/>; true when it was accepted.</summary>
     bool ShowDialog(DialogViewModel viewModel);
 
@@ -47,6 +54,14 @@ public sealed class DialogService : IDialogService
 
     public bool Confirm(string title, string message, string acceptText, string cancelText, DialogTone tone = DialogTone.Warning) =>
         ShowDialog(new MessageViewModel(title, message, tone, acceptText, cancelText));
+
+    public DialogChoice Choose(string title, string message, string acceptText, string alternativeText, string cancelText,
+        DialogTone tone = DialogTone.Warning)
+    {
+        var question = new MessageViewModel(title, message, tone, acceptText, cancelText, alternativeText);
+        ShowDialog(question);
+        return question.Choice;
+    }
 
     public bool ShowDialog(DialogViewModel viewModel)
     {

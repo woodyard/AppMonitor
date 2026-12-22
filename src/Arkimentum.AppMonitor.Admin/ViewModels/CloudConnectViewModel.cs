@@ -50,6 +50,7 @@ public sealed class CloudConnectViewModel : ObservableObject
 
     private readonly RelayCommand _connectCommand;
     private readonly RelayCommand _signInCommand;
+    private readonly RelayCommand _cancelSignInCommand;
     private readonly RelayCommand _signOutCommand;
     private readonly RelayCommand _reloadCommand;
     private readonly RelayCommand _useCommand;
@@ -59,6 +60,7 @@ public sealed class CloudConnectViewModel : ObservableObject
 
     private string _serverUrl;
     private bool _isBusy;
+    private CancellationTokenSource? _signIn;
     private string? _status;
     private string? _error;
     private OrganizationRowViewModel? _selected;
@@ -75,6 +77,7 @@ public sealed class CloudConnectViewModel : ObservableObject
 
         _connectCommand = new RelayCommand(Connect, () => !_isBusy && _serverUrl.Trim().Length > 0);
         _signInCommand = new RelayCommand(SignIn, () => !_isBusy && _serverUrl.Trim().Length > 0);
+        _cancelSignInCommand = new RelayCommand(CancelSignIn, () => _signIn is { IsCancellationRequested: false });
         _signOutCommand = new RelayCommand(SignOut, () => !_isBusy && _session.IsSignedIn);
         _reloadCommand = new RelayCommand(ReloadOrganizations, () => !_isBusy && _session.IsSignedIn);
         _useCommand = new RelayCommand(UseSelected, () => !_isBusy && _selected is not null);
@@ -180,6 +183,12 @@ public sealed class CloudConnectViewModel : ObservableObject
 
     public ICommand SignInCommand => _signInCommand;
 
+    /// <summary>Stops waiting for the browser: a sign-in abandoned there never reports back by itself.</summary>
+    public ICommand CancelSignInCommand => _cancelSignInCommand;
+
+    /// <summary>True while a sign-in runs, which is when the page offers Cancel.</summary>
+    public bool IsSigningIn => _signIn is not null;
+
     public ICommand SignOutCommand => _signOutCommand;
 
     public ICommand ReloadOrganizationsCommand => _reloadCommand;
@@ -262,24 +271,32 @@ public sealed class CloudConnectViewModel : ObservableObject
     /// </summary>
     private async void SignIn()
     {
+        using var signIn = new CancellationTokenSource();
+        SetSignIn(signIn);
         IsBusy = true;
         Error = null;
         SetStatus(Strings.ConnectWorking);
         try
         {
             if (_session.AuthConfig is null || !string.Equals(_session.ServerUrl, CloudSession.Normalise(ServerUrl), StringComparison.OrdinalIgnoreCase))
-                await _session.ConnectAsync(ServerUrl, CancellationToken.None).ConfigureAwait(true);
+                await _session.ConnectAsync(ServerUrl, signIn.Token).ConfigureAwait(true);
 
             try
             {
-                await _session.SignInAsync(allowInteractive: false, CancellationToken.None).ConfigureAwait(true);
+                await _session.SignInAsync(allowInteractive: false, signIn.Token).ConfigureAwait(true);
             }
             catch (AuthenticationRequiredException)
             {
                 _log.LogInformation("No usable cached token; opening the system browser for an interactive sign-in.");
-                await _session.SignInAsync(allowInteractive: true, CancellationToken.None).ConfigureAwait(true);
+                SetStatus(Strings.ConnectBrowser);
+                await _session.SignInAsync(allowInteractive: true, signIn.Token).ConfigureAwait(true);
             }
             SetStatus(Strings.ConnectedTo(_session.ServerUrl ?? string.Empty));
+        }
+        catch (Exception) when (signIn.IsCancellationRequested)
+        {
+            _log.LogInformation("The administrator cancelled the sign-in.");
+            SetStatus(_session.IsSignedIn ? null : Strings.ConnectSignInCancelled);
         }
         catch (Exception ex)
         {
@@ -287,9 +304,23 @@ public sealed class CloudConnectViewModel : ObservableObject
         }
         finally
         {
+            SetSignIn(null);
             IsBusy = false;
             RefreshAll();
         }
+    }
+
+    private void CancelSignIn()
+    {
+        _signIn?.Cancel();
+        _cancelSignInCommand.RaiseCanExecuteChanged();
+    }
+
+    private void SetSignIn(CancellationTokenSource? signIn)
+    {
+        _signIn = signIn;
+        OnPropertyChanged(nameof(IsSigningIn));
+        _cancelSignInCommand.RaiseCanExecuteChanged();
     }
 
     private async void SignOut()

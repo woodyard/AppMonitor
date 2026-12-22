@@ -267,6 +267,13 @@ public sealed partial class OrganizationInventoryViewModel : ObservableObject
             return;
         }
 
+        if (_configuration.IsBusy)
+        {
+            // A publish is on its way; its answer rebuilds the editor from the published document.
+            Error = Strings.InventoryConfigurationBusy;
+            return;
+        }
+
         var editor = _configuration.Editor;
         int added = 0, skipped = 0;
         foreach (var row in _all.Where(i => i.IsSelected).ToList())

@@ -87,7 +87,8 @@ Organization mode signs in with **Entra ID**, not with local administrative righ
 2. The console fetches `/api/v1/public/auth-config` - the Entra client id, the authority and the scope
    to request. Nothing about the sign-in is hard-coded in the console.
 3. It acquires a token interactively (the normal Entra sign-in window, MFA and Conditional Access
-   included) and calls `/api/v1/admin/me`.
+   included) and calls `/api/v1/admin/me`. **Cancel** ends the wait for the browser; without it the
+   console gives up after five minutes, and you can sign in again.
 4. `AdminMeResponse` comes back with your name, your tenant and the organizations you may administer.
    With more than one, you pick; with one, it opens straight away.
 
@@ -150,8 +151,15 @@ the catalog and the built-in default.
 Changes are staged until you press **Publish**. Publishing writes a new configuration version, records
 who published it and when, and hands it out on each device's next sync. Because the console sent the
 version it started from (`baseConfigVersion`), a publish is rejected with a conflict if someone else
-published while you were editing, rather than quietly overwriting their work - reload and redo your
-change.
+published while you were editing, rather than quietly overwriting their work. You then choose:
+overwrite their version with yours, load theirs and drop your changes, or cancel (Esc) and keep
+editing; nothing is lost until you pick one of the first two.
+
+**Reload** asks first when there are unpublished changes. Leaving the pages, signing out or closing the
+console with unpublished changes asks as well, and Discard then really discards them. The editor is
+locked while it publishes or loads.
+
+A value written by a newer console that this one has no row for is kept as it is when you publish.
 
 Two limits worth knowing:
 

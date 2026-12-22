@@ -50,6 +50,12 @@
                     Visibility="{Binding HasCancel, Converter={StaticResource BoolToVisibility}}" />
             <Button MinWidth="104"
                     Padding="16,8"
+                    Margin="0,0,8,0"
+                    Content="{Binding AlternativeText}"
+                    Command="{Binding AlternativeCommand}"
+                    Visibility="{Binding HasAlternative, Converter={StaticResource BoolToVisibility}}" />
+            <Button MinWidth="104"
+                    Padding="16,8"
                     IsDefault="True"
                     Style="{DynamicResource AccentButtonStyle}"
                     Content="{Binding AcceptText}"

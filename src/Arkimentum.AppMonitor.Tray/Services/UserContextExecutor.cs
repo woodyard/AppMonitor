@@ -44,6 +44,13 @@ public sealed class UserContextExecutor : IHostedService
     private readonly SemaphoreSlim _installGate = new(1, 1);
     private readonly CancellationTokenSource _cts = new();
 
+    /// <summary>The provider work on the thread pool, each with the winget it runs; the stop waits for these to end.</summary>
+    private readonly RunningWork _work = new();
+    private Task? _cancelling;
+
+    /// <summary>How long the stop waits for cancelled winget processes to be ended.</summary>
+    private static readonly TimeSpan CancelWait = TimeSpan.FromSeconds(3);
+
     private RunUserScanMessage? _pendingScan;
     private bool _scanRunning;
 
@@ -76,16 +83,20 @@ public sealed class UserContextExecutor : IHostedService
         return Task.CompletedTask;
     }
 
-    public Task StopAsync(CancellationToken cancellationToken)
+    public async Task StopAsync(CancellationToken cancellationToken)
     {
         _ipc.MessageReceived -= OnMessage;
         _ipc.ConnectionChanged -= OnConnectionChanged;
         FailPendingHandOvers();
-        _cts.Cancel();
-        _cts.Dispose();
-        _installGate.Dispose();
-        return Task.CompletedTask;
+        CancelWork();
+        // The cancelled runs end their winget process on pool threads; leaving at once could leave it running. The token
+        // source and the gate are not disposed: whatever still winds down reads them, and the process is about to end.
+        if (!await _work.WaitAsync(CancelWait).ConfigureAwait(false))
+            _log.LogWarning("Cancelled work was still running {Seconds:F0} s after the cancellation", CancelWait.TotalSeconds);
     }
+
+    /// <summary>Cancels every scan, download and install, which ends the winget processes they run. Does not wait for them.</summary>
+    public void CancelWork() => _cancelling ??= _cts.CancelAsync();
 
     private void OnMessage(IpcMessage message)
     {
@@ -256,18 +267,11 @@ public sealed class UserContextExecutor : IHostedService
         try
         {
             using var reporter = new InstallProgressReporter(this, update, showLocally: false);
-            var options = new ProviderOptions
-            {
-                WingetEnabled = true,
-                WebSourcesEnabled = false,
-                DownloadDirectory = AppInfo.DownloadDirectory,
-                InstallerLogDirectory = System.IO.Path.Combine(AppInfo.LogDirectory, "Installers"),
-                InstallTimeout = TimeSpan.FromMinutes(Math.Max(1, message.TimeoutMinutes)),
-            };
+            var options = UserProviderOptions.ForPrefetch(message, AppInfo.DownloadDirectory, InstallerLogDirectory);
             var context = CurrentContext();
             var policy = ToPolicy(update);
             var token = _cts.Token;
-            result = await Task.Run(async () =>
+            result = await _work.Run(async () =>
             {
                 var provider = new WingetProvider(_loggerFactory.CreateLogger<WingetProvider>(), options);
                 return await provider.PrefetchInstallerAsync(policy, update, context, reporter.Lines, token).ConfigureAwait(false);
@@ -337,23 +341,14 @@ public sealed class UserContextExecutor : IHostedService
         SetStatus(key, Strings.StateInstalling);
         using var reporter = new InstallProgressReporter(this, update);
 
-        var options = new ProviderOptions
+        var options = UserProviderOptions.ForInstall(message, AppInfo.DownloadDirectory, InstallerLogDirectory);
+        // An installed MSIX package winget offers no per-user installer for is handed to the service, which
+        // installs it for all users as SYSTEM (see WingetProvider.HandOverToSystemAsync).
+        options.SystemInstallHandOver = (request, ct) =>
         {
-            WingetEnabled = true,
-            WebSourcesEnabled = true,
-            DownloadDirectory = AppInfo.DownloadDirectory,
-            // The tray's own log folder: the service's LogDirectory (ProgramData) is not writable for the user.
-            InstallerLogDirectory = System.IO.Path.Combine(AppInfo.LogDirectory, "Installers"),
-            SkipInstalledDependencies = true,
-            InstallTimeout = TimeSpan.FromMinutes(Math.Max(1, message.TimeoutMinutes)),
-            // An installed MSIX package winget offers no per-user installer for is handed to the service, which
-            // installs it for all users as SYSTEM (see WingetProvider.HandOverToSystemAsync).
-            SystemInstallHandOver = (request, ct) =>
-            {
-                // The service installs it now and broadcasts its own progress; the tray's reading would only hide that.
-                reporter.HandOver();
-                return RequestSystemInstallAsync(request, message.TimeoutMinutes, ct);
-            },
+            // The service installs it now and broadcasts its own progress; the tray's reading would only hide that.
+            reporter.HandOver();
+            return RequestSystemInstallAsync(request, message.TimeoutMinutes, ct);
         };
         AppInfo.EnsureDirectories();
 
@@ -367,7 +362,7 @@ public sealed class UserContextExecutor : IHostedService
         };
         try
         {
-            return await Task.Run(async () =>
+            return await _work.Run(async () =>
             {
                 var providers = ProviderFactory.Create(_loggerFactory, options);
                 var checker = new UpdateChecker(_loggerFactory.CreateLogger<UpdateChecker>(), providers);
@@ -601,23 +596,13 @@ public sealed class UserContextExecutor : IHostedService
     {
         _log.LogInformation("User-context scan {ScanId} for {Count} app(s)", message.ScanId, message.Apps.Count);
         var token = _cts.Token;
-        var options = new ProviderOptions
-        {
-            WingetEnabled = message.WingetEnabled,
-            WebSourcesEnabled = message.WebSourcesEnabled,
-            ProxyUrl = string.IsNullOrWhiteSpace(message.ProxyUrl) ? null : message.ProxyUrl,
-            WingetGlobalArgs = string.IsNullOrWhiteSpace(message.WingetGlobalArgs) ? null : message.WingetGlobalArgs,
-            WingetIncludeUnknown = message.WingetIncludeUnknown,
-            DownloadDirectory = AppInfo.DownloadDirectory,
-            InstallerLogDirectory = System.IO.Path.Combine(AppInfo.LogDirectory, "Installers"),
-            SkipInstalledDependencies = true,
-        };
+        var options = UserProviderOptions.ForScan(message, AppInfo.DownloadDirectory, InstallerLogDirectory);
         var context = CurrentContext();
 
         List<UpdateCheckResult> results;
         try
         {
-            results = await Task.Run(async () =>
+            results = await _work.Run(async () =>
             {
                 var scanner = new InstalledAppScanner(_loggerFactory.CreateLogger<InstalledAppScanner>());
                 var sid = string.IsNullOrEmpty(AppInfo.UserSid) ? null : AppInfo.UserSid;
@@ -666,7 +651,7 @@ public sealed class UserContextExecutor : IHostedService
             }
             else
             {
-                var run = await Task.Run(() => ProcessRunner.RunAsync(_log, winget,
+                var run = await _work.Run(() => ProcessRunner.RunAsync(_log, winget,
                     "list --scope user --accept-source-agreements --disable-interactivity",
                     PackageListTimeout, environment: ProcessRunner.ChildEnvironment(CurrentContext()), ct: _cts.Token), _cts.Token).ConfigureAwait(true);
                 if (run.ExitCode != 0 && !WingetOutputParser.IsNotInstalledOutput(run.CombinedOutput))
@@ -707,6 +692,9 @@ public sealed class UserContextExecutor : IHostedService
     }
 
     // ---------------------------------------------------------------- helpers
+
+    /// <summary>The tray's own log folder: the service's LogDirectory (ProgramData) is not writable for the user.</summary>
+    private static string InstallerLogDirectory => System.IO.Path.Combine(AppInfo.LogDirectory, "Installers");
 
     private static ExecutionContextInfo CurrentContext() => new()
     {

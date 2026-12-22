@@ -1,3 +1,4 @@
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Threading;
@@ -82,20 +83,76 @@ public partial class App : Application
     protected override void OnExit(ExitEventArgs e)
     {
         _log?.LogInformation("Tray agent exiting with code {Code}", e.ApplicationExitCode);
-        try
+        // Only the agent of this session; a second start that handed over its command line has nothing to stop.
+        if (_instance is not null) StartExitWatchdog();
+
+        if (_host is { } host)
         {
-            if (_host is not null)
+            // What belongs to this thread goes first, here: the host stops on other threads while this one waits.
+            TearDownUi(host.Services);
+            var stopped = BoundedStop.Run(async () =>
             {
-                _host.StopAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
-                _host.Dispose();
+                try { await host.StopAsync(HostStopTimeout).ConfigureAwait(false); }
+                finally { host.Dispose(); }
+            }, StopLimit, out var error);
+            if (error is not null) _log?.LogWarning(error, "Shutting the host down failed");
+            if (!stopped)
+            {
+                _log?.LogWarning("The agent did not stop within {Seconds:F0} s; ending the process", StopLimit.TotalSeconds);
+                _instance?.Dispose();
+                Thread.Sleep(LogWriteTime);
+                Environment.Exit(e.ApplicationExitCode);
             }
-        }
-        catch (Exception ex)
-        {
-            _log?.LogWarning(ex, "Shutting the host down failed");
         }
         _instance?.Dispose();
         base.OnExit(e);
+    }
+
+    /// <summary>What the host gives its services to stop, and what the exit gives the whole stop.</summary>
+    private static readonly TimeSpan HostStopTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan StopLimit = TimeSpan.FromSeconds(12);
+
+    /// <summary>The process ends this long after the exit began, whatever still holds it.</summary>
+    private static readonly TimeSpan ExitLimit = TimeSpan.FromSeconds(25);
+
+    /// <summary>The log is written by a thread of its own; the last line needs a moment.</summary>
+    private static readonly TimeSpan LogWriteTime = TimeSpan.FromMilliseconds(500);
+
+    /// <summary>
+    /// The icon, the prompts and the timers, on the UI thread; and the cancelled installs and scans, so their winget
+    /// processes have the whole stop to end in. One failure never keeps the rest from being taken down.
+    /// </summary>
+    private void TearDownUi(IServiceProvider services)
+    {
+        Try(() => services.GetRequiredService<UserContextExecutor>().CancelWork());
+        Try(() => services.GetRequiredService<TrayIconService>().TearDownUi());
+        Try(() => services.GetRequiredService<NotificationService>().TearDownUi());
+        Try(() => services.GetRequiredService<CloseAppsCoordinator>().TearDownUi());
+
+        void Try(Action action)
+        {
+            try { action(); }
+            catch (Exception ex) { _log?.LogWarning(ex, "Taking down a part of the agent failed"); }
+        }
+    }
+
+    /// <summary>
+    /// A tray process that hangs while exiting is worse than none: it keeps the session's mutex, and the service starts no
+    /// agent where one runs. So a thread of its own ends the process when the exit takes too long; it dies with the
+    /// process when the exit goes as it should.
+    /// </summary>
+    private void StartExitWatchdog()
+    {
+        var watchdog = new Thread(() =>
+        {
+            Thread.Sleep(ExitLimit);
+            Log(null, "The agent is still running long after it began to exit; terminating the process");
+            Thread.Sleep(LogWriteTime);
+            // Terminates outright: Environment.Exit waits for the very things that may be stuck.
+            using var self = System.Diagnostics.Process.GetCurrentProcess();
+            self.Kill();
+        }) { IsBackground = true, Name = "exit-watchdog" };
+        watchdog.Start();
     }
 
     // ---------------------------------------------------------------- composition
@@ -129,6 +186,7 @@ public partial class App : Application
         services.AddSingleton<IpcClientService>();
         services.AddSingleton<AgentStateStore>();
         services.AddSingleton<IWindowService, WindowService>();
+        services.AddSingleton<ToastAnswerService>();
         services.AddSingleton<CloseAppsCoordinator>();
         // The update card brings the close-apps prompt back through this narrow interface, so MainViewModel depends on
         // an ability rather than on the coordinator (which, through IWindowService, reaches MainViewModel again).
@@ -144,6 +202,8 @@ public partial class App : Application
         // Order matters: everything that listens must be subscribed before the pipe client starts delivering.
         services.AddHostedService(sp => sp.GetRequiredService<AgentStateStore>());
         services.AddHostedService(sp => sp.GetRequiredService<CloseAppsCoordinator>());
+        // After the store and the coordinator: a kept answer is carried out against the state both have just taken in.
+        services.AddHostedService(sp => sp.GetRequiredService<ToastAnswerService>());
         services.AddHostedService(sp => sp.GetRequiredService<NotificationService>());
         services.AddHostedService(sp => sp.GetRequiredService<UserContextExecutor>());
         services.AddHostedService(sp => sp.GetRequiredService<TrayIconService>());

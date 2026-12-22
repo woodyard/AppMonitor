@@ -94,13 +94,12 @@ public sealed class AgentUpdateViewModel : ObservableObject
     private async void Request(bool checkOnly)
     {
         _log.LogInformation("User asked the agent to {Kind}", checkOnly ? "check for a newer release" : "update itself");
-        var messageId = await _ipc.RequestAgentUpdateAsync(checkOnly).ConfigureAwait(true);
-        if (messageId is null)
-        {
-            _log.LogWarning("The agent update request was not sent: the service pipe is not connected");
-            return;
-        }
-        _store.TrackAgentUpdateRequest(messageId);
+        // Registered before it is sent: the service may answer before the send has returned to this thread.
+        var request = new UpdateAgentMessage { CheckOnly = checkOnly };
+        _store.TrackAgentUpdateRequest(request.MessageId);
+        if (await _ipc.SendAsync(request).ConfigureAwait(true)) return;
+        _log.LogWarning("The agent update request was not sent: the service pipe is not connected");
+        _store.ForgetAgentUpdateRequest(request.MessageId);
     }
 
     /// <summary>Re-reads everything from the store; called for every state message and every acknowledgement.</summary>

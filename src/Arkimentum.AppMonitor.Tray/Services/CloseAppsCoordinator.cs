@@ -34,7 +34,9 @@ public sealed class CloseAppsCoordinator : IHostedService, ICloseAppsLauncher
     private readonly AgentStateStore _store;
     private readonly IWindowService _windows;
     private readonly AppIconProvider _icons;
+    private readonly ToastAnswerService _answers;
     private readonly Dispatcher _dispatcher;
+    private readonly UiTeardown _teardown;
     private readonly Dictionary<string, OpenPrompt> _prompts = new(StringComparer.Ordinal);
 
     /// <summary>
@@ -73,6 +75,7 @@ public sealed class CloseAppsCoordinator : IHostedService, ICloseAppsLauncher
         AgentStateStore store,
         IWindowService windows,
         AppIconProvider icons,
+        ToastAnswerService answers,
         Dispatcher dispatcher)
     {
         _log = log;
@@ -80,12 +83,15 @@ public sealed class CloseAppsCoordinator : IHostedService, ICloseAppsLauncher
         _store = store;
         _windows = windows;
         _icons = icons;
+        _answers = answers;
         _dispatcher = dispatcher;
+        _teardown = new UiTeardown(TakeDownPrompts, dispatcher.CheckAccess, action => dispatcher.BeginInvoke(action));
     }
 
     public Task StartAsync(CancellationToken cancellationToken)
     {
         _ipc.MessageReceived += OnMessage;
+        _answers.CloseAndUpdate = key => Resolve(key, CloseAppsPromptEnd.Button, CloseAppsChoice.CloseAndUpdate);
         return Task.CompletedTask;
     }
 
@@ -93,16 +99,22 @@ public sealed class CloseAppsCoordinator : IHostedService, ICloseAppsLauncher
     {
         _ipc.MessageReceived -= OnMessage;
         _cts.Cancel();
-        // The agent is going away, not the user declining: take the prompts down without sending an answer. The
-        // service asks the next agent again (it re-sends outstanding prompts when an agent connects).
-        _dispatcher.Invoke(() =>
-        {
-            foreach (var key in _prompts.Keys.ToList()) Withdraw(key, "the agent is stopping");
-            foreach (var timer in _awaitingService.Values) timer.Stop();
-            _awaitingService.Clear();
-        });
-        _cts.Dispose();
+        _teardown.Request();
         return Task.CompletedTask;
+    }
+
+    /// <summary>Takes the prompts down; the application calls it on the UI thread before it waits for the host to stop.</summary>
+    public void TearDownUi() => _teardown.Run();
+
+    /// <summary>
+    /// The agent is going away, not the user declining: the prompts go without an answer. The service asks the next agent
+    /// again (it re-sends outstanding prompts when an agent connects).
+    /// </summary>
+    private void TakeDownPrompts()
+    {
+        foreach (var key in _prompts.Keys.ToList()) Withdraw(key, "the agent is stopping");
+        foreach (var timer in _awaitingService.Values) timer.Stop();
+        _awaitingService.Clear();
     }
 
     private void OnMessage(IpcMessage message)
@@ -149,6 +161,13 @@ public sealed class CloseAppsCoordinator : IHostedService, ICloseAppsLauncher
         if (_closing.Contains(key))
         {
             _log.LogInformation("Not showing the close-apps prompt for {App}: its applications are being closed at the user's request", update.DisplayName);
+            return;
+        }
+
+        // The same for an answer given while the service was away, which is carried out with the state message to come.
+        if (_answers.AnswersClosePrompt(key))
+        {
+            _log.LogInformation("Not showing the close-apps prompt for {App}: the user has answered it already", update.DisplayName);
             return;
         }
 
@@ -347,6 +366,21 @@ public sealed class CloseAppsCoordinator : IHostedService, ICloseAppsLauncher
     private bool Resolve(string key, CloseAppsPromptEnd end, CloseAppsChoice? clicked = null, int minutes = 0)
     {
         var now = DateTimeOffset.UtcNow;
+        if (CloseAppsPrompt.WaitsForService(end, clicked, _answers.IsServiceReady))
+        {
+            // Nothing is closed for an install that cannot be asked for. The answer is kept and comes back here once the
+            // service has answered; the prompt goes, or its half minute would end as "Not now" after all.
+            if (_prompts.Remove(key, out var answered))
+            {
+                answered.Timer.Stop();
+                Hide(answered);
+                if (minutes <= 0) minutes = answered.Content.DeferralMinutes.FirstOrDefault();
+            }
+            _answers.Keep(key, clicked == CloseAppsChoice.Defer ? ToastAnswerKind.Defer : ToastAnswerKind.CloseAndUpdate, minutes);
+            return true;
+        }
+        if (end == CloseAppsPromptEnd.Button && clicked == CloseAppsChoice.NotNow) _answers.Forget(key);
+
         if (!_prompts.Remove(key, out var prompt))
         {
             var late = _store.Find(key);
@@ -368,7 +402,10 @@ public sealed class CloseAppsCoordinator : IHostedService, ICloseAppsLauncher
 
         prompt.Timer.Stop();
         Hide(prompt);
-        var update = _store.Find(key) ?? prompt.Update;
+        // The prompt's own copy is the newest there is: the message that brought it replaced it, and so has every state
+        // message since (PruneFinishedPrompts). The store only has the last state message, which may be from before the
+        // prompt and then lacks the forced close it announced.
+        var update = prompt.Update;
         var choice = CloseAppsPrompt.ChoiceFor(end, clicked);
         Carry(update, choice, end, minutes, prompt.Content.DeferralMinutes);
 
@@ -396,7 +433,7 @@ public sealed class CloseAppsCoordinator : IHostedService, ICloseAppsLauncher
                     break;
                 }
                 _log.LogInformation("User deferred {App} by {Minutes} minutes from the close-apps prompt", update.DisplayName, minutes);
-                _ = _ipc.DeferAsync(update.Key, minutes);
+                _answers.Defer(update.Key, minutes);
                 break;
             default:
                 NotNow(update, end);
@@ -692,6 +729,11 @@ public sealed class CloseAppsCoordinator : IHostedService, ICloseAppsLauncher
             _log.LogWarning("{Count} application(s) are out of this agent's reach for {Key}; asking the service to close them: {StillRunning}",
                 stillRunning.Count, update.Key, string.Join(", ", stillRunning));
 
-        return await _ipc.InstallNowAsync(update.Key, closeBlockingProcesses: true).ConfigureAwait(true);
+        if (await _ipc.InstallNowAsync(update.Key, closeBlockingProcesses: true).ConfigureAwait(true)) return true;
+
+        // The connection went while the applications closed. What this agent could close is closed; the install is asked for
+        // once the service is back - as a plain install, so an application opened again since is asked about, not closed.
+        _answers.Keep(update.Key, stillRunning.Count > 0 ? ToastAnswerKind.CloseAndUpdate : ToastAnswerKind.Install);
+        return false;
     }
 }

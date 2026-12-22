@@ -32,7 +32,9 @@
                       IsChecked="{Binding Editor.ShowAdvanced, Mode=TwoWay}" />
         </Grid>
 
-        <WrapPanel Grid.Row="1" Margin="4,0,4,12">
+        <!-- Adding, removing and editing wait for a running load or publish: its answer rebuilds every row. -->
+        <WrapPanel Grid.Row="1" Margin="4,0,4,12"
+                   IsEnabled="{Binding Configuration.IsBusy, Converter={StaticResource InverseBool}}">
             <Button Padding="12,6" Margin="0,0,8,0" FontSize="13"
                     Content="{x:Static res:Strings.AddFromCatalog}"
                     ToolTip="{x:Static res:Strings.TipAddFromCatalog}"
@@ -155,7 +157,9 @@
                             </StackPanel>
                         </Border>
 
-                        <ItemsControl ItemsSource="{Binding Groups}" ItemTemplate="{StaticResource SettingGroupTemplate}" />
+                        <ItemsControl ItemsSource="{Binding Groups}"
+                                      ItemTemplate="{StaticResource SettingGroupTemplate}"
+                                      IsEnabled="{Binding DataContext.Configuration.IsBusy, RelativeSource={RelativeSource AncestorType=UserControl}, Converter={StaticResource InverseBool}}" />
                     </StackPanel>
                 </ScrollViewer>
             </Grid>

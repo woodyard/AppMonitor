@@ -154,17 +154,6 @@ public sealed class IpcClientService : IHostedService
 
     public Task<bool> DismissAsync(string updateKey) => SendAsync(new DismissMessage { UpdateKey = updateKey });
 
-    /// <summary>
-    /// Asks the service to check the release feed for a newer agent, and - unless <paramref name="checkOnly"/> - to
-    /// install it. The service does the work as SYSTEM and answers with an <see cref="AckMessage"/>; the returned
-    /// message id is what matches that answer to this request (null when the pipe is not connected).
-    /// </summary>
-    public async Task<string?> RequestAgentUpdateAsync(bool checkOnly)
-    {
-        var message = new UpdateAgentMessage { CheckOnly = checkOnly };
-        return await SendAsync(message).ConfigureAwait(false) ? message.MessageId : null;
-    }
-
     private static string Describe(IpcMessage message) => message switch
     {
         InstallNowMessage m => m.CloseBlockingProcesses ? $"{m.UpdateKey} (close blocking apps)" : m.Prioritize ? $"{m.UpdateKey} (first)" : m.UpdateKey,

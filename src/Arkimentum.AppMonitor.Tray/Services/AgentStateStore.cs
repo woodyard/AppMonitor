@@ -125,7 +125,7 @@ public sealed class AgentStateStore : IHostedService
     private DispatcherTimer? _agentUpdateTimeout;
 
     /// <summary>
-    /// Remembers an agent-update request by message id so its acknowledgement can be shown under the version row.
+    /// Remembers an agent-update request (<see cref="UpdateAgentMessage"/>, before it is sent) by message id so its acknowledgement can be shown under the version row.
     /// The service answers only when the check (and for an install, the hand-over) is done, which can take a while,
     /// so an unanswered request is dropped after <see cref="UpdateAllPendingTimeout"/> instead of staying pending.
     /// </summary>
@@ -138,6 +138,14 @@ public sealed class AgentStateStore : IHostedService
         _agentUpdateTimeout.Tick += OnAgentUpdateTimeout;
         _agentUpdateTimeout.Stop();
         _agentUpdateTimeout.Start();
+        Changed?.Invoke();
+    }
+
+    /// <summary>The request could not be sent after all: there is nothing to wait for, and nothing to report as unanswered.</summary>
+    public void ForgetAgentUpdateRequest(string messageId)
+    {
+        if (!_agentUpdateRequests.Remove(messageId)) return;
+        if (_agentUpdateRequests.Count == 0) _agentUpdateTimeout?.Stop();
         Changed?.Invoke();
     }
 

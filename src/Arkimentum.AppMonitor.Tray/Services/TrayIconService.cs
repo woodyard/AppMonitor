@@ -8,6 +8,7 @@ using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
+using Arkimentum.AppMonitor.Ipc;
 using Arkimentum.AppMonitor.Tray.Infrastructure;
 using Arkimentum.AppMonitor.Tray.Resources;
 using Arkimentum.AppMonitor.UI;
@@ -71,7 +72,13 @@ public sealed class TrayIconService : IHostedService
         _windows = windows;
         _options = options;
         _dispatcher = dispatcher;
+        _teardown = new UiTeardown(RemoveIcon, dispatcher.CheckAccess, action => dispatcher.BeginInvoke(action));
     }
+
+    private readonly UiTeardown _teardown;
+
+    /// <summary>Removes the icon; the application calls it on the UI thread before it waits for the host to stop.</summary>
+    public void TearDownUi() => _teardown.Run();
 
     /// <summary>The icon's identity in the notification area; Windows ties it to this executable's path.</summary>
     private static readonly Guid IconId = new("2d6a4f1e-9c6b-4f2a-9a0f-2b5c5b4d9b01");
@@ -109,16 +116,18 @@ public sealed class TrayIconService : IHostedService
     {
         _store.Changed -= Refresh;
         _store.AgentUpdateAnswered -= OnAgentUpdateAnswered;
-        _dispatcher.Invoke(() =>
-        {
-            _createRetry?.Stop();
-            _createRetry = null;
-            _icon?.Dispose();
-            _icon = null;
-            _badgeIcon?.Dispose();
-            _badgeIcon = null;
-        });
+        _teardown.Request();
         return Task.CompletedTask;
+    }
+
+    private void RemoveIcon()
+    {
+        _createRetry?.Stop();
+        _createRetry = null;
+        _icon?.Dispose();
+        _icon = null;
+        _badgeIcon?.Dispose();
+        _badgeIcon = null;
     }
 
     /// <summary>One attempt at the icon; on success it is brought up to date with the agent's state at once.</summary>
@@ -270,15 +279,16 @@ public sealed class TrayIconService : IHostedService
         // so a check-only first step changed nothing the user could see and needed a second click. The service
         // answers either way (up to date, updating, or why not now), and that answer comes back as a toast.
         _log.LogInformation("User chose the agent update from the tray menu");
-        var messageId = await _ipc.RequestAgentUpdateAsync(checkOnly: false).ConfigureAwait(true);
-        if (messageId is null)
-        {
-            _log.LogWarning("The agent update request was not sent: the service pipe is not connected");
-            _notifications.ShowFeedback(Strings.AgentUpdateToastTitle, Strings.StatusDisconnected);
-            return;
-        }
-        _menuAgentUpdateRequests.Add(messageId);
-        _store.TrackAgentUpdateRequest(messageId);
+        // Registered before it is sent: the service may answer before the send has returned to this thread.
+        var request = new UpdateAgentMessage { CheckOnly = false };
+        _menuAgentUpdateRequests.Add(request.MessageId);
+        _store.TrackAgentUpdateRequest(request.MessageId);
+        if (await _ipc.SendAsync(request).ConfigureAwait(true)) return;
+
+        _log.LogWarning("The agent update request was not sent: the service pipe is not connected");
+        _menuAgentUpdateRequests.Remove(request.MessageId);
+        _store.ForgetAgentUpdateRequest(request.MessageId);
+        _notifications.ShowFeedback(Strings.AgentUpdateToastTitle, Strings.StatusDisconnected);
     }
 
     /// <summary>Agent update requests sent from this menu, whose answer is shown as a toast.</summary>

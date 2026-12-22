@@ -107,6 +107,14 @@ public static class CloseAppsPrompt
         && !IsWithdrawn(latest, now);
 
     /// <summary>
+    /// True for a choice that needs the service while it cannot be reached, or has not said yet on this connection how its
+    /// updates stand (<paramref name="serviceReady"/>): it is kept and carried out later (<see cref="PendingToastAnswers"/>)
+    /// rather than half now. "Not now" and the ends that are no answer have nothing to keep; the service asks again anyway.
+    /// </summary>
+    public static bool WaitsForService(CloseAppsPromptEnd end, CloseAppsChoice? clicked, bool serviceReady) =>
+        !serviceReady && IsAnswer(end) && clicked is CloseAppsChoice.CloseAndUpdate or CloseAppsChoice.Defer;
+
+    /// <summary>
     /// What "Not now" tells the service: a dismissal for an optional update; nothing for a mandatory one, which cannot
     /// be dismissed and simply waits until the service prompts again at the notification interval. That is also why a
     /// "Not now" (clicked or timed out) can never cancel a forced close: one is only ever scheduled for a mandatory

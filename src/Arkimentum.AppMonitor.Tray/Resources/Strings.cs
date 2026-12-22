@@ -306,6 +306,13 @@ public static class Strings
         return rest > 0 ? $"{listed} and {rest} more are ready to install." : $"{listed} are ready to install.";
     }
 
+    /// <summary>Title of the toast that says an answer on an earlier toast never reached the service.</summary>
+    public const string AnswerNotSentTitle = "Your choice could not be carried out";
+    /// <summary>Its body; <paramref name="apps"/> is empty when the agent does not know the update's name (it had just started).</summary>
+    public static string AnswerNotSentBody(IReadOnlyList<string> apps) =>
+        $"The update service is not responding{(apps.Count == 0 ? string.Empty : $" (your choice for {string.Join(", ", apps)})")}. " +
+        "You can choose again in AppMonitor once it is back.";
+
     // ---------------------------------------------------------------- user-context execution
     public const string UserInstallPreparing = "Preparing…";
     public const string UserInstallClosingApps = "Closing applications…";

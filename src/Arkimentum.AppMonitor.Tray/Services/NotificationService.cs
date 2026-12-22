@@ -40,6 +40,8 @@ public sealed class NotificationService : IHostedService
     private readonly AgentStateStore _store;
     private readonly IWindowService _windows;
     private readonly CloseAppsCoordinator _closeApps;
+    private readonly ToastAnswerService _answers;
+    private readonly UiTeardown _teardown;
     private readonly AppIconProvider _icons;
     private readonly Dispatcher _dispatcher;
 
@@ -93,6 +95,7 @@ public sealed class NotificationService : IHostedService
         AgentStateStore store,
         IWindowService windows,
         CloseAppsCoordinator closeApps,
+        ToastAnswerService answers,
         AppIconProvider icons,
         Dispatcher dispatcher)
     {
@@ -101,14 +104,17 @@ public sealed class NotificationService : IHostedService
         _store = store;
         _windows = windows;
         _closeApps = closeApps;
+        _answers = answers;
         _icons = icons;
         _dispatcher = dispatcher;
+        _teardown = new UiTeardown(StopTimers, dispatcher.CheckAccess, action => dispatcher.BeginInvoke(action));
     }
 
     public Task StartAsync(CancellationToken cancellationToken)
     {
         _ipc.MessageReceived += OnMessage;
         _store.Changed += OnStoreChanged;
+        _answers.NotDelivered += ShowFeedback;
         try
         {
             // Subscribing registers the COM activator (HKCU\Software\Classes\CLSID\{guid}\LocalServer32).
@@ -128,18 +134,24 @@ public sealed class NotificationService : IHostedService
     {
         _ipc.MessageReceived -= OnMessage;
         _store.Changed -= OnStoreChanged;
-        _dispatcher.Invoke(() =>
-        {
-            _coalesceTimer?.Stop();
-            _coalesceTimer = null;
-            _pendingAvailable.Clear();
-            _installToastClock?.Stop();
-        });
+        _answers.NotDelivered -= ShowFeedback;
+        _teardown.Request();
         if (_activationHooked)
         {
             try { ToastNotificationManagerCompat.OnActivated -= OnToastActivated; } catch { }
         }
         return Task.CompletedTask;
+    }
+
+    /// <summary>Stops the timers; the application calls it on the UI thread before it waits for the host to stop.</summary>
+    public void TearDownUi() => _teardown.Run();
+
+    private void StopTimers()
+    {
+        _coalesceTimer?.Stop();
+        _coalesceTimer = null;
+        _pendingAvailable.Clear();
+        _installToastClock?.Stop();
     }
 
     // ---------------------------------------------------------------- showing
@@ -595,7 +607,7 @@ public sealed class NotificationService : IHostedService
 
                 case ToastAction.Install when key is not null:
                     _log.LogInformation("User chose Install now from a toast for {Key}", key);
-                    _ = _ipc.InstallNowAsync(key, prioritize: true);
+                    _answers.Install(key);
                     break;
 
                 case ToastAction.Defer when key is not null:
@@ -605,7 +617,7 @@ public sealed class NotificationService : IHostedService
                     if (minutes > 0)
                     {
                         _log.LogInformation("User deferred {Key} by {Minutes} minutes from a toast", key, minutes);
-                        _ = _ipc.DeferAsync(key, minutes);
+                        _answers.Defer(key, minutes);
                     }
                     break;
 

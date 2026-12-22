@@ -32,6 +32,12 @@ public sealed class MsalAuthenticator : IAuthenticator
     /// <summary>Loopback redirect; MSAL picks the port. The app registration must allow http://localhost.</summary>
     public const string RedirectUri = "http://localhost";
 
+    /// <summary>
+    /// How long the browser part of a sign-in may take. MSAL cannot tell that the administrator closed the browser tab and
+    /// would listen for the reply forever, holding <see cref="_gate"/> and with it every later sign-in and token refresh.
+    /// </summary>
+    public static readonly TimeSpan InteractiveTimeout = TimeSpan.FromMinutes(5);
+
     private readonly ILogger<MsalAuthenticator> _log;
     private readonly SemaphoreSlim _gate = new(1, 1);
 
@@ -72,10 +78,9 @@ public sealed class MsalAuthenticator : IAuthenticator
                 throw new AuthenticationRequiredException(Resources.Strings.CloudSignInRequired);
 
             _log.LogInformation("Starting an interactive sign-in against {Authority} for scope {Scope}.", config.Authority, config.Scope);
-            var interactive = await app.AcquireTokenInteractive(scopes)
-                .WithUseEmbeddedWebView(false)
-                .ExecuteAsync(ct)
-                .ConfigureAwait(false);
+            var interactive = await SignInTimeLimit.RunAsync(
+                token => app.AcquireTokenInteractive(scopes).WithUseEmbeddedWebView(false).ExecuteAsync(token),
+                InteractiveTimeout, Resources.Strings.CloudSignInTimedOut, ct).ConfigureAwait(false);
             return Remember(interactive);
         }
         finally

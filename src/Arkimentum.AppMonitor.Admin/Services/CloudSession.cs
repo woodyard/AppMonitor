@@ -172,7 +172,10 @@ public sealed class CloudSession : IDisposable
     // ---------------------------------------------------------------- typed endpoints
 
     private string OrganizationRoute(string suffix = "") =>
-        $"{CloudRoutes.AdminOrganizations}/{OrganizationId ?? throw new InvalidOperationException("No organization is selected.")}{suffix}";
+        OrganizationRoute(OrganizationId ?? throw new InvalidOperationException("No organization is selected."), suffix);
+
+    private static string OrganizationRoute(Guid organizationId, string suffix) =>
+        $"{CloudRoutes.AdminOrganizations}/{organizationId}{suffix}";
 
     public Task<List<OrganizationSummary>> GetOrganizationsAsync(CancellationToken ct) =>
         AdminAsync<List<OrganizationSummary>>(HttpMethod.Get, CloudRoutes.AdminOrganizations, ct: ct);
@@ -206,26 +209,28 @@ public sealed class CloudSession : IDisposable
         AdminAsync<List<OrganizationInventoryItem>>(HttpMethod.Get,
             OrganizationRoute($"/inventory?search={Uri.EscapeDataString(search ?? string.Empty)}&onlyUnmonitored={(onlyUnmonitored ? "true" : "false")}"), ct: ct);
 
-    public Task<OrganizationConfigResponse> GetConfigAsync(CancellationToken ct) =>
-        AdminAsync<OrganizationConfigResponse>(HttpMethod.Get, OrganizationRoute("/config"), ct: ct);
+    // The configuration endpoints name their organization: a load or a publish can outlast a switch to another one, and
+    // must go to the organization its document belongs to, not to whichever is selected by then.
+    public Task<OrganizationConfigResponse> GetConfigAsync(Guid organizationId, CancellationToken ct) =>
+        AdminAsync<OrganizationConfigResponse>(HttpMethod.Get, OrganizationRoute(organizationId, "/config"), ct: ct);
 
-    public Task<OrganizationConfigResponse> PutConfigAsync(SettingsDocument settings, string? baseConfigVersion, string? comment, CancellationToken ct) =>
-        AdminAsync<OrganizationConfigResponse>(HttpMethod.Put, OrganizationRoute("/config"),
+    public Task<OrganizationConfigResponse> PutConfigAsync(Guid organizationId, SettingsDocument settings, string? baseConfigVersion, string? comment, CancellationToken ct) =>
+        AdminAsync<OrganizationConfigResponse>(HttpMethod.Put, OrganizationRoute(organizationId, "/config"),
             new OrganizationConfigUpdateRequest { BaseConfigVersion = baseConfigVersion, Settings = settings, Comment = comment },
             ifMatch: baseConfigVersion, ct: ct);
 
     /// <summary>Who changed the configuration, when and why. The entries carry the version, not the document.</summary>
-    public Task<PagedResult<ConfigHistoryEntry>> GetConfigHistoryAsync(int page, int pageSize, CancellationToken ct) =>
+    public Task<PagedResult<ConfigHistoryEntry>> GetConfigHistoryAsync(Guid organizationId, int page, int pageSize, CancellationToken ct) =>
         AdminAsync<PagedResult<ConfigHistoryEntry>>(HttpMethod.Get,
-            OrganizationRoute($"/config/history?page={page}&pageSize={pageSize}"), ct: ct);
+            OrganizationRoute(organizationId, $"/config/history?page={page}&pageSize={pageSize}"), ct: ct);
 
     /// <summary>
     /// The settings exactly as they were at one revision. The response deliberately carries no ETag: restoring is
     /// a normal PUT of these settings against the <em>current</em> version, which appends a revision rather than
     /// rewinding the history — sending the historical version as If-Match would always 409.
     /// </summary>
-    public Task<OrganizationConfigResponse> GetConfigRevisionAsync(long historyId, CancellationToken ct) =>
-        AdminAsync<OrganizationConfigResponse>(HttpMethod.Get, OrganizationRoute($"/config/history/{historyId}"), ct: ct);
+    public Task<OrganizationConfigResponse> GetConfigRevisionAsync(Guid organizationId, long historyId, CancellationToken ct) =>
+        AdminAsync<OrganizationConfigResponse>(HttpMethod.Get, OrganizationRoute(organizationId, $"/config/history/{historyId}"), ct: ct);
 
     /// <summary>The organization-wide event feed. Newest first; <paramref name="since"/> is optional.</summary>
     public Task<PagedResult<OrganizationEvent>> GetEventsAsync(DateTimeOffset? since, int page, int pageSize, CancellationToken ct) =>
@@ -248,6 +253,7 @@ public sealed class CloudSession : IDisposable
         CloudException ex => ex.Message,
         AuthenticationRequiredException ex => ex.Message,
         OperationCanceledException => Resources.Strings.CloudCancelled,
+        TimeoutException ex => ex.Message,
         HttpRequestException ex => Resources.Strings.CloudUnreachable(ex.Message),
         _ => $"{exception.GetType().Name}: {exception.Message}",
     };

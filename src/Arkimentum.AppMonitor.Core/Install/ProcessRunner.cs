@@ -62,7 +62,9 @@ public static class ProcessRunner
         new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["__COMPAT_LAYER"] = "RunAsInvoker" };
 
     /// <summary>
-    /// Runs <paramref name="fileName"/> with <paramref name="arguments"/> and waits for it to exit.
+    /// Runs <paramref name="fileName"/> with <paramref name="arguments"/> and waits for it to exit. Only the process itself is
+    /// waited for: a child it leaves behind (a setup that starts the application it installed) inherits its output pipes and
+    /// may hold them open for hours, so the output is read to its end only as far as <see cref="DrainAsync"/> allows.
     /// </summary>
     /// <param name="logger">Logger; the exact command line is logged at Debug level.</param>
     /// <param name="fileName">Executable path.</param>
@@ -109,17 +111,35 @@ public static class ProcessRunner
         var stderr = new StringBuilder();
         var stdoutDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var stderrDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        // Not WaitForExitAsync: with redirected output that also waits for the end of the output.
+        var exited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        process.Exited += (_, _) => exited.TrySetResult();
+        // A child that outlives the process can still write while the result is built: the builders are read under the
+        // lock, and nothing is taken in once the output has been closed.
+        var gate = new object();
+        var closed = false;
+        var lastOutput = Stopwatch.GetTimestamp();
 
         process.OutputDataReceived += (_, e) =>
         {
             if (e.Data is null) { stdoutDone.TrySetResult(); return; }
-            stdout.Append(e.Data).Append('\n');
+            lock (gate)
+            {
+                if (closed) return;
+                stdout.Append(e.Data).Append('\n');
+            }
+            Volatile.Write(ref lastOutput, Stopwatch.GetTimestamp());
             if (onOutputLine is not null) { try { onOutputLine(e.Data); } catch { } }
         };
         process.ErrorDataReceived += (_, e) =>
         {
             if (e.Data is null) { stderrDone.TrySetResult(); return; }
-            stderr.Append(e.Data).Append('\n');
+            lock (gate)
+            {
+                if (closed) return;
+                stderr.Append(e.Data).Append('\n');
+            }
+            Volatile.Write(ref lastOutput, Stopwatch.GetTimestamp());
         };
 
         try
@@ -147,7 +167,11 @@ public static class ProcessRunner
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, timeoutCts.Token);
         try
         {
-            await process.WaitForExitAsync(linked.Token).ConfigureAwait(false);
+            await exited.Task.WaitAsync(linked.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && HasExited(process))
+        {
+            // It ended just as the time ran out: its own exit code counts, and there is nothing to kill.
         }
         catch (OperationCanceledException)
         {
@@ -155,25 +179,61 @@ public static class ProcessRunner
             logger.LogWarning("{Reason} after {Timeout}; killing process tree of \"{FileName}\" (pid {Pid}).",
                 timedOut ? "Timed out" : "Cancelled", timeout, fileName, SafePid(process));
             Kill(process);
-            try { await process.WaitForExitAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None).ConfigureAwait(false); } catch { }
+            try { await exited.Task.WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None).ConfigureAwait(false); } catch { }
             if (!timedOut) ct.ThrowIfCancellationRequested();
         }
 
-        // Let the async readers drain (they complete when the pipes close).
-        try
+        if (!await DrainAsync(Task.WhenAll(stdoutDone.Task, stderrDone.Task), () => Volatile.Read(ref lastOutput)).ConfigureAwait(false))
         {
-            await Task.WhenAll(stdoutDone.Task, stderrDone.Task).WaitAsync(TimeSpan.FromSeconds(5), CancellationToken.None).ConfigureAwait(false);
+            logger.LogDebug("\"{FileName}\" (pid {Pid}) has exited, but something it started still holds its output; not waiting for that.", fileName, SafePid(process));
+            try { process.CancelOutputRead(); } catch { }
+            try { process.CancelErrorRead(); } catch { }
         }
-        catch (TimeoutException) { }
 
         var exitCode = -1;
         try { exitCode = process.ExitCode; } catch { }
 
-        var result = new ProcessRunResult(exitCode, stdout.ToString(), stderr.ToString(), timedOut);
+        string output, error;
+        lock (gate)
+        {
+            closed = true;
+            output = stdout.ToString();
+            error = stderr.ToString();
+        }
+        var result = new ProcessRunResult(exitCode, output, error, timedOut);
         logger.LogDebug("\"{FileName}\" exited with {ExitCode} (0x{Hex}){Timeout}. Output:\n{Output}",
             fileName, exitCode, exitCode.ToString("X8"), timedOut ? " [TIMED OUT]" : string.Empty, Truncate(result.CombinedOutput, 8000));
         return result;
     }
+
+    /// <summary>How long the output may stay silent after the process has exited before the pipes are given up on.</summary>
+    private static readonly TimeSpan DrainIdle = TimeSpan.FromSeconds(5);
+
+    /// <summary>The longest the output is read after the process has exited, however much still arrives.</summary>
+    private static readonly TimeSpan DrainLimit = TimeSpan.FromSeconds(15);
+
+    /// <summary>
+    /// Lets the output readers finish once the process has exited. They end by themselves when the pipes close, which is
+    /// at once unless a child inherited them; as long as output still arrives it is read on, so a slow reader loses
+    /// nothing. Returns false when the pipes are still open after <see cref="DrainIdle"/> without output (or after
+    /// <see cref="DrainLimit"/> in any case).
+    /// </summary>
+    private static async Task<bool> DrainAsync(Task done, Func<long> lastOutput)
+    {
+        var started = Stopwatch.GetTimestamp();
+        while (!done.IsCompleted)
+        {
+            var idle = DrainIdle - Stopwatch.GetElapsedTime(Math.Max(started, lastOutput()));
+            var left = DrainLimit - Stopwatch.GetElapsedTime(started);
+            var wait = idle < left ? idle : left;
+            if (wait <= TimeSpan.Zero) return false;
+            try { await done.WaitAsync(wait, CancellationToken.None).ConfigureAwait(false); }
+            catch (TimeoutException) { }
+        }
+        return true;
+    }
+
+    private static bool HasExited(Process p) { try { return p.HasExited; } catch { return false; } }
 
     private static int SafePid(Process p) { try { return p.Id; } catch { return -1; } }
 

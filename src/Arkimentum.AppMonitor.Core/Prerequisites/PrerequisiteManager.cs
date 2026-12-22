@@ -86,15 +86,11 @@ public sealed partial class PrerequisiteManager
         {
             var status = await CheckAsync(settings.WingetMinimumVersion, settings.WingetPath, isSystem, settings.AutoInstallPrerequisites, ct).ConfigureAwait(false);
             if (status.IsHealthy && !force) return status;
-            if (!settings.WingetEnabled && !force)
+            if (RepairNotAllowed(settings, force) is { } reason)
             {
-                status.LastAction = "winget source disabled; prerequisite not installed";
-                return status;
-            }
-            if (!settings.AutoInstallPrerequisites && !force)
-            {
-                status.LastAction = "Automatic prerequisite installation is disabled (AutoInstallPrerequisites=0)";
-                _logger.LogWarning("winget is missing or outdated and AutoInstallPrerequisites is disabled; winget-based updates will not work");
+                status.LastAction = reason;
+                if (settings.WingetEnabled)
+                    _logger.LogWarning("winget is missing or outdated and AutoInstallPrerequisites is disabled; winget-based updates will not work");
                 return status;
             }
             if (!isSystem && !IsElevated())
@@ -115,18 +111,40 @@ public sealed partial class PrerequisiteManager
         finally { _gate.Release(); }
     }
 
+    /// <summary>
+    /// Why the settings do not allow a repair (the status' LastAction), or null when they do. An administrator's explicit
+    /// request (<paramref name="force"/>: the console's button, the organization's "Repair prerequisites" command) goes
+    /// ahead with <c>AutoInstallPrerequisites = 0</c>, which only keeps the agent from doing it on its own; with
+    /// <c>WingetEnabled = 0</c> nothing here uses winget, so it is never installed for that. Pure.
+    /// </summary>
+    internal static string? RepairNotAllowed(AgentSettings settings, bool force)
+    {
+        if (!settings.WingetEnabled) return "winget source disabled; prerequisite not installed";
+        if (!settings.AutoInstallPrerequisites && !force) return "Automatic prerequisite installation is disabled (AutoInstallPrerequisites=0)";
+        return null;
+    }
+
     private async Task<(string Description, string? Error)> RepairAsync(AgentSettings settings, CancellationToken ct)
     {
-        var scriptDir = Path.Combine(settings.StateDirectory, "Prerequisites");
-        Directory.CreateDirectory(scriptDir);
-        var scriptPath = Path.Combine(scriptDir, "Repair-Winget.ps1");
-        await File.WriteAllTextAsync(scriptPath, RepairScript, ct).ConfigureAwait(false);
+        // The script and everything it downloads live in a folder of this run's own, removed afterwards.
+        var parent = Path.Combine(settings.StateDirectory, "Prerequisites");
+        RunFolder.RemoveLeftovers(parent, _ => true);   // the folder holds nothing else; earlier versions wrote straight into it
+        using var folder = RunFolder.Create(parent);
+        using var script = await folder.WriteFileAsync("Repair-Winget.ps1", RepairScript, ct).ConfigureAwait(false);
 
-        var proxy = string.IsNullOrWhiteSpace(settings.ProxyUrl) ? "" : $" -ProxyUrl '{settings.ProxyUrl}'";
-        var args = $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{scriptPath}\" -WorkDir \"{scriptDir}\"{proxy}";
-        var run = await ProcessRunner.RunAsync(_logger, PowerShellPath, args, TimeSpan.FromMinutes(20),
+        var run = await ProcessRunner.RunAsync(_logger, PowerShellPath, RepairArguments(script.Name, folder.FullPath, settings.ProxyUrl), TimeSpan.FromMinutes(20),
             onOutputLine: line => _logger.LogInformation("[prerequisites] {Line}", line), ct: ct).ConfigureAwait(false);
+        return InterpretRepair(run);
+    }
 
+    /// <summary>The powershell.exe arguments of the repair. With -File only double quotes delimit an argument; a single quote would be part of the value. Pure.</summary>
+    internal static string RepairArguments(string scriptPath, string workDirectory, string? proxyUrl) =>
+        $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -File {CommandLineArgument.Quote(scriptPath)} -WorkDir {CommandLineArgument.Quote(workDirectory)}" +
+        (string.IsNullOrWhiteSpace(proxyUrl) ? "" : $" -ProxyUrl {CommandLineArgument.Quote(proxyUrl.Trim())}");
+
+    /// <summary>What the repair script did, from its exit code and its <c>METHOD=</c>/<c>FAILED=</c> lines. Pure.</summary>
+    internal static (string Description, string? Error) InterpretRepair(ProcessRunResult run)
+    {
         var method = run.StandardOutput.Split('\n').Select(l => l.Trim()).LastOrDefault(l => l.StartsWith("METHOD=", StringComparison.Ordinal))?["METHOD=".Length..];
         var failure = run.StandardOutput.Split('\n').Select(l => l.Trim()).LastOrDefault(l => l.StartsWith("FAILED=", StringComparison.Ordinal))?["FAILED=".Length..];
         if (run.TimedOut) return ("Repair timed out after 20 minutes", "timeout");
@@ -195,30 +213,32 @@ public sealed partial class PrerequisiteManager
         $webArgs = @{ UseBasicParsing = $true; Headers = $headers }
         if ($ProxyUrl) { $webArgs.Proxy = $ProxyUrl }
 
+        # Messages go to Write-Host: Write-Output inside a function would become part of its return value.
+        # Returns exactly one Boolean, so nothing the commands emit may reach the pipeline either.
         function Try-ModuleRepair {
             try {
-                Write-Output 'Trying Microsoft.WinGet.Client / Repair-WinGetPackageManager'
+                Write-Host 'Trying Microsoft.WinGet.Client / Repair-WinGetPackageManager'
                 if (-not (Get-PackageProvider -Name NuGet -ListAvailable -ErrorAction SilentlyContinue)) {
                     Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force -Scope AllUsers | Out-Null
                 }
                 if (-not (Get-Module -ListAvailable -Name Microsoft.WinGet.Client)) {
                     if ((Get-PSRepository -Name PSGallery -ErrorAction SilentlyContinue).InstallationPolicy -ne 'Trusted') {
-                        Set-PSRepository -Name PSGallery -InstallationPolicy Trusted -ErrorAction SilentlyContinue
+                        Set-PSRepository -Name PSGallery -InstallationPolicy Trusted -ErrorAction SilentlyContinue | Out-Null
                     }
-                    Install-Module -Name Microsoft.WinGet.Client -Force -Scope AllUsers -AllowClobber -Repository PSGallery
+                    Install-Module -Name Microsoft.WinGet.Client -Force -Scope AllUsers -AllowClobber -Repository PSGallery | Out-Null
                 }
-                Import-Module Microsoft.WinGet.Client -ErrorAction Stop
-                Repair-WinGetPackageManager -AllUsers -Latest -Force -ErrorAction Stop
-                Write-Output 'METHOD=module'
+                Import-Module Microsoft.WinGet.Client -ErrorAction Stop | Out-Null
+                Repair-WinGetPackageManager -AllUsers -Latest -Force -ErrorAction Stop | Out-Null
+                Write-Host 'METHOD=module'
                 return $true
             } catch {
-                Write-Output ("Module repair failed: " + $_.Exception.Message)
+                Write-Host ("Module repair failed: " + $_.Exception.Message)
                 return $false
             }
         }
 
         function Try-ManualProvision {
-            Write-Output 'Trying manual provisioning from the microsoft/winget-cli release'
+            Write-Host 'Trying manual provisioning from the microsoft/winget-cli release'
             New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
             $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }
             $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/microsoft/winget-cli/releases/latest' @webArgs
@@ -247,8 +267,8 @@ public sealed partial class PrerequisiteManager
             $params = @{ Online = $true; PackagePath = $bundlePath; DependencyPackagePath = @($vclibs, $xaml.FullName) }
             if ($licensePath) { $params.LicensePath = $licensePath } else { $params.SkipLicense = $true }
             Add-AppxProvisionedPackage @params | Out-Null
-            Write-Output ("Provisioned " + $bundle.name + " with VCLibs 14 and Microsoft.UI.Xaml " + $xamlVersion)
-            Write-Output 'METHOD=provision'
+            Write-Host ("Provisioned " + $bundle.name + " with VCLibs 14 and Microsoft.UI.Xaml " + $xamlVersion)
+            Write-Host 'METHOD=provision'
         }
 
         try {
@@ -256,7 +276,7 @@ public sealed partial class PrerequisiteManager
             Try-ManualProvision
             exit 0
         } catch {
-            Write-Output ("FAILED=" + $_.Exception.Message)
+            Write-Host ("FAILED=" + $_.Exception.Message)
             exit 1
         }
         """;

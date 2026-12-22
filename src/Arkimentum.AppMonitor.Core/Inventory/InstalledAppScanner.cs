@@ -45,9 +45,9 @@ public sealed class InstalledAppScanner
     public static IReadOnlyList<InstalledApp> Match(AppPolicy app, IEnumerable<InstalledApp> inventory)
     {
         Regex? pub = TryRegex(app.DetectPublisherRegex);
-        // A policy that identifies its product by publisher alone (no usable display-name regex) is matched on the
-        // publisher only, as before; otherwise the display name must pass the name rule (see NameMatches).
-        var checkName = pub is null || TryRegex(app.DetectDisplayNameRegex) is not null;
+        // A policy that identifies its product by publisher alone (no display-name regex) is matched on the publisher
+        // only; otherwise the display name must pass the name rule (see NameMatches), which an invalid regex never does.
+        var checkName = pub is null || !string.IsNullOrWhiteSpace(app.DetectDisplayNameRegex);
         if (checkName && string.IsNullOrWhiteSpace(app.DetectDisplayNameRegex) && string.IsNullOrWhiteSpace(app.DisplayName)) return [];
         return inventory.Where(i =>
                 (!checkName || NameMatches(app, i.DisplayName)) &&

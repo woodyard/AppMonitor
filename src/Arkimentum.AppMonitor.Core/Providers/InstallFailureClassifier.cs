@@ -20,7 +20,8 @@ public static partial class InstallFailureClassifier
     /// HRESULTs (0x8007xxxx). An allowlist, not the whole 12xxx range: certificate and protocol errors (an invalid CA, a
     /// bad date, an unsupported scheme) do not go away by waiting, and those stay plain failures. Seen on H-PARALLELSVM (a
     /// Parallels VM that sleeps and loses its network), November 2026: 0x80072EE7, 0x80072EFD, 0x80072EFE, 0x80072EFF,
-    /// 0x80072F19 for Chrome, Acrobat Reader, Firefox, Git and Claude.
+    /// 0x80072F19 for Chrome, Acrobat Reader, Firefox, Git and Claude. winget's own code for an installer that found no
+    /// network is among them.
     /// </summary>
     public static readonly IReadOnlyDictionary<int, string> NetworkErrors = new Dictionary<int, string>
     {
@@ -36,8 +37,15 @@ public static partial class InstallFailureClassifier
         [unchecked((int)0x8007274C)] = "the connection timed out",                                 // WSAETIMEDOUT (10060)
         [unchecked((int)0x80072751)] = "the server could not be reached",                          // WSAEHOSTUNREACH (10065)
         [unchecked((int)0x80072AF9)] = "the server name could not be resolved",                    // WSAHOST_NOT_FOUND (11001)
+        [ExitInstallerNoNetwork] = "it needs an internet connection",
         [unchecked((int)0x80D02002)] = "the download made no progress",                           // DO_E_DOWNLOAD_NO_PROGRESS (Delivery Optimization)
     };
+
+    /// <summary>
+    /// winget's "This application requires internet connectivity. Connect to a network then try again" (0x8A150107,
+    /// APPINSTALLER_CLI_ERROR_INSTALL_NO_NETWORK): the download worked, but the installer fetches more itself and could not.
+    /// </summary>
+    public const int ExitInstallerNoNetwork = unchecked((int)0x8A150107);
 
     [GeneratedRegex(@"0x(?<hex>[0-9a-fA-F]{8})\b", RegexOptions.CultureInvariant)]
     private static partial Regex HexCodeRegex();

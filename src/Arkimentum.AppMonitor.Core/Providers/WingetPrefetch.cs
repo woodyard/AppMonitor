@@ -212,8 +212,7 @@ public static partial class WingetPrefetch
         return args.ToString();
     }
 
-    private static string Quote(string value) =>
-        value.IndexOfAny([' ', '\t', '"']) >= 0 ? "\"" + value.Replace("\"", "\\\"") + "\"" : value;
+    private static string Quote(string value) => Install.CommandLineArgument.Quote(value);
 
     /// <summary>
     /// Whether <paramref name="path"/> is an installer the agent may have put into winget's download folder: a SHA-256-named

@@ -273,14 +273,14 @@ admin console).
    an agent below it logs a warning and updates.
 3. Postpone while an application install is running, or while a previous agent update started less
    than 30 minutes ago.
-4. Download `packageUrl` to `%ProgramData%\Arkimentum\AppMonitor\AgentUpdates\<version>\`, hashing as it
-   streams, and compare with `sha256`. A mismatch deletes the download and abandons the update.
+4. Download `packageUrl` to a new folder `%ProgramData%\Arkimentum\AppMonitor\AgentUpdates\<version>-<random>\`,
+   hash the file and compare with `sha256`. A mismatch deletes the folder and abandons the update.
 5. Extract, check the package really contains `Install-ArkimentumAppMonitor.ps1` and
    `Service\Arkimentum.AppMonitor.Service.exe`, write `update-pending.json`, then start
-   `Install-ArkimentumAppMonitor.ps1 -SourceRoot <extracted> -NoSampleApps -SkipPrerequisites -Force`
+   `Install-ArkimentumAppMonitor.ps1 -SourceRoot <extracted> -NoSampleApps -SkipPrerequisites`
    **detached as SYSTEM**, output redirected to `install.log` in the same folder - detached because the
    installer stops the service that started it.
-6. The installer mirrors the binaries, reconfigures the service and starts it again. Configuration,
+6. The installer mirrors the binaries, reconfigures the service in place and starts it again. Configuration,
    `state.json`, `device.credential` and `cloud-config.json` live outside the install folder and are
    untouched.
 7. On the next start the service reads `update-pending.json`: a changed version is logged as *Agent
@@ -575,16 +575,31 @@ Transport: named pipe `Arkimentum.AppMonitor.Agent`, message-per-line UTF-8 JSON
 polymorphism with a `$type` discriminator (`Core\Ipc\IpcMessages.cs`). The service is the server and
 accepts multiple concurrent clients; every tray agent is a client that reconnects with back-off.
 
-Security: the pipe ACL grants `Authenticated Users` read/write (plus `CreateNewInstance`), and full
-control to `LocalSystem` and `BUILTIN\Administrators`. The server does **not** trust the identity in
-the message: it impersonates the caller to establish the SID and user name and reads the client's
-session id from the pipe handle, so one user cannot act on another user's updates.
+Security: the pipe ACL grants `Authenticated Users` read/write, denies network logons, and grants full
+control to `LocalSystem` and `BUILTIN\Administrators` (in console mode as an ordinary user, to that user
+as well); only the service's own account can create instances of the pipe. The service creates the pipe
+as its first instance; when the name is taken it logs an error and keeps trying. The server does **not**
+trust the identity in the message: it reads the SID and user name from the token of the client process
+and the session id from the pipe handle, so one user cannot act on another user's updates. `ClientKind`
+`Admin` only counts for a client that runs elevated (or, when the service itself runs in console mode,
+as the same user); any other client claiming it is treated as an `Observer`: it reads state like a tray
+agent, but is not taken for the user's tray and has no admin rights.
+
+Limits: a message that a client does not take within 10 seconds ends its connection (a broadcast sends
+to all clients side by side, so nobody waits for the slowest); a client must send its first message
+within 30 seconds; a line may have 4 million characters; a user may have 16 connections, after which the
+oldest is closed.
+
+The client checks whom it has reached before it sends anything: the server must be the registered
+service (its process id), or the pipe object must belong to `SYSTEM`, `Administrators` or the current
+user. Only a pipe that belongs to another account is refused; a check that cannot be made is logged and
+the client carries on.
 
 ### Client → server
 
 | `$type` | Class | Payload | Meaning |
 | --- | --- | --- | --- |
-| `hello` | `HelloMessage` | `SessionId`, `UserSid`, `UserName`, `AgentVersion`, `ClientKind` | Sent on every (re)connect. The server uses its own impersonated values for identity. |
+| `hello` | `HelloMessage` | `SessionId`, `UserSid`, `UserName`, `AgentVersion`, `ClientKind` | Sent on every (re)connect. The server uses the values it read from the client process for identity. |
 | `getState` | `GetStateMessage` | - | Ask for a fresh snapshot. |
 | `requestScan` | `RequestScanMessage` | - | User pressed "Check for updates". |
 | `installNow` | `InstallNowMessage` | `UpdateKey`, `CloseBlockingProcesses` (optional) | Install this update now. `CloseBlockingProcesses` is set by the close-apps prompt's **Close apps and update**: the tray has already closed and killed what it could reach in its own session, so the service may terminate the rest (elevated processes, other sessions). An older tray omits it and the service keeps prompting. |
@@ -704,16 +719,17 @@ Notes:
 | `%ProgramFiles%\Arkimentum\AppMonitor\Service\` | installer | Service binaries and `catalog.json`. |
 | `%ProgramFiles%\Arkimentum\AppMonitor\Tray\` | installer | Tray agent binaries. The service finds them through `TrayPath`, its own folder, then `..\Tray\`. |
 | `%ProgramFiles%\Arkimentum\AppMonitor\Admin\` | installer | Admin console binaries. Started from the all-users Start Menu shortcut `Programs\Arkimentum\Arkimentum AppMonitor Admin`. |
-| `%ProgramData%\Arkimentum\AppMonitor\Logs\Arkimentum.AppMonitor.Admin_yyyyMMdd.log` | admin console | What the console changed, and every headless export/import. |
+| `%LOCALAPPDATA%\Arkimentum\AppMonitor\Logs\Arkimentum.AppMonitor.Admin_yyyyMMdd.log` | admin console | What the console changed. When it runs elevated (`--local`, headless export/import) the log is in `%ProgramData%\Arkimentum\AppMonitor\Logs`. |
 | `%ProgramData%\Arkimentum\AppMonitor\Logs\Arkimentum.AppMonitor.Service_yyyyMMdd.log` | service | Service log, rolled daily and at `MaxLogFileSizeMB` (`..._1.log`, `..._2.log`), pruned after `LogRetentionDays`. |
 | `%ProgramData%\Arkimentum\AppMonitor\Logs\Installers\<AppId>_<WingetId>_<yyyyMMdd-HHmmss>[_<step>].log` | winget / installers (service) | Installer logs of the service's winget runs (`--log`); pruned before each install to 14 days and 50 files. |
 | `%ProgramData%\Arkimentum\AppMonitor\state.json` | service | Pending updates, deferrals, deadlines, failure counts, application presence, install history. |
 | `%ProgramData%\Arkimentum\AppMonitor\Downloads\` | service | Installers downloaded from web sources (`StateDirectory\Downloads`). |
 | `%ProgramData%\Arkimentum\AppMonitor\device.credential` | service | The per-device cloud key, DPAPI-protected (LocalMachine) with the ACL replaced: `SYSTEM` and `BUILTIN\Administrators` only. Machine-bound - never put it in a reference image. |
-| `%ProgramData%\Arkimentum\AppMonitor\cloud-config.json` | service | The last organization configuration fetched, with its `configVersion`. Read on every configuration resolve, so it keeps working offline. |
+| `%ProgramData%\Arkimentum\AppMonitor\cloud-config.json` | service | The last organization configuration fetched, with its `configVersion`. Read on every configuration resolve, so it keeps working offline. Used only while the configured server and organization, the device credential and this file agree. |
 | `%ProgramData%\Arkimentum\AppMonitor\cloud-status.json` | service | `serverUrl`, `organizationName`, `deviceId`, `enrolledUtc`, `lastConfigVersion`, `lastConfigUtc`, `lastReportUtc`, `lastError`. Also printed by `--cloud-status`. |
-| `%ProgramData%\Arkimentum\AppMonitor\AgentUpdates\<version>\` | service | The downloaded release package, the extracted payload, and `install.log` from the installer run. The two most recent versions are kept. |
+| `%ProgramData%\Arkimentum\AppMonitor\AgentUpdates\<version>-<random>\` | service | The downloaded release package, the extracted payload, and `install.log` from the installer run. The two most recent versions are kept. |
 | `%ProgramData%\Arkimentum\AppMonitor\update-pending.json` | service | Written before the self-updater hands over; read on the next start to report the outcome. |
+| `%ProgramData%\Arkimentum\AppMonitor\SetAside\` | service, installer | What was in the data folder but had, or could have, been written by another account (see below). Administrators only. |
 | `%LOCALAPPDATA%\Arkimentum\AppMonitor\Logs\Arkimentum.AppMonitor.Tray_yyyyMMdd.log` | tray agent | One log per user. |
 | `%LOCALAPPDATA%\Arkimentum\AppMonitor\Logs\Installers\` | winget / installers (tray) | Installer logs of the user-context winget runs; same names and retention as the service's. |
 | `%LOCALAPPDATA%\Arkimentum\AppMonitor\Icons\<AppId>.png` | tray agent | Application icons found on this device, used as the toasts' app logo. Safe to delete; rebuilt as needed. |
@@ -723,6 +739,27 @@ Notes:
 | Application event log, source `Arkimentum AppMonitor` | service | Service lifecycle and severe errors. |
 
 Log line format: `2026-09-14 15:59:01.123 +02:00 [INF] Category: message`.
+
+### Permissions of the data folder
+
+`%ProgramData%\Arkimentum\AppMonitor` and the `Arkimentum` folder above it do not inherit from `%ProgramData%`:
+`SYSTEM` and `Administrators` have full control, `Users` may read. `Core\Security\DataFolderProtection.cs`
+sees to it, called by the installer (`Arkimentum.AppMonitor.Service.exe --protect-data`) and by the service at every start,
+before it reads anything there. A failure is logged as a warning and never keeps the service from starting.
+
+- What was there before is kept when it has a trusted owner (`SYSTEM`, `Administrators`, `TrustedInstaller`) and nobody else
+  may write to it. Anything else is not used: it is moved to `SetAside\` and the log names it. The organization
+  configuration is then downloaded again and the device enrolls again with its enrollment key; a `state.json` that was
+  moved takes deferrals and deadlines with it and can be put back by an administrator (stop the service first, and copy the
+  file rather than move it, so that it gets the folder's permissions).
+- With the Windows policy *System objects: Default owner for objects created by members of the Administrators group* set to
+  *Object creator*, files made by an administrator in person belong to that account and are treated like any other
+  account's.
+- Links (junctions, symbolic links, extra hard links) are removed; their targets are not touched.
+- `AgentUpdates\` is corrected in place and nothing in it is moved, because the installer runs from there.
+- `device.credential` keeps its content when its owner is trusted, and gets its own list: `SYSTEM` and `Administrators`.
+- A `StateDirectory` configured elsewhere keeps the permissions its administrator gave it; the service warns when others
+  can write to it. Nothing is changed in `--user-config` mode or when the service does not run as `SYSTEM`.
 
 ## Identifiers
 

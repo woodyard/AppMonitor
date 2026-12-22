@@ -3,6 +3,7 @@ using Arkimentum.AppMonitor.Inventory;
 using Arkimentum.AppMonitor.Ipc;
 using Arkimentum.AppMonitor.Logging;
 using Arkimentum.AppMonitor.Models;
+using Arkimentum.AppMonitor.Security;
 using Arkimentum.AppMonitor.Service;
 using Arkimentum.AppMonitor.Service.Cloud;
 using Arkimentum.AppMonitor.Service.State;
@@ -32,6 +33,8 @@ using Microsoft.Extensions.Logging.EventLog;
 //   Arkimentum.AppMonitor.Service.exe --report-now    send one device report now, then exit: 0 ok, 1 failed
 //   Arkimentum.AppMonitor.Service.exe --check-update  check the agent release feed, then exit: 0 up to date, 2 update available, 1 error
 //   Arkimentum.AppMonitor.Service.exe --update-now    download, verify and start the agent update now, then exit: 0 ok, 1 failed
+//   Arkimentum.AppMonitor.Service.exe --protect-data  create the data folder if needed and set its permissions, then exit (used by
+//                                                 the installer; requires elevation): 0 ok, 2 something could not be done
 //   Arkimentum.AppMonitor.Service.exe --version
 // ---------------------------------------------------------------------------------------------------------------------
 
@@ -44,6 +47,18 @@ if (args.Any(a => a.Equals("--version", StringComparison.OrdinalIgnoreCase)))
 {
     Console.WriteLine($"{AgentSettings.ProductName} service {UpdateCoordinator.ServiceVersion}");
     return 0;
+}
+
+// The agent's own data folder: writable for the service and administrators only. Only ever the default folder; a
+// StateDirectory chosen by an administrator keeps the permissions they gave it.
+var dataFolder = DataFolderPolicy.ForService(AgentSettings.DefaultStateDirectory);
+if (args.Any(a => a.Equals("--protect-data", StringComparison.OrdinalIgnoreCase)))
+{
+    var applied = DataFolderProtection.Apply(dataFolder);
+    var finished = DataFolderProtection.Finish(dataFolder, applied);
+    foreach (var line in applied.Changes.Concat(finished.Changes)) Console.WriteLine(line);
+    foreach (var line in applied.Warnings.Concat(finished.Warnings)) Console.WriteLine("WARNING: " + line);
+    return applied.Warnings.Count + finished.Warnings.Count == 0 ? 0 : 2;
 }
 
 var configHive = userConfig ? Microsoft.Win32.Registry.CurrentUser : Microsoft.Win32.Registry.LocalMachine;
@@ -85,6 +100,12 @@ if (showConfig)
     return 0;
 }
 
+// Before anything reads or writes in the data folder, the log included; what it did is logged as soon as there is a log.
+// Only the real service does this (and its command-line modes when SYSTEM runs them), and it never keeps the service from
+// starting: every failure is a warning in the report.
+var dataFolderReport = !userConfig && UpdateCoordinator.IsRunningAsSystem ? DataFolderProtection.Apply(dataFolder) : null;
+var usesDefaultStateDirectory = string.Equals(Path.TrimEndingDirectorySeparator(bootstrap.StateDirectory), AgentSettings.DefaultStateDirectory, StringComparison.OrdinalIgnoreCase);
+
 var prerequisitesOnly = args.Any(a => a.Equals("--prerequisites", StringComparison.OrdinalIgnoreCase));
 var cloudStatusOnly = args.Any(a => a.Equals("--cloud-status", StringComparison.OrdinalIgnoreCase));
 var cloudEnrollOnly = args.Any(a => a.Equals("--cloud-enroll", StringComparison.OrdinalIgnoreCase));
@@ -120,8 +141,10 @@ if (!runAsService) builder.Logging.AddSimpleConsole(o => { o.SingleLine = true; 
 builder.Services.AddWindowsService(o => o.ServiceName = AgentSettings.ServiceName);
 builder.Services.AddSingleton<ICatalogProvider>(catalog);
 // Organization configuration from the cloud (cached cloud-config.json in the state directory) is layered between the
-// policy key and the local preferences; the CloudSyncService keeps the cache fresh.
-builder.Services.AddSingleton(sp => new Arkimentum.AppMonitor.Cloud.CloudConfigCache(sp.GetRequiredService<ILogger<Arkimentum.AppMonitor.Cloud.CloudConfigCache>>(), bootstrap.StateDirectory));
+// policy key and the local preferences; the CloudSyncService keeps the cache fresh. It is used only while the device is
+// enrolled with the very organization it is configured for (--user-config testing takes whatever the tester put there).
+builder.Services.AddSingleton(sp => new Arkimentum.AppMonitor.Cloud.CloudConfigCache(sp.GetRequiredService<ILogger<Arkimentum.AppMonitor.Cloud.CloudConfigCache>>(), bootstrap.StateDirectory,
+    userConfig ? null : cached => WhyCachedConfigIsNotUsed(cached, sp.GetRequiredService<Arkimentum.AppMonitor.Cloud.DeviceCredentialStore>())));
 builder.Services.AddSingleton(sp => new Arkimentum.AppMonitor.Cloud.DeviceCredentialStore(sp.GetRequiredService<ILogger<Arkimentum.AppMonitor.Cloud.DeviceCredentialStore>>(), bootstrap.StateDirectory));
 builder.Services.AddSingleton(sp =>
 {
@@ -171,6 +194,23 @@ using var host = builder.Build();
 var log = host.Services.GetRequiredService<ILogger<Program>>();
 AppDomain.CurrentDomain.UnhandledException += (_, e) => log.LogCritical(e.ExceptionObject as Exception, "Unhandled exception");
 TaskScheduler.UnobservedTaskException += (_, e) => { log.LogError(e.Exception, "Unobserved task exception"); e.SetObserved(); };
+
+if (dataFolderReport is not null)
+{
+    foreach (var change in dataFolderReport.Changes) log.LogInformation("Data folder: {Change}", change);
+    foreach (var warning in dataFolderReport.Warnings) log.LogWarning("Data folder: {Warning}", warning);
+    if (!usesDefaultStateDirectory && DataFolderProtection.IsWritableByOthers(DataFolderPolicy.ForService(bootstrap.StateDirectory)))
+        log.LogWarning("The configured StateDirectory {Directory} can be written to by accounts other than SYSTEM and administrators; restrict it, the service trusts what is in it", bootstrap.StateDirectory);
+    if (dataFolderReport.HasRemaining)
+    {
+        // Folders deep down in the tree (old update packages) must not hold up the start of the service.
+        void FinishDataFolder()
+        {
+            foreach (var warning in DataFolderProtection.Finish(dataFolder, dataFolderReport).Warnings) log.LogWarning("Data folder: {Warning}", warning);
+        }
+        if (cliOnly) FinishDataFolder(); else _ = Task.Run(FinishDataFolder);
+    }
+}
 
 if (!runAsService && !cliOnly)
 {
@@ -234,8 +274,10 @@ if (cloudStatusOnly)
     {
         Console.WriteLine("  (no status file yet - the service has not talked to the cloud service)");
     }
-    var cached = host.Services.GetRequiredService<Arkimentum.AppMonitor.Cloud.CloudConfigCache>().Load();
-    Console.WriteLine("  Cached config     : " + (cached is null ? "none" : $"{cached.ConfigVersion} from {cached.OrganizationName} fetched {cached.FetchedUtc:u} ({cached.Settings.Global.Count} global value(s), {cached.Settings.Apps.Count} app(s))"));
+    // Read without the rule the service applies, so a configuration that is not used can be seen as such.
+    var cached = new Arkimentum.AppMonitor.Cloud.CloudConfigCache(host.Services.GetRequiredService<ILogger<Arkimentum.AppMonitor.Cloud.CloudConfigCache>>(), bootstrap.StateDirectory).Load();
+    var notUsed = cached is null || userConfig ? null : WhyCachedConfigIsNotUsed(cached, host.Services.GetRequiredService<Arkimentum.AppMonitor.Cloud.DeviceCredentialStore>());
+    Console.WriteLine("  Cached config     : " + (cached is null ? "none" : $"{cached.ConfigVersion} from {cached.OrganizationName} fetched {cached.FetchedUtc:u} ({cached.Settings.Global.Count} global value(s), {cached.Settings.Apps.Count} app(s))") + (notUsed is null ? "" : $" - NOT USED: {notUsed}"));
     return 0;
 }
 
@@ -289,6 +331,17 @@ catch (Exception ex)
 {
     log.LogCritical(ex, "Service terminated unexpectedly");
     return 1;
+}
+
+// The connection values come from the registry alone (the bootstrap reader has no organization layer): the cached
+// configuration cannot vouch for itself.
+string? WhyCachedConfigIsNotUsed(Arkimentum.AppMonitor.Cloud.CachedCloudConfig cached, Arkimentum.AppMonitor.Cloud.DeviceCredentialStore credentials)
+{
+    if (dataFolderReport is not null && usesDefaultStateDirectory
+        && !DataFolderProtection.IsTrustedFile(dataFolder, Path.Combine(bootstrap.StateDirectory, "cloud-config.json")))
+        return "an account other than the service or an administrator may have written it";
+    var registry = bootstrapReader.Read();
+    return Arkimentum.AppMonitor.Cloud.CloudConfigCache.RejectionReason(cached, credentials.Current(), registry.CloudServerUrl, registry.CloudOrganizationId);
 }
 
 public partial class Program { }

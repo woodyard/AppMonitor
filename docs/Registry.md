@@ -235,13 +235,18 @@ own id and the application is configured entirely from the registry.
 | `DownloadUrl` | SZ | catalog value | Installer URL. **Required** for `Source=web`. Supports `{version}`, `{version_nodots}`, `{version_major}`, `{version_underscore}`. |
 | `InstallerType` | SZ | `exe` | `exe`, `msi`, `msix` (`appx` is accepted as a synonym). |
 | `InstallerArgs` | SZ | catalog value | Silent-install arguments, e.g. `/S` or `/qn /norestart`. |
-| `Sha256` | SZ | catalog value | Expected SHA-256 of the download. |
-| `Sha256Url` | SZ | catalog value | URL of a text file containing the SHA-256 of the download. |
+| `Sha256` | SZ | catalog value | Expected SHA-256 of the download; a download with another hash is not run. The value applies to `DownloadUrl` **and** `UserDownloadUrl`: when the two are different files, use a `Sha256Url` whose file lists both, or separate entries for the machine-wide and the per-user install. |
+| `Sha256Url` | SZ | catalog value | URL of a text file containing the SHA-256 of the download; the placeholders of `DownloadUrl` work here too. In a file with several hashes the line that names the downloaded file counts, else the first hash. Used only without `Sha256`. When it is set, the hash is required: if the file cannot be fetched or contains no SHA-256, the check fails with that message and the update is not offered or installed. |
 | `UserDownloadUrl` | SZ | catalog value | Download URL used instead of `DownloadUrl` for user-context installs (e.g. a "user setup" build). |
 | `UserInstallerArgs` | SZ | catalog value | Installer arguments used instead of `InstallerArgs` for user-context installs. |
 
 A web-source application without both `VersionUrl` and `DownloadUrl` (after the catalog layer) is
 skipped with a warning.
+
+After the installer has reported success, the installed version is read again the way the check reads it.
+An unchanged version is a failed install: the agent waits up to a minute for it to move, then says which
+version is still installed. Not applied when the installer asks for a restart or when the version cannot be
+read.
 
 ### Detection
 
@@ -251,10 +256,10 @@ Used to find the installed version, and to resolve `Context=auto`.
 | --- | --- | --- | --- |
 | `DetectDisplayNameRegex` | SZ | catalog value | Regex matched against `DisplayName` in the Uninstall keys. Without it, the configured `DisplayName` is matched as a whole-word prefix. |
 | `DetectPublisherRegex` | SZ | catalog value | Optional regex matched against `Publisher`. |
-| `DetectFilePath` | SZ | catalog value | Optional file whose file/product version is used as the installed version. Environment variables are expanded. |
+| `DetectFilePath` | SZ | catalog value | Optional file whose file/product version is used as the installed version. Environment variables are expanded. With `Context=auto` the location decides whose install it is: a file in a user's profile counts for that user only, any other file for the computer only. |
 
-Regexes are case-insensitive with a 1-second timeout; an invalid pattern is ignored rather than
-failing the scan.
+Regexes are case-insensitive with a 1-second timeout. An invalid pattern never fails the scan: an invalid
+`DetectDisplayNameRegex` matches nothing, an invalid `DetectPublisherRegex` is ignored.
 
 ### Behaviour
 

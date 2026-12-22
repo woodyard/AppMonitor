@@ -28,6 +28,13 @@ public sealed class WebProvider : IUpdateProvider, IDisposable
     private readonly HttpClient _http;
     private readonly bool _ownsHandler;
 
+    /// <summary>Reads the installed version before and after an install; replaced by the tests.</summary>
+    internal Func<AppPolicy, ExecutionContextInfo, string?> InstalledVersion { get; init; } = InstalledVersionReader.Read;
+
+    /// <summary>How long an unchanged installed version is given to change after the installer has reported success.</summary>
+    internal TimeSpan VersionChangeWait { get; init; } = TimeSpan.FromMinutes(1);
+    internal TimeSpan VersionChangePoll { get; init; } = TimeSpan.FromSeconds(5);
+
     public WebProvider(ILogger<WebProvider> logger, ProviderOptions options, HttpMessageHandler? handler = null)
     {
         _logger = logger;
@@ -73,7 +80,8 @@ public sealed class WebProvider : IUpdateProvider, IDisposable
             return UpdateCheckResult.Failed(app.AppId, UpdateSource.Web, $"No VersionUrl configured for '{app.AppId}'.");
 
         // Installed version: an explicit file version wins over the Uninstall-key DisplayVersion.
-        var installedVersion = InstalledAppScanner.FileVersion(app.DetectFilePath);
+        // With Context=auto the file counts only in the context it lies in (InstalledVersionReader.FileCounts).
+        var installedVersion = InstalledVersionReader.FileVersion(app, context);
         var versionSource = installedVersion is null ? "registry" : $"file '{app.DetectFilePath}'";
         installedVersion ??= installed?.DisplayVersion;
 
@@ -115,9 +123,11 @@ public sealed class WebProvider : IUpdateProvider, IDisposable
         var downloadUrl = ExpandPlaceholders(urlTemplate, available);
 
         var sha256 = app.Sha256;
-        if (string.IsNullOrWhiteSpace(sha256) && !string.IsNullOrWhiteSpace(app.Sha256Url))
+        if (updateAvailable && string.IsNullOrWhiteSpace(sha256) && !string.IsNullOrWhiteSpace(app.Sha256Url))
         {
-            sha256 = await TryFetchSha256Async(app, ExpandPlaceholders(app.Sha256Url, available)!, downloadUrl, ct).ConfigureAwait(false);
+            (sha256, var problem) = await FetchSha256Async(app, available, downloadUrl, ct).ConfigureAwait(false);
+            if (sha256 is null)
+                return UpdateCheckResult.Failed(app.AppId, UpdateSource.Web, $"{available} is not offered: {problem}") with { ResolvedContext = context.Context };
         }
 
         _logger.LogDebug("{AppId}: installed {Installed} (from {VersionSource}), latest {Available} from {Url}; download {Download}.",
@@ -148,30 +158,59 @@ public sealed class WebProvider : IUpdateProvider, IDisposable
         if (string.IsNullOrWhiteSpace(url))
             return InstallResult.Fail($"No download URL for '{app.AppId}'.");
 
+        // The hash the check found; an update recorded without one still gets it from the configured source.
+        var expected = !string.IsNullOrWhiteSpace(update.Sha256) ? update.Sha256.Trim() : app.Sha256?.Trim();
+        if (string.IsNullOrEmpty(expected) && !string.IsNullOrWhiteSpace(app.Sha256Url))
+        {
+            (expected, var problem) = await FetchSha256Async(app, update.AvailableVersion ?? string.Empty, url, ct).ConfigureAwait(false);
+            if (expected is null) return InstallResult.Fail($"Not installed: {problem}");
+        }
+
         // Installers run with high privileges: never fetch them over plain HTTP unless integrity is pinned by a SHA-256.
         if (Uri.TryCreate(url, UriKind.Absolute, out var uri) && !uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
-            && string.IsNullOrWhiteSpace(update.Sha256))
+            && string.IsNullOrEmpty(expected))
         {
             _logger.LogError("{AppId}: refusing to download installer over {Scheme} without a SHA-256 ({Url}).", app.AppId, uri.Scheme, url);
             return InstallResult.Fail($"Download URL for '{app.AppId}' is not HTTPS and no SHA-256 is configured; refusing to install.");
         }
 
-        string file;
+        // Each download has a folder of its own, deleted when the install is over.
+        RunFolder created;
         try
         {
-            Directory.CreateDirectory(_options.DownloadDirectory);
+            RunFolder.RemoveLeftovers(_options.DownloadDirectory, IsOwnLeftover);
+            created = RunFolder.Create(_options.DownloadDirectory);
         }
         catch (Exception ex)
         {
             return InstallResult.Fail($"Cannot create the download directory '{_options.DownloadDirectory}': {ex.Message}");
         }
 
+        using var folder = created;
         using var timeoutCts = new CancellationTokenSource(_options.InstallTimeout);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, timeoutCts.Token);
 
+        string file;
+        FileStream held;
         try
         {
-            file = await DownloadAsync(app, url!, update.InstallerType, progress, linked.Token).ConfigureAwait(false);
+            (file, var hash) = await DownloadAsync(app, url!, update.InstallerType, folder, progress, linked.Token).ConfigureAwait(false);
+            if (!string.IsNullOrEmpty(expected))
+            {
+                progress?.Report("Verifying download...");
+                var actual = Convert.ToHexString(hash).ToLowerInvariant();
+                if (!string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase))
+                {
+                    _logger.LogError("{AppId}: SHA-256 mismatch for {File}. Expected {Expected}, got {Actual}. The file will not be run.",
+                        app.AppId, file, expected, actual);
+                    return InstallResult.Fail($"SHA-256 verification failed for '{Path.GetFileName(file)}': expected {expected}, got {actual}." +
+                        (context.IsSystem ? string.Empty
+                            : " For an install in a user's context the hash must be the one of the UserDownloadUrl download: a Sha256 value applies to both downloads, a Sha256Url file may list both."));
+                }
+                _logger.LogDebug("{AppId}: SHA-256 verified ({Hash}).", app.AppId, actual);
+            }
+            // Held open for reading until the installer has ended, so what was downloaded and verified is what runs.
+            held = await RunFolder.OpenVerifiedAsync(file, hash, linked.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested)
         {
@@ -184,32 +223,76 @@ public sealed class WebProvider : IUpdateProvider, IDisposable
             return InstallResult.Fail($"Download of '{url}' failed: {ex.Message}");
         }
 
-        try
+        var before = ReadInstalledVersion(app, context);
+        InstallResult result;
+        await using (held.ConfigureAwait(false))
         {
-            if (!string.IsNullOrWhiteSpace(update.Sha256))
-            {
-                progress?.Report("Verifying download...");
-                var actual = await ComputeSha256Async(file, linked.Token).ConfigureAwait(false);
-                if (!string.Equals(actual, update.Sha256.Trim(), StringComparison.OrdinalIgnoreCase))
-                {
-                    _logger.LogError("{AppId}: SHA-256 mismatch for {File}. Expected {Expected}, got {Actual}. The file will not be run.",
-                        app.AppId, file, update.Sha256, actual);
-                    return InstallResult.Fail($"SHA-256 verification failed for '{Path.GetFileName(file)}': expected {update.Sha256}, got {actual}.");
-                }
-                _logger.LogDebug("{AppId}: SHA-256 verified ({Hash}).", app.AppId, actual);
-            }
-
             var runner = new InstallerRunner(_logger);
             var args = update.InstallerArgs ?? app.InstallerArgs;
-            return await runner.RunAsync(file, update.InstallerType, args, context, _options.InstallTimeout, progress, ct).ConfigureAwait(false);
+            result = await runner.RunAsync(file, update.InstallerType, args, context, _options.InstallTimeout, progress, ct).ConfigureAwait(false);
         }
-        finally
+        return result.Success ? await VerifyVersionAsync(app, update, context, before, result, progress, ct).ConfigureAwait(false) : result;
+    }
+
+    /// <summary>
+    /// Checks a reported success against the installed version, read as the check reads it. Tolerant on purpose, because
+    /// an exit code of 0 is good evidence and not every installer has finished when it exits: a failure needs a reading
+    /// before the install that agrees with the version the update was offered for, and the very same version, below the
+    /// target, still there after <see cref="VersionChangeWait"/>. An install that a restart completes, a version that
+    /// cannot be read and any version that moved all stay successes; a target that was not reached is offered again by the
+    /// next check, and then the unchanged version counts.
+    /// </summary>
+    private async Task<InstallResult> VerifyVersionAsync(AppPolicy app, PendingUpdate update, ExecutionContextInfo context,
+        string? before, InstallResult result, IProgress<string>? progress, CancellationToken ct)
+    {
+        progress?.Report("Checking the installed version...");
+        var after = ReadInstalledVersion(app, context);
+        var target = update.AvailableVersion;
+        if (!result.RebootRequired && Known(before) && Known(target)
+            && VersionComparer.Compare(before, update.InstalledVersion) == 0 && VersionComparer.Compare(before, target) < 0)
         {
-            TryDelete(file);
+            for (var waited = TimeSpan.Zero; Unchanged(after) && waited < VersionChangeWait; waited += VersionChangePoll)
+            {
+                await Task.Delay(VersionChangePoll, ct).ConfigureAwait(false);
+                after = ReadInstalledVersion(app, context);
+            }
+            if (Unchanged(after))
+            {
+                _logger.LogError("{AppId}: the installer reported success (exit {ExitCode}), but the installed version is still {Version}.", app.AppId, result.ExitCode, after);
+                return InstallResult.Fail($"The installer reported success (exit {result.ExitCode}), but {(string.IsNullOrWhiteSpace(app.DisplayName) ? app.AppId : app.DisplayName)} " +
+                    $"is still at version {after} (expected {target}). If it finishes in the background, the next check will see it.", result.ExitCode);
+            }
+        }
+        _logger.LogInformation("{AppId}: installed version after the install: {Version} (was {Before}, expected {Target}).", app.AppId, after ?? "<not readable>", before ?? "<not readable>", target);
+        // Only a version that reached the target is a verification; the caller assumes the target for the rest.
+        return Known(after) && Known(target) && VersionComparer.Compare(after, target) >= 0 ? result with { InstalledVersion = after } : result;
+
+        bool Unchanged(string? now) => string.Equals(VersionComparer.Normalize(now), VersionComparer.Normalize(before), StringComparison.OrdinalIgnoreCase);
+        static bool Known(string? version) => !VersionComparer.IsUnknown(version);
+    }
+
+    private string? ReadInstalledVersion(AppPolicy app, ExecutionContextInfo context)
+    {
+        try { return InstalledVersion(app, context); }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "{AppId}: the installed version could not be read.", app.AppId);
+            return null;
         }
     }
 
     // ---------------------------------------------------------------- helpers
+
+    /// <summary>
+    /// Installers earlier releases downloaded directly into the download folder, and the partial downloads of
+    /// <see cref="InstallerVersionProbe"/>. Only in a folder that is recognizably the agent's.
+    /// </summary>
+    private static bool IsOwnLeftover(FileSystemInfo entry) =>
+        entry is FileInfo { DirectoryName: { } folder } && folder.Contains("Arkimentum", StringComparison.OrdinalIgnoreCase)
+        && (InstallerExtensions.Contains(entry.Extension, StringComparer.OrdinalIgnoreCase)
+            || (entry.Name.StartsWith("installer-head-", StringComparison.OrdinalIgnoreCase) && entry.Extension.Equals(".bin", StringComparison.OrdinalIgnoreCase)));
+
+    private static readonly string[] InstallerExtensions = [".exe", ".msi", ".msix", ".appx", ".msixbundle", ".appxbundle"];
 
     /// <summary>Applies the version regex; prefers a group named "version", then group 1, then the whole match.</summary>
     public static string? ExtractVersion(string body, string? pattern)
@@ -276,22 +359,27 @@ public sealed class WebProvider : IUpdateProvider, IDisposable
         return m.Success ? m.Value.ToLowerInvariant() : null;
     }
 
-    private async Task<string?> TryFetchSha256Async(AppPolicy app, string sha256Url, string? downloadUrl, CancellationToken ct)
+    /// <summary>
+    /// The hash from the configured <c>Sha256Url</c>, or null and why there is none. Someone who configured a hash source
+    /// wants verified downloads, so without the hash there is no update.
+    /// </summary>
+    private async Task<(string? Hash, string? Problem)> FetchSha256Async(AppPolicy app, string version, string? downloadUrl, CancellationToken ct)
     {
+        var url = ExpandPlaceholders(app.Sha256Url, version)!;
         try
         {
-            var text = await GetStringAsync(sha256Url, _options.CheckTimeout, ct).ConfigureAwait(false);
-            var name = downloadUrl is null ? null : Path.GetFileName(new Uri(downloadUrl).AbsolutePath);
-            var hash = ExtractSha256(text, name);
-            if (hash is null)
-                _logger.LogWarning("{AppId}: no SHA-256 found in {Url}; the download will not be hash-verified.", app.AppId, sha256Url);
-            return hash;
+            var text = await GetStringAsync(url, _options.CheckTimeout, ct).ConfigureAwait(false);
+            var name = Uri.TryCreate(downloadUrl, UriKind.Absolute, out var download) ? Path.GetFileName(download.AbsolutePath) : null;
+            if (ExtractSha256(text, name) is { } hash) return (hash, null);
+            _logger.LogWarning("{AppId}: no SHA-256 found in {Url}.", app.AppId, url);
+            return (null, $"the response from the configured Sha256Url '{url}' contains no SHA-256, so the download cannot be verified.");
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "{AppId}: failed to fetch the SHA-256 file {Url}; the download will not be hash-verified.", app.AppId, sha256Url);
-            return null;
+            _logger.LogWarning(ex, "{AppId}: failed to fetch the SHA-256 file {Url}.", app.AppId, url);
+            var reason = ex is OperationCanceledException ? "the request timed out" : ex.Message;
+            return (null, $"the configured Sha256Url '{url}' could not be fetched ({reason}), so the download cannot be verified.");
         }
     }
 
@@ -305,7 +393,8 @@ public sealed class WebProvider : IUpdateProvider, IDisposable
         return await response.Content.ReadAsStringAsync(linked.Token).ConfigureAwait(false);
     }
 
-    private async Task<string> DownloadAsync(AppPolicy app, string url, InstallerType type, IProgress<string>? progress, CancellationToken ct)
+    /// <summary>Downloads the installer into <paramref name="folder"/> as a new file and returns its path and SHA-256.</summary>
+    private async Task<(string Path, byte[] Sha256)> DownloadAsync(AppPolicy app, string url, InstallerType type, RunFolder folder, IProgress<string>? progress, CancellationToken ct)
     {
         _logger.LogInformation("{AppId}: downloading {Url}", app.AppId, url);
         progress?.Report("Downloading...");
@@ -315,20 +404,21 @@ public sealed class WebProvider : IUpdateProvider, IDisposable
         response.EnsureSuccessStatusCode();
 
         var fileName = ResolveFileName(response, url, app.AppId, type);
-        var path = Path.Combine(_options.DownloadDirectory, fileName);
-        TryDelete(path);
+        var path = Path.Combine(folder.FullPath, fileName);
 
+        using var sha256 = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        long written = 0;
         var total = response.Content.Headers.ContentLength;
         await using (var source = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false))
-        await using (var destination = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, 128 * 1024, useAsync: true))
+        await using (var destination = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 128 * 1024, useAsync: true))
         {
             var buffer = new byte[128 * 1024];
-            long written = 0;
             var lastReported = -1;
             int read;
             while ((read = await source.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
             {
                 await destination.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                sha256.AppendData(buffer, 0, read);
                 written += read;
                 if (progress is null) continue;
                 if (total is > 0)
@@ -348,14 +438,9 @@ public sealed class WebProvider : IUpdateProvider, IDisposable
             }
         }
 
-        var size = new FileInfo(path).Length;
-        _logger.LogInformation("{AppId}: downloaded {Bytes:N0} bytes to {Path}", app.AppId, size, path);
-        if (size == 0)
-        {
-            TryDelete(path);
-            throw new IOException($"The download from '{url}' was empty.");
-        }
-        return path;
+        _logger.LogInformation("{AppId}: downloaded {Bytes:N0} bytes to {Path}", app.AppId, written, path);
+        if (written == 0) throw new IOException($"The download from '{url}' was empty.");
+        return (path, sha256.GetHashAndReset());
     }
 
     /// <summary>Derives a safe local file name from Content-Disposition, then the final URL, then a generated fallback.</summary>
@@ -401,18 +486,6 @@ public sealed class WebProvider : IUpdateProvider, IDisposable
         return trimmed.Length > 120 ? trimmed[^120..] : trimmed;
     }
 
-    private static async Task<string> ComputeSha256Async(string path, CancellationToken ct)
-    {
-        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 128 * 1024, useAsync: true);
-        var hash = await SHA256.HashDataAsync(stream, ct).ConfigureAwait(false);
-        return Convert.ToHexString(hash).ToLowerInvariant();
-    }
-
-    private void TryDelete(string path)
-    {
-        try { if (File.Exists(path)) File.Delete(path); }
-        catch (Exception ex) { _logger.LogDebug(ex, "Could not delete the temporary download {Path}.", path); }
-    }
 
     public void Dispose() => _http.Dispose();
 }

@@ -310,7 +310,7 @@ public static class Strings
     public const string AnswerNotSentTitle = "Your choice could not be carried out";
     /// <summary>Its body; <paramref name="apps"/> is empty when the agent does not know the update's name (it had just started).</summary>
     public static string AnswerNotSentBody(IReadOnlyList<string> apps) =>
-        $"The update service is not responding{(apps.Count == 0 ? string.Empty : $", so nothing was changed for {string.Join(", ", apps)}")}. " +
+        $"The update service is not responding{(apps.Count == 0 ? string.Empty : $" (your choice for {string.Join(", ", apps)})")}. " +
         "You can choose again in AppMonitor once it is back.";
 
     // ---------------------------------------------------------------- user-context execution

@@ -1,11 +1,14 @@
 using System.Diagnostics;
 using System.IO.Compression;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Arkimentum.AppMonitor.Cloud;
 using Arkimentum.AppMonitor.Ipc;
 using Arkimentum.AppMonitor.Models;
+using Arkimentum.AppMonitor.Security;
 using Arkimentum.AppMonitor.Versioning;
 using Microsoft.Extensions.Logging;
 
@@ -102,6 +105,8 @@ public sealed class AgentUpdater : IAgentSelfUpdate
     private const string UpdatesFolderName = "AgentUpdates";
     private const int KeepPackageFolders = 2;
     private static readonly TimeSpan MarkerTimeout = TimeSpan.FromMinutes(30);
+    /// <summary>How far ahead of the clock a marker may be and still count: the clock may be corrected while the agent restarts.</summary>
+    private static readonly TimeSpan MarkerClockTolerance = TimeSpan.FromMinutes(5);
 
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     {
@@ -375,7 +380,7 @@ public sealed class AgentUpdater : IAgentSelfUpdate
                 _logger.LogInformation("Agent update to {Version} postponed: {App} is being installed", manifest.Version, installing);
                 return outcome with { Action = AgentUpdateAction.Blocked, Reason = $"{installing} is being installed; the agent update is postponed" };
             }
-            if (File.Exists(MarkerPath) && ReadMarker() is { } pending && DateTimeOffset.UtcNow - pending.StartedUtc < MarkerTimeout)
+            if (File.Exists(MarkerPath) && ReadMarker() is { } pending && IsMarkerCurrent(pending.StartedUtc, DateTimeOffset.UtcNow))
                 return outcome with { Action = AgentUpdateAction.Blocked, Reason = $"An update to {pending.ToVersion} started {pending.StartedUtc:u} is still in progress" };
 
             // From here the agent is being replaced: clients see "Updating to <this manifest's version>" straight away.
@@ -387,34 +392,42 @@ public sealed class AgentUpdater : IAgentSelfUpdate
             }
             _ = BroadcastStatusAsync();
 
-            var directory = Path.Combine(UpdatesRoot, SafeName(manifest.Version));
+            // A new folder for every attempt, made by this process: nothing that was there before can end up in the installation.
+            var directory = Path.Combine(UpdatesRoot, $"{SafeName(manifest.Version)}-{Guid.NewGuid().ToString("N")[..8]}");
             var zipPath = Path.Combine(directory, $"Arkimentum.AppMonitor-{SafeName(manifest.Version)}.zip");
             try
             {
-                Directory.CreateDirectory(directory);
-                var sha = await DownloadAsync(manifest, zipPath, ct).ConfigureAwait(false);
+                CreatePackageFolder(directory);
+                await DownloadAsync(manifest, zipPath, ct).ConfigureAwait(false);
+                // Hashed and extracted through one handle that lets nobody else write: what is installed is what was verified.
+                using var package = new FileStream(zipPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                var sha = Convert.ToHexString(await SHA256.HashDataAsync(package, ct).ConfigureAwait(false)).ToLowerInvariant();
                 if (!sha.Equals(manifest.Sha256?.Trim(), StringComparison.OrdinalIgnoreCase))
                 {
                     _logger.LogError("Agent update: SHA-256 mismatch for {Package} - manifest says {Expected}, the download is {Actual}; the file is deleted and the update is abandoned",
                         manifest.PackageUrl, manifest.Sha256, sha);
-                    TryDelete(zipPath);
+                    package.Dispose();
+                    DiscardPackage(directory);
                     return outcome with { Action = AgentUpdateAction.Failed, Reason = "SHA-256 of the downloaded package does not match the manifest" };
                 }
                 _logger.LogInformation("Agent update: downloaded {Package} ({Bytes} bytes) to {Path}; SHA-256 verified",
-                    manifest.PackageUrl, new FileInfo(zipPath).Length, zipPath);
+                    manifest.PackageUrl, package.Length, zipPath);
 
-                Extract(zipPath, directory);
+                Extract(package, directory);
                 var script = Path.Combine(directory, "Install-ArkimentumAppMonitor.ps1");
                 var serviceExe = Path.Combine(directory, "Service", "Arkimentum.AppMonitor.Service.exe");
                 if (!File.Exists(script) || !File.Exists(serviceExe))
                 {
                     _logger.LogError("Agent update: the package {Path} does not contain Install-ArkimentumAppMonitor.ps1 and Service\\Arkimentum.AppMonitor.Service.exe; the update is abandoned", zipPath);
+                    package.Dispose();
+                    DiscardPackage(directory);
                     return outcome with { Action = AgentUpdateAction.Failed, Reason = "The release package is not a complete AppMonitor release" };
                 }
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { DiscardPackage(directory); throw; }
             catch (Exception ex)
             {
+                DiscardPackage(directory);
                 _logger.LogError(ex, "Agent update: downloading or extracting {Package} failed", manifest.PackageUrl);
                 return outcome with { Action = AgentUpdateAction.Failed, Reason = "Download or extraction failed: " + ex.Message };
             }
@@ -425,7 +438,9 @@ public sealed class AgentUpdater : IAgentSelfUpdate
             if (_coordinator.RunningInstall is { } begun)
             {
                 _logger.LogInformation("Agent update to {Version} postponed: the install of {App} began while the package was downloaded", manifest.Version, begun);
-                return outcome with { Action = AgentUpdateAction.Blocked, Reason = $"{begun} is being installed; the agent update is postponed", PackageDirectory = directory };
+                // Tried again in a few minutes, with a download of its own.
+                DiscardPackage(directory);
+                return outcome with { Action = AgentUpdateAction.Blocked, Reason = $"{begun} is being installed; the agent update is postponed" };
             }
 
             WriteMarker(new AgentUpdateMarker
@@ -441,7 +456,7 @@ public sealed class AgentUpdater : IAgentSelfUpdate
             if (_options.DryRun)
             {
                 _logger.LogWarning("Agent update: TESTING MODE (--user-config) - the package for {Version} is verified in {Directory}, but the installer is NOT started. " +
-                                   "The real service would now run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{Script}\" -SourceRoot \"{Directory}\" -NoSampleApps -SkipPrerequisites -Force",
+                                   "The real service would now run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{Script}\" -SourceRoot \"{Directory}\" -NoSampleApps -SkipPrerequisites",
                     manifest.Version, directory, Path.Combine(directory, "Install-ArkimentumAppMonitor.ps1"), directory);
                 TryDelete(MarkerPath);
                 return outcome with { Action = AgentUpdateAction.WouldLaunch, Reason = $"Verified {manifest.Version} in {directory}; the installer is not started in testing mode", PackageDirectory = directory };
@@ -470,22 +485,47 @@ public sealed class AgentUpdater : IAgentSelfUpdate
         catch (Exception ex) { _logger.LogDebug(ex, "Agent update: could not broadcast the status"); }
     }
 
-    private async Task<string> DownloadAsync(ReleaseManifest manifest, string zipPath, CancellationToken ct)
+    /// <summary>
+    /// The folder an update is downloaded and extracted to. The service gives it its own permissions, SYSTEM and administrators
+    /// only, rather than relying on those of the folder above; in testing mode it is an ordinary folder.
+    /// </summary>
+    private void CreatePackageFolder(string directory)
+    {
+        if (_options.DryRun || !UpdateCoordinator.IsRunningAsSystem)
+        {
+            Directory.CreateDirectory(directory);
+            return;
+        }
+        var security = new DirectorySecurity();
+        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        foreach (var account in new[] { WellKnownSidType.LocalSystemSid, WellKnownSidType.BuiltinAdministratorsSid })
+            security.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(account, null), FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+        new DirectoryInfo(directory).Create(security);
+    }
+
+    /// <summary>Every attempt has a folder of its own, so one that is not installed goes at once instead of piling up with the retries.</summary>
+    private void DiscardPackage(string directory)
+    {
+        try { if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true); }
+        catch (Exception ex) { _logger.LogDebug(ex, "Agent update: could not remove {Path}", directory); }
+    }
+
+    private async Task DownloadAsync(ReleaseManifest manifest, string zipPath, CancellationToken ct)
     {
         var origin = new Uri(manifest.PackageUrl, UriKind.Absolute).GetLeftPart(UriPartial.Authority);
         using var client = new CloudClient(_loggerFactory.CreateLogger<CloudClient>(), origin, _settings.Current.ProxyUrl, _options.Handler);
         var progress = new Progress<string>(line => _logger.LogDebug("Agent update: {Line}", line));
         _logger.LogInformation("Agent update: downloading {Package} to {Path}", manifest.PackageUrl, zipPath);
-        return await client.DownloadAsync(manifest.PackageUrl, zipPath, progress, ct).ConfigureAwait(false);
+        await client.DownloadAsync(manifest.PackageUrl, zipPath, progress, ct).ConfigureAwait(false);
     }
 
-    private void Extract(string zipPath, string directory)
+    private void Extract(FileStream package, string directory)
     {
-        // Re-extract from scratch so a half-extracted earlier attempt cannot be launched.
-        foreach (var sub in Directory.GetDirectories(directory)) Directory.Delete(sub, recursive: true);
-        foreach (var file in Directory.GetFiles(directory).Where(f => !f.Equals(zipPath, StringComparison.OrdinalIgnoreCase))) TryDelete(file);
-        ZipFile.ExtractToDirectory(zipPath, directory, overwriteFiles: true);
-        _logger.LogInformation("Agent update: extracted {Zip} to {Directory}", Path.GetFileName(zipPath), directory);
+        package.Position = 0;
+        using var zip = new ZipArchive(package, ZipArchiveMode.Read, leaveOpen: true);
+        zip.ExtractToDirectory(directory, overwriteFiles: false);
+        _logger.LogInformation("Agent update: extracted {Zip} to {Directory}", Path.GetFileName(package.Name), directory);
     }
 
     /// <summary>
@@ -500,7 +540,7 @@ public sealed class AgentUpdater : IAgentSelfUpdate
         var powershell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "WindowsPowerShell", "v1.0", "powershell.exe");
         if (!File.Exists(powershell)) powershell = "powershell.exe";
         var arguments = $"/d /s /c \"\"{powershell}\" -NoProfile -ExecutionPolicy Bypass -File \"{script}\" -SourceRoot \"{directory}\" " +
-                        $"-NoSampleApps -SkipPrerequisites -Force > \"{log}\" 2>&1\"";
+                        $"-NoSampleApps -SkipPrerequisites > \"{log}\" 2>&1\"";
         try
         {
             var psi = new ProcessStartInfo
@@ -557,7 +597,7 @@ public sealed class AgentUpdater : IAgentSelfUpdate
             TryDelete(MarkerPath);
             return;
         }
-        if (DateTimeOffset.UtcNow - marker.StartedUtc > MarkerTimeout)
+        if (!IsMarkerCurrent(marker.StartedUtc, DateTimeOffset.UtcNow))
         {
             _logger.LogError("Agent update to {To} failed: the agent is still {Current} more than {Minutes} minutes after the installer was started ({Started:u}). See {Log}",
                 marker.ToVersion, CurrentVersion, (int)MarkerTimeout.TotalMinutes, marker.StartedUtc,
@@ -568,6 +608,13 @@ public sealed class AgentUpdater : IAgentSelfUpdate
         }
         _logger.LogInformation("Agent update to {To} is still in progress (started {Started:u})", marker.ToVersion, marker.StartedUtc);
     }
+
+    /// <summary>
+    /// Whether an update that started at <paramref name="startedUtc"/> may still be running. A start in the future says nothing
+    /// (the clock was wrong when it was written, or is now) and must not hold up every later update until that time comes. Pure.
+    /// </summary>
+    public static bool IsMarkerCurrent(DateTimeOffset startedUtc, DateTimeOffset now) =>
+        now - startedUtc < MarkerTimeout && startedUtc - now <= MarkerClockTolerance;
 
     public AgentUpdateMarker? ReadMarker()
     {
@@ -587,8 +634,7 @@ public sealed class AgentUpdater : IAgentSelfUpdate
     {
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(MarkerPath)!);
-            File.WriteAllText(MarkerPath, JsonSerializer.Serialize(marker, Json));
+            AtomicFile.Write(MarkerPath, JsonSerializer.SerializeToUtf8Bytes(marker, Json));
             _logger.LogInformation("Agent update: {From} -> {To} recorded in {Path}", marker.FromVersion, marker.ToVersion, MarkerPath);
         }
         catch (Exception ex)

@@ -69,27 +69,35 @@ zip. `.github/workflows/release.yml` writes it on every `v*` tag:
    waiting - for its install turn, or for another installation (Intune, Windows Update) to release Windows Installer -
    does not count: it cannot begin while the agent is replaced, stays queued and is installed by the new release. A
    scheduled check that was postponed by an install is tried again after 5 minutes instead of at the next interval.
-3. **Download** - to `<StateDirectory>\AgentUpdates\<version>\` (`%ProgramData%\Arkimentum\AppMonitor\AgentUpdates`),
-   then the SHA-256 is verified and the zip extracted into the same folder. The package must contain
+3. **Download** - to a new folder `<StateDirectory>\AgentUpdates\<version>-<random>\`
+   (`%ProgramData%\Arkimentum\AppMonitor\AgentUpdates`) that only `SYSTEM` and administrators can open; a folder that is
+   already there is never used. Then the SHA-256 of the file on disk is verified and the zip extracted into the same
+   folder, both through one open handle that keeps the file from being changed in between. An attempt that ends without
+   starting the installer deletes its folder again. The package must contain
    `Install-ArkimentumAppMonitor.ps1` and `Service\Arkimentum.AppMonitor.Service.exe`, or the update is abandoned.
 4. **Hand over** - `update-pending.json` (from/to version, start time) is written in the state directory and the
    installer is started **detached** and not waited for:
 
    ```text
    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "<dir>\Install-ArkimentumAppMonitor.ps1"
-                  -SourceRoot "<dir>" -NoSampleApps -SkipPrerequisites -Force        > <dir>\install.log 2>&1
+                  -SourceRoot "<dir>" -NoSampleApps -SkipPrerequisites        > <dir>\install.log 2>&1
    ```
+
+   (Agents up to 1.1.58 also pass `-Force`; since 1.1.59 that only concerns the sample applications.) The installer keeps
+   the preferences that exist on the device, `ScanIntervalMinutes`, `NotificationIntervalMinutes`, `LogLevel` and
+   `LaunchTrayAgent` included, and reconfigures the existing service in place; it never deletes it.
 
    The script stops the service and the tray/admin processes, mirrors the new binaries into
    `%ProgramFiles%\Arkimentum\AppMonitor` (Tray, Admin, then Service) and starts it again; the tray agent's Run value
    and the Start Menu shortcut are handled by that same script. Files still in use (a tray agent that has not exited
    yet, or one started again by a click on one of its notifications) are retried up to four times, stopping the
    holding processes again in between. Should the script fail anyway after it stopped the service, it starts the
-   service again with whatever binaries are in place before it exits with the error, so a device is never left
-   without its agent until the next reboot.
+   service again with whatever binaries are in place - registering it first, should it be missing - before it exits
+   with the error, so a device is never left without its agent until the next reboot.
 5. **Confirm** - on its next start the service reads `update-pending.json`: a changed version is logged as
    *Agent updated* and reported to the cloud as an `AgentUpdated` event; an unchanged version after 30 minutes is
-   logged as a failed update (with a pointer to `install.log`). The two most recent package folders are kept.
+   logged as a failed update (with a pointer to `install.log`). A start time in the future (more than 5 minutes: the clock
+   was wrong) counts as over and does not hold up the next update. The two most recent package folders are kept.
 
 ### Repair: a tray agent left on another release
 
@@ -170,7 +178,8 @@ replaces itself.
 
 `.github/workflows/release.yml` runs on a `v*` tag (or `workflow_dispatch` with a version):
 `deploy/Build-Release.ps1 -Version <tag without v>` builds and tests, the zip's SHA-256 is computed, `manifest.json`
-is written, and both files are attached to the GitHub release. A tag containing `-preview` publishes on the `preview`
+is written, and both files are attached to the GitHub release. The actions it uses are pinned to commits (the version is
+in the comment behind each), and runs for the same version wait for each other, whether started by the tag or by hand. A tag containing `-preview` publishes on the `preview`
 channel and marks the release as a pre-release.
 
 ## Where to look when it does not work
@@ -178,6 +187,6 @@ channel and marks the release as a pre-release.
 | What | Where |
 | --- | --- |
 | Decisions and download/verification | Service log, lines starting with `Agent update` |
-| Installer output | `<StateDirectory>\AgentUpdates\<version>\install.log` |
+| Installer output | `<StateDirectory>\AgentUpdates\<version>-<random>\install.log` (elevated) |
 | An update that is still in flight | `<StateDirectory>\update-pending.json` |
 | Downloaded packages (last two kept) | `<StateDirectory>\AgentUpdates\` |

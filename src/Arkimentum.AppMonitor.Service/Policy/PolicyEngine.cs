@@ -1119,7 +1119,8 @@ public static class PolicyEngine
         var names = new List<string>(u.ProcessNames);
         foreach (var path in paths)
         {
-            if (string.IsNullOrWhiteSpace(path) || learned.Contains(path, StringComparer.OrdinalIgnoreCase)) continue;
+            // Full paths only: a bare name would match a process of that name anywhere.
+            if (string.IsNullOrWhiteSpace(path) || !Native.ProcessSelector.IsPathEntry(path) || learned.Contains(path, StringComparer.OrdinalIgnoreCase)) continue;
             learned.Add(path);
             if (!names.Contains(path, StringComparer.OrdinalIgnoreCase)) names.Add(path);
         }

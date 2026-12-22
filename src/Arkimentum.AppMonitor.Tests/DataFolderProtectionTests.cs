@@ -51,6 +51,21 @@ public sealed class DataFolderProtectionTests : IDisposable
         return path;
     }
 
+    /// <summary>What an elevated process creates (a build agent) belongs to the Administrators group, which every policy trusts.</summary>
+    private static void GiveToMe(string path)
+    {
+        if (Directory.Exists(path))
+        {
+            var folder = new DirectorySecurity();
+            folder.SetOwner(Me);
+            new DirectoryInfo(path).SetAccessControl(folder);
+            return;
+        }
+        var file = new FileSecurity();
+        file.SetOwner(Me);
+        new FileInfo(path).SetAccessControl(file);
+    }
+
     private static void LetEveryoneWrite(string path)
     {
         if (Directory.Exists(path))
@@ -161,6 +176,7 @@ public sealed class DataFolderProtectionTests : IDisposable
     public void Files_and_folders_of_another_owner_are_moved_aside_whole()
     {
         var files = new[] { Put("cloud-config.json"), Put("device.credential"), Put("x.tmp"), Put(@"Prerequisites\inner\Repair-Winget.ps1") };
+        foreach (var path in Directory.GetFileSystemEntries(_root, "*", SearchOption.AllDirectories)) GiveToMe(path);
 
         DataFolderProtection.Apply(Policy(trustMe: false));
 

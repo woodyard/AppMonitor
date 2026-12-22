@@ -6,11 +6,18 @@ using Microsoft.Extensions.Logging;
 
 namespace Arkimentum.AppMonitor.Cloud;
 
-public sealed class CloudException(string message, HttpStatusCode? status = null, string? code = null) : Exception(message)
+public sealed class CloudException(string message, HttpStatusCode? status = null, string? code = null, TimeSpan? retryAfter = null) : Exception(message)
 {
     public HttpStatusCode? Status { get; } = status;
     public string? Code { get; } = code;
-    public bool IsUnauthorized => Status is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden;
+    /// <summary>How long the server asked to wait (Retry-After), when it said so.</summary>
+    public TimeSpan? RetryAfter { get; } = retryAfter;
+    /// <summary>
+    /// The cloud API itself turned the credential down: it answers 401 with the code <c>unauthorized</c> for that, and
+    /// nothing else. A 401 or 403 without that code comes from something in between (a proxy, a captive portal, a stopped
+    /// function app) and says nothing about the credential; a refused enrollment has a code of its own.
+    /// </summary>
+    public bool IsUnauthorized => Status == HttpStatusCode.Unauthorized && string.Equals(Code, "unauthorized", StringComparison.OrdinalIgnoreCase);
 }
 
 public sealed record ConfigFetchResult(bool NotModified, DeviceConfigResponse? Config, string? ETag);
@@ -165,7 +172,14 @@ public sealed class CloudClient : IDisposable
         message ??= await SafeReadStringAsync(response, ct).ConfigureAwait(false);
         var text = $"Cloud API returned {(int)response.StatusCode} {response.ReasonPhrase}{(string.IsNullOrWhiteSpace(message) ? "" : ": " + message)}";
         _logger.LogDebug("{Method} {Url} -> {Status} {Code}", response.RequestMessage?.Method, response.RequestMessage?.RequestUri, (int)response.StatusCode, code);
-        throw new CloudException(text, response.StatusCode, code);
+        throw new CloudException(text, response.StatusCode, code, RetryAfter(response));
+    }
+
+    private static TimeSpan? RetryAfter(HttpResponseMessage response)
+    {
+        var header = response.Headers.RetryAfter;
+        var wait = header?.Delta ?? (header?.Date is { } date ? date - DateTimeOffset.UtcNow : null);
+        return wait > TimeSpan.Zero ? wait : null;
     }
 
     private static async Task<string?> SafeReadStringAsync(HttpResponseMessage response, CancellationToken ct)

@@ -35,6 +35,10 @@ public sealed class CloudSyncService : BackgroundService
     private static readonly TimeSpan MinBackoff = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan MaxBackoff = TimeSpan.FromHours(1);
     private static readonly TimeSpan MinServerPollInterval = TimeSpan.FromSeconds(60);
+    /// <summary>The API takes 1000 events and 200 acknowledgements per report; stay below that.</summary>
+    private const int MaxEventsPerReport = 500, MaxAcksPerReport = 200;
+    /// <summary>Events kept while no report gets through; the oldest go first.</summary>
+    private const int MaxPendingEvents = 2000;
 
     private readonly ILogger<CloudSyncService> _logger;
     private readonly ILoggerFactory _loggerFactory;
@@ -67,9 +71,9 @@ public sealed class CloudSyncService : BackgroundService
     private TimeSpan? _serverPollInterval;
     private volatile bool _reportRequested;
 
-    private readonly HashSet<Guid> _processedCommands = [];
-    private readonly List<Guid> _pendingAcks = [];
-    private readonly List<ReportedEvent> _pendingEvents = [];
+    private readonly ProcessedCommands _processedCommands;
+    private readonly ReportBacklog<Guid> _pendingAcks = new(MaxAcksPerReport, ProcessedCommands.Capacity);
+    private readonly ReportBacklog<ReportedEvent> _pendingEvents = new(MaxEventsPerReport, MaxPendingEvents);
     private DateTimeOffset? _discoveryStamp;
     private IReadOnlyList<DiscoveredApp> _discovered = [];
 
@@ -89,6 +93,7 @@ public sealed class CloudSyncService : BackgroundService
         _options = options;
         _statusFile = new CloudStatusFile(logger, options.StateDirectory);
         _status = _statusFile.Load() ?? new CloudStatus();
+        _processedCommands = new ProcessedCommands(logger, options.StateDirectory);
         _updater.CloudManifestResolver = GetCloudReleaseAsync;
         _coordinator.CloudStatusSource = () => _status;
         // The updater depends on the coordinator, so the coordinator gets it from here - the one place that holds
@@ -163,6 +168,7 @@ public sealed class CloudSyncService : BackgroundService
     {
         var settings = _settings.Current;
         var now = DateTimeOffset.UtcNow;
+        CollectEvents(settings);
 
         if (settings.CloudConfigured)
         {
@@ -298,6 +304,7 @@ public sealed class CloudSyncService : BackgroundService
                 SaveStatus(s => s.LastError = "CloudEnrollmentKey is not configured");
             }
             Backoff("CloudEnrollmentKey is not configured");
+            _forceEnroll = false;   // as below: the stored credential gets another chance after the wait
             return false;
         }
         _loggedMissingKey = false;
@@ -354,7 +361,11 @@ public sealed class CloudSyncService : BackgroundService
         catch (Exception ex)
         {
             _logger.LogError(ex, "Enrollment with {Url} failed", settings.CloudServerUrl);
-            Backoff(ex.Message);
+            Backoff(ex.Message, (ex as CloudException)?.RetryAfter);
+            // The stored credential stays, and is what the next attempt uses: the server may have turned it down for a while
+            // only (an organization that was switched off and on again), while the enrollment key may have been replaced
+            // for good. When the credential is turned down again, that leads back here.
+            _forceEnroll = false;
             return false;
         }
     }
@@ -393,6 +404,7 @@ public sealed class CloudSyncService : BackgroundService
             else if (result.Config is { } config)
             {
                 var changed = !string.Equals(_etag, result.ETag, StringComparison.Ordinal);
+                config.Settings.Normalize();
                 _cache.Save(config);
                 _etag = result.ETag ?? config.ConfigVersion;
                 _logger.LogInformation("Organization configuration {Version} from '{Organization}' applied: {Globals} global value(s), {Apps} app(s), updated {Updated} by {By}",
@@ -427,7 +439,7 @@ public sealed class CloudSyncService : BackgroundService
         catch (Exception ex)
         {
             _logger.LogError(ex, "Polling the organization configuration from {Url} failed", url);
-            Backoff(ex.Message);
+            Backoff(ex.Message, (ex as CloudException)?.RetryAfter);
         }
         return settings;
     }
@@ -443,7 +455,12 @@ public sealed class CloudSyncService : BackgroundService
     {
         foreach (var command in commands)
         {
-            if (!_processedCommands.Add(command.CommandId)) continue;
+            if (!_processedCommands.Add(command.CommandId))
+            {
+                // Done before, possibly by the service before its restart, and the server has no acknowledgement of it yet.
+                if (!_pendingAcks.Contains(command.CommandId)) _pendingAcks.Add([command.CommandId]);
+                continue;
+            }
             _logger.LogInformation("Cloud command {Kind} ({CommandId}) issued {Issued} by {By}{Argument}", command.Kind, command.CommandId,
                 command.IssuedUtc == default ? "-" : command.IssuedUtc.ToString("u"), command.IssuedBy ?? "-",
                 string.IsNullOrWhiteSpace(command.Argument) ? "" : $", argument '{command.Argument}'");
@@ -472,10 +489,8 @@ public sealed class CloudSyncService : BackgroundService
             {
                 _logger.LogError(ex, "Cloud command {Kind} ({CommandId}) failed", command.Kind, command.CommandId);
             }
-            _pendingAcks.Add(command.CommandId);
+            _pendingAcks.Add([command.CommandId]);
         }
-        // Keep the "already processed" set bounded; ids are monotonically issued per device.
-        if (_processedCommands.Count > 500) _processedCommands.Clear();
         await Task.CompletedTask;
     }
 
@@ -502,8 +517,9 @@ public sealed class CloudSyncService : BackgroundService
                 url, reason, report.InstalledApps.Count, report.Updates.Count, report.Events.Count, report.AcknowledgedCommands.Count, report.ConfigVersionApplied ?? "-");
             var response = await _client!.ReportAsync(_credential, report, ct).ConfigureAwait(false);
             _failures = 0;
-            _pendingAcks.Clear();
-            _pendingEvents.Clear();
+            _pendingAcks.Sent(report.AcknowledgedCommands.Count);
+            _pendingEvents.Sent(report.Events.Count);
+            if (_pendingEvents.Count > 0 || _pendingAcks.Count > 0) _reportRequested = true;   // the rest with the next one
             _nextReportUtc = DateTimeOffset.UtcNow + TimeSpan.FromMinutes(Math.Clamp(settings.CloudSyncIntervalMinutes, 1, 1440));
             SaveStatus(s => { s.LastReportUtc = DateTimeOffset.UtcNow; s.LastError = null; });
             _logger.LogInformation("Report accepted={Accepted}, configChanged={Changed}, serverConfigVersion={Version}", response.Accepted, response.ConfigChanged, response.ConfigVersion ?? "-");
@@ -523,13 +539,24 @@ public sealed class CloudSyncService : BackgroundService
         catch (Exception ex)
         {
             _logger.LogError(ex, "Reporting to {Url} failed; {Events} event(s) are kept for the next report", url, _pendingEvents.Count);
-            Backoff(ex.Message);
+            Backoff(ex.Message, (ex as CloudException)?.RetryAfter);
         }
+    }
+
+    /// <summary>
+    /// Takes over the coordinator's events. Also done while nothing is reported, so they do not pile up there.
+    /// </summary>
+    private void CollectEvents(AgentSettings settings)
+    {
+        var dropped = _pendingEvents.Add(_coordinator.DrainEvents());
+        if (dropped == 0) return;
+        _logger.Log(settings.CloudConfigured && settings.CloudReportingEnabled ? LogLevel.Warning : LogLevel.Debug,
+            "Dropped the {Dropped} oldest event(s): more than {Max} are waiting to be reported", dropped, MaxPendingEvents);
     }
 
     private async Task<DeviceReport> BuildReportAsync(AgentSettings settings, CancellationToken ct)
     {
-        _pendingEvents.AddRange(_coordinator.DrainEvents());
+        CollectEvents(settings);
         var installed = await DiscoverInstalledAppsAsync(settings, ct).ConfigureAwait(false);
         return new DeviceReport
         {
@@ -568,8 +595,8 @@ public sealed class CloudSyncService : BackgroundService
                 InstalledAtUtc = u.InstalledAtUtc,
                 LastError = u.LastError,
             }).ToList(),
-            Events = [.. _pendingEvents],
-            AcknowledgedCommands = [.. _pendingAcks],
+            Events = _pendingEvents.Next(),
+            AcknowledgedCommands = _pendingAcks.Next(),
         };
     }
 
@@ -678,10 +705,21 @@ public sealed class CloudSyncService : BackgroundService
     // helpers
     // =================================================================================================================
 
-    private void Backoff(string? error)
+    /// <summary>
+    /// How long to wait after <paramref name="failures"/> failures in a row: doubling from half a minute to an hour, and at
+    /// least as long as the server asked for (also at most an hour).
+    /// </summary>
+    public static TimeSpan BackoffDelay(int failures, TimeSpan? serverWait)
+    {
+        var delay = TimeSpan.FromSeconds(Math.Min(MaxBackoff.TotalSeconds, MinBackoff.TotalSeconds * Math.Pow(2, Math.Clamp(failures - 1, 0, 10))));
+        if (serverWait is not { } wait || wait <= delay) return delay;
+        return wait < MaxBackoff ? wait : MaxBackoff;
+    }
+
+    private void Backoff(string? error, TimeSpan? serverWait = null)
     {
         _failures++;
-        var delay = TimeSpan.FromSeconds(Math.Min(MaxBackoff.TotalSeconds, MinBackoff.TotalSeconds * Math.Pow(2, Math.Min(_failures - 1, 10))));
+        var delay = BackoffDelay(_failures, serverWait);
         _retryAfterUtc = DateTimeOffset.UtcNow + delay;
         _logger.LogWarning("Cloud sync retry {Failures} in {Delay}", _failures, delay);
         SaveStatus(s => s.LastError = error);

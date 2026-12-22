@@ -140,7 +140,7 @@ public sealed class CloudReenrollmentTests : IDisposable
         var settings = new SettingsProvider(new RegistryConfigurationReader(NullLogger<RegistryConfigurationReader>.Instance, null, _hive, () => cache.CurrentSettings()),
             NullLogger<SettingsProvider>.Instance) { Overrides = s => s with { StateDirectory = _folder, LogDirectory = _folder } };
         settings.Reload();
-        var pipe = new PipeServer(NullLogger<PipeServer>.Instance);
+        var pipe = new PipeServer(NullLogger<PipeServer>.Instance, "appmonitor-test-" + Guid.NewGuid().ToString("N"));   // never started
         var scanner = new InstalledAppScanner(NullLogger<InstalledAppScanner>.Instance);
         var coordinator = new UpdateCoordinator(NullLogger<UpdateCoordinator>.Instance, logs, settings, new StateStore(NullLogger<StateStore>.Instance), pipe, scanner,
             new TrayLauncher(NullLogger<TrayLauncher>.Instance, pipe), new PrerequisiteManager(NullLogger<PrerequisiteManager>.Instance));

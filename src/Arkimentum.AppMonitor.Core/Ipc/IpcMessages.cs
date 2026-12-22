@@ -333,6 +333,10 @@ public sealed class RunUserInstallMessage : IpcMessage
     public required PendingUpdate Update { get; set; }
     public int TimeoutMinutes { get; set; } = 30;
 
+    /// <summary>The configured proxy and extra winget arguments, as the scan message carries them (added in 1.1.59; an older service leaves both null).</summary>
+    public string? ProxyUrl { get; set; }
+    public string? WingetGlobalArgs { get; set; }
+
     /// <summary>
     /// The application's registry detection rule (<see cref="AppPolicy.DetectDisplayNameRegex"/>,
     /// <see cref="AppPolicy.DetectPublisherRegex"/>). The tray rebuilds the installer plan from <see cref="Update"/>,
@@ -355,6 +359,10 @@ public sealed class RunUserPrefetchMessage : IpcMessage
 {
     public required PendingUpdate Update { get; set; }
     public int TimeoutMinutes { get; set; } = 30;
+
+    /// <summary>The configured proxy and extra winget arguments, as the scan message carries them (added in 1.1.59; an older service leaves both null).</summary>
+    public string? ProxyUrl { get; set; }
+    public string? WingetGlobalArgs { get; set; }
 }
 
 /// <summary>

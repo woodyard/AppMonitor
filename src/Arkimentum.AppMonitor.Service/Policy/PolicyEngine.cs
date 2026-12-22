@@ -141,6 +141,43 @@ public static class PolicyEngine
         };
 
     /// <summary>
+    /// A tray agent's answer to a user-context scan, paired with the applications it was asked about: one result per
+    /// application (the first). An application the answer says nothing about was not checked, so it is left out - what is
+    /// tracked for it stays - and so are results nobody asked for. The agent reports an application that is not installed as
+    /// a result of its own (<see cref="UpdateCheckResult.IsInstalled"/> false), so an uninstalled one is still found. Pure.
+    /// </summary>
+    public static IReadOnlyList<(AppPolicy App, UpdateCheckResult Result)> AnsweredApps(IReadOnlyList<AppPolicy> asked, IReadOnlyList<UpdateCheckResult?>? results)
+    {
+        var answered = new List<(AppPolicy, UpdateCheckResult)>();
+        foreach (var app in asked)
+        {
+            if (results?.FirstOrDefault(r => r is not null && string.Equals(r.AppId, app.AppId, StringComparison.OrdinalIgnoreCase)) is { } result)
+                answered.Add((app, result));
+        }
+        return answered;
+    }
+
+    /// <summary>
+    /// The tracked updates of <paramref name="app"/> in a context the scan rules out without a check, so that
+    /// <see cref="Merge"/> drops them like any checked application that is gone: every one in the other context when the
+    /// policy names one (a changed <see cref="AppPolicy.Context"/>); with the context on Auto, once the inventory shows the
+    /// application somewhere, those where it does not show it - for users only the connected ones
+    /// (<paramref name="connectedSids"/>), the others' registry is not loaded. An Auto application the inventory shows
+    /// nowhere is checked in every context instead and rules nothing out. Pure.
+    /// </summary>
+    public static IReadOnlyList<string> RuledOutKeys(IEnumerable<PendingUpdate> tracked, AppPolicy app, bool foundMachineWide,
+        IReadOnlyCollection<string> foundForSids, IReadOnlyCollection<string> connectedSids) =>
+        tracked.Where(u => string.Equals(u.AppId, app.AppId, StringComparison.OrdinalIgnoreCase) && app.Context switch
+        {
+            InstallContext.System => u.Context == InstallContext.User,
+            InstallContext.User => u.Context == InstallContext.System,
+            _ when !foundMachineWide && foundForSids.Count == 0 => false,
+            _ => u.Context == InstallContext.System
+                ? !foundMachineWide
+                : u.UserSid is { } sid && connectedSids.Contains(sid, StringComparer.OrdinalIgnoreCase) && !foundForSids.Contains(sid, StringComparer.OrdinalIgnoreCase),
+        }).Select(u => u.Key).ToList();
+
+    /// <summary>
     /// Merges scan outcomes into <paramref name="state"/>. <paramref name="checkedKeys"/> is the set of (app, context, user)
     /// combinations that were actually checked this round; tracked updates outside that set are left untouched
     /// (e.g. a user who is not logged on right now).
@@ -325,6 +362,7 @@ public static class PolicyEngine
             if (seen.Contains(key) || !checkedKeys.Contains(key)) continue;
             var u = state[key];
             if (u.State == UpdateState.Installing) continue;
+            if (u.AppRestartPending) restartsEnded.Add(key);
             state.Remove(key);
             removed++;
         }
@@ -579,6 +617,44 @@ public static class PolicyEngine
         if (!blockingProcessesRunning) return TurnAction.Install;
         if (MayServiceForceClose(u, now)) return TurnAction.CloseAndInstall;
         return anotherInstallReady ? TurnAction.Yield : TurnAction.PromptClose;
+    }
+
+    // ---------------------------------------------------------------- per-user updates and their user
+
+    /// <summary>
+    /// Where the processes of <paramref name="u"/> are looked for (and closed): for a machine-wide update in every
+    /// interactive session (<paramref name="sessionId"/> null), for a per-user one only in its own user's session,
+    /// <paramref name="userSessionId"/>, the one that user's tray agent is connected from. False for a per-user update
+    /// without a connected agent: there is no session to look in, and never "every session" instead. Such an update can
+    /// neither be asked about nor installed, so it stays tracked, untouched, until the agent is back. Pure.
+    /// </summary>
+    public static bool TryGetProcessScope(PendingUpdate u, int? userSessionId, out int? sessionId)
+    {
+        sessionId = u.Context == InstallContext.User ? userSessionId : null;
+        return u.Context != InstallContext.User || userSessionId is not null;
+    }
+
+    /// <summary>
+    /// The policy tick met a per-user update whose user has no tray agent: a forced-close time that passed meanwhile is
+    /// forgotten, so the returning user is asked, and given the grace period, again instead of losing the application at
+    /// once. A countdown still running is kept (an agent that only restarts). Returns true when something was cleared.
+    /// </summary>
+    public static bool ClearForceCloseWhileAway(PendingUpdate u, DateTimeOffset now)
+    {
+        if (u.Context != InstallContext.User || u.ForceCloseAtUtc is not { } at || now < at) return false;
+        u.ForceCloseAtUtc = null;
+        return true;
+    }
+
+    /// <summary>
+    /// The install turn of a per-user update came (or was under way) while its user has no tray agent. Not a failure: the
+    /// update stays queued, or as it was, and goes on when the agent is back; a countdown to a forced close does not.
+    /// </summary>
+    public static void MarkUserAway(PendingUpdate u)
+    {
+        if (u.State == UpdateState.Installing) u.State = UpdateState.Scheduled;
+        u.ForceCloseAtUtc = null;
+        ClearInstallProgress(u);
     }
 
     // ---------------------------------------------------------------- downloading ahead of the close prompt

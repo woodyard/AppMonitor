@@ -36,7 +36,7 @@ public sealed class UpdateCoordinator : IAsyncDisposable
     private readonly InstallTurnGate _installTurns = new();
     /// <summary>Phase and download progress of the running installs, laid over the tracked updates in every state message.</summary>
     private readonly InstallProgressFeed _progress = new();
-    private readonly ConcurrentDictionary<string, (TaskCompletionSource<UserScanResultMessage> Tcs, string ConnectionId)> _pendingUserScans = new();
+    private readonly ConcurrentDictionary<string, (TaskCompletionSource<UserScanResultMessage?> Tcs, string ConnectionId)> _pendingUserScans = new();
     private readonly ConcurrentDictionary<string, (TaskCompletionSource<UserPackageListResultMessage> Tcs, string ConnectionId)> _pendingUserPackageLists = new();
     /// <summary>
     /// Last successful "winget list --scope user" per user SID, as reported by that user's tray agent. It is kept
@@ -259,14 +259,19 @@ public sealed class UpdateCoordinator : IAsyncDisposable
     /// </summary>
     private void OnSettingsChanged(AgentSettings s)
     {
-        var fingerprint = string.Join("|", s.Apps.Where(a => a.Enabled).Select(a => $"{a.AppId}:{a.Source}:{a.Context}:{a.WingetId}:{a.VersionUrl}").OrderBy(x => x));
+        var fingerprint = AppFingerprint(s);
         var changed = _settingsSeen && fingerprint != _lastAppFingerprint;
         _lastAppFingerprint = fingerprint;
         _settingsSeen = true;
+        // A scan that is running compares the set it used with the current one when it ends (RunScanAsync).
         if (!changed || _scanInProgress) return;
         _logger.LogInformation("Monitored application set changed; scheduling a scan");
         RequestScan();
     }
+
+    /// <summary>What a scan depends on: the enabled applications, and where and how each one is looked for. Pure.</summary>
+    public static string AppFingerprint(AgentSettings s) =>
+        string.Join("|", s.Apps.Where(a => a.Enabled).Select(a => $"{a.AppId}:{a.Source}:{a.Context}:{a.WingetId}:{a.VersionUrl}").OrderBy(x => x));
 
     // =====================================================================================================================
     // Scanning
@@ -283,6 +288,7 @@ public sealed class UpdateCoordinator : IAsyncDisposable
             return false;
         }
         var sw = Stopwatch.StartNew();
+        string? scannedApps = null;
         _scanInProgress = true;
         _scanRequested = false;
         try
@@ -309,6 +315,7 @@ public sealed class UpdateCoordinator : IAsyncDisposable
                 }
             }
             var settings = _settings.Reload();
+            scannedApps = AppFingerprint(settings);
             var now = DateTimeOffset.UtcNow;
             _logger.LogInformation("Scan started ({Reason}); {Count} configured app(s)", reason, settings.Apps.Count);
             await BroadcastStateAsync(ct).ConfigureAwait(false);
@@ -322,9 +329,12 @@ public sealed class UpdateCoordinator : IAsyncDisposable
             var userApps = new Dictionary<string, List<AppPolicy>>(StringComparer.OrdinalIgnoreCase); // sid -> apps
             var connectedSids = _pipe.Clients.Where(c => c.IsTray && c.UserSid is not null).Select(c => c.UserSid!).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             var userSidsInInventory = inventory.Where(i => i.Context == InstallContext.User).Select(i => i.UserSid!).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            var checkedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             foreach (var app in apps)
             {
+                var foundMachineWide = false;
+                List<string> foundForSids = [];
                 switch (app.Context)
                 {
                     case InstallContext.System:
@@ -346,12 +356,15 @@ public sealed class UpdateCoordinator : IAsyncDisposable
                             systemApps.Add(app);
                             foreach (var sid in connectedSids) AddUserApp(userApps, sid, app);
                         }
+                        (foundMachineWide, foundForSids) = (machineMatch, userMatches);
                         break;
                 }
+                // The context the application is not in (any more) is not asked, but it is answered: what is still tracked there
+                // from before it moved (a per-user copy replaced by a machine-wide one, a changed Context) goes with this scan.
+                checkedKeys.UnionWith(PolicyEngine.RuledOutKeys(_state.Updates.Values, app, foundMachineWide, foundForSids, connectedSids));
             }
 
             var outcomes = new List<ScanOutcome>();
-            var checkedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             // The system-context check and the user-context checks (one per signed-in user, run by that user's tray) run at
             // the same time and are merged once all of them are in. They share nothing but the two collections above,
@@ -395,7 +408,7 @@ public sealed class UpdateCoordinator : IAsyncDisposable
                     WingetGlobalArgs = string.IsNullOrWhiteSpace(settings.WingetGlobalArgs) ? null : settings.WingetGlobalArgs,
                     WingetIncludeUnknown = settings.WingetIncludeUnknown,
                 };
-                var tcs = new TaskCompletionSource<UserScanResultMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var tcs = new TaskCompletionSource<UserScanResultMessage?>(TaskCreationOptions.RunContinuationsAsynchronously);
                 _pendingUserScans[msg.ScanId] = (tcs, client.ConnectionId);
                 try
                 {
@@ -404,25 +417,38 @@ public sealed class UpdateCoordinator : IAsyncDisposable
                     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     timeout.CancelAfter(TimeSpan.FromMinutes(10));
                     var reply = await tcs.Task.WaitAsync(timeout.Token).ConfigureAwait(false);
+                    if (reply is null)
+                    {
+                        // Gone in the middle of its check: that says nothing about the user's applications, so what is tracked
+                        // for them stays as it is, as after a timeout.
+                        _logger.LogWarning("{Client} disconnected during its user-context scan; its applications keep what is known about them", client);
+                        return;
+                    }
+                    var answered = PolicyEngine.AnsweredApps(list, reply.Results);
+                    if (answered.Count < list.Count)
+                        _logger.LogInformation("{Client} answered for {Count} of {Asked} app(s); the others keep what is known about them", client, answered.Count, list.Count);
                     lock (outcomes)
                     {
-                        foreach (var r in reply.Results)
+                        foreach (var (policy, r) in answered)
                         {
-                            var policy = list.FirstOrDefault(a => a.AppId.Equals(r.AppId, StringComparison.OrdinalIgnoreCase));
-                            if (policy is null) continue;
                             outcomes.Add(new ScanOutcome(r, policy, InstallContext.User, sid));
+                            checkedKeys.Add(PendingUpdate.MakeKey(policy.AppId, InstallContext.User, sid));
                             _logger.LogInformation("{App} ({User}): {Outcome}", policy.DisplayName, client,
                                 r.Error is not null ? $"check failed - {r.Error}"
                                 : !r.IsInstalled ? "not installed (User)"
                                 : r.UpdateAvailable ? $"{r.InstalledVersion} -> {r.AvailableVersion} available ({r.Source.ToString().ToLowerInvariant()}, User)"
                                 : $"{r.InstalledVersion} is up to date ({r.Source.ToString().ToLowerInvariant()}, User)");
                         }
-                        foreach (var a in list) checkedKeys.Add(PendingUpdate.MakeKey(a.AppId, InstallContext.User, sid));
                     }
                 }
                 catch (OperationCanceledException) when (!ct.IsCancellationRequested)
                 {
                     _logger.LogWarning("User-context scan for {Client} timed out", client);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    // One user's agent must not take the scan of the others down with it.
+                    _logger.LogWarning(ex, "User-context scan for {Client} failed", client);
                 }
                 finally { _pendingUserScans.TryRemove(msg.ScanId, out _); }
             })).ToList();
@@ -482,6 +508,13 @@ public sealed class UpdateCoordinator : IAsyncDisposable
         {
             _scanInProgress = false;
             _scanLock.Release();
+        }
+
+        // The application set changed while this scan ran with the one before: it is looked at again right away.
+        if (scannedApps is not null && AppFingerprint(_settings.Current) != scannedApps)
+        {
+            _logger.LogInformation("Monitored application set changed during the scan; scheduling another one");
+            RequestScan();
         }
 
         await BroadcastStateAsync(ct).ConfigureAwait(false);
@@ -645,11 +678,12 @@ public sealed class UpdateCoordinator : IAsyncDisposable
         }
         if (!await _policyLock.WaitAsync(0, ct).ConfigureAwait(false)) return;
         var toInstall = new List<PendingUpdate>();
+        var toPrompt = new List<(PendingUpdate Update, DateTimeOffset? LastNotified)>();
+        var now = DateTimeOffset.UtcNow;
+        var changed = false;
         try
         {
             var settings = _settings.Current;
-            var now = DateTimeOffset.UtcNow;
-            var changed = false;
             // Close prompts wait until the whole tick has been looked at: one is only sent when no install is running
             // or about to start, see HoldPromptForTurn.
             var prompts = new List<(PendingUpdate Update, PolicyAction Action, List<string> Blocking, IReadOnlyList<BlockingProcessInfo> Details)>();
@@ -659,6 +693,13 @@ public sealed class UpdateCoordinator : IAsyncDisposable
             {
                 lock (_installsInFlight) { if (_installsInFlight.Contains(u.Key)) continue; }
                 if (PolicyEngine.ClearStaleForceClose(u)) changed = true;
+                // A per-user update whose user has no tray agent (signed out, or the agent restarting) can neither be asked
+                // about nor installed, and has no session to look for its processes in: it waits, tracked, for the agent.
+                if (!TryGetProcessScope(u, out var sessionId))
+                {
+                    if (PolicyEngine.ClearForceCloseWhileAway(u, now)) changed = true;
+                    continue;
+                }
                 var policy = settings.Apps.FirstOrDefault(a => a.AppId.Equals(u.AppId, StringComparison.OrdinalIgnoreCase));
                 // The take-over setting decides whether a technology-mismatch hold applies (PendingUpdate.IsHeldAsTechnologyMismatch):
                 // switched on in the configuration, the next turn runs the take-over, without waiting for a scan to copy it over.
@@ -670,7 +711,6 @@ public sealed class UpdateCoordinator : IAsyncDisposable
                 var interval = PolicyEngine.NotificationIntervalFor(u, policy, settings);
                 var mode = PolicyEngine.NotificationModeFor(policy, settings);
 
-                var sessionId = u.Context == InstallContext.User ? SessionFor(u.UserSid) : null;
                 // Detailed, because only the service (SYSTEM) can read the session and the elevation of a process the
                 // tray agent cannot even open; the tray needs both to explain the list in the close-apps prompt.
                 var details = ProcessHelper.GetRunningDetails(u.ProcessNames, sessionId);
@@ -743,7 +783,8 @@ public sealed class UpdateCoordinator : IAsyncDisposable
                         continue;
                     }
                     PolicyEngine.MarkWaitingForClose(u, blocking, now, scheduleForcedClose: true, details);
-                    if (await SendPromptCloseAsync(u, ct).ConfigureAwait(false)) { u.LastNotifiedUtc = now; }
+                    toPrompt.Add((u, u.LastNotifiedUtc));
+                    u.LastNotifiedUtc = now;
                     changed = true;
                 }
             }
@@ -763,6 +804,18 @@ public sealed class UpdateCoordinator : IAsyncDisposable
             Task<IDisposable>? turn = null;
             _ = RunGuardedAsync(() => InstallAsync(u, turn!, ct), key, ct,
                 admitted: () => turn = _installTurns.EnterAsync(() => TurnPriorityOf(Get(key) ?? u, DateTimeOffset.UtcNow), ct));
+        }
+
+        // Outside the policy lock, which a slow agent would otherwise hold up. The state goes first: a prompt's forced-close
+        // time is announced from the state the agent has, not from the prompt alone.
+        if (changed) await BroadcastStateAsync(ct).ConfigureAwait(false);
+        foreach (var (u, lastNotified) in toPrompt)
+        {
+            // The user may have answered already (a deferral on the card) or closed the application.
+            if (Get(u.Key) is not { State: UpdateState.WaitingForClose } waiting) continue;
+            if (await SendPromptCloseAsync(waiting, ct).ConfigureAwait(false)) continue;
+            // Nobody was reached, so nobody was notified: the next tick asks again.
+            await MutateAsync(u.Key, x => { if (x.LastNotifiedUtc == now) x.LastNotifiedUtc = lastNotified; }, ct).ConfigureAwait(false);
         }
     }
 
@@ -799,7 +852,8 @@ public sealed class UpdateCoordinator : IAsyncDisposable
     /// <summary>
     /// True when an install other than <paramref name="exceptKey"/> is running, or queued and able to start at its
     /// turn (<see cref="PolicyEngine.IsReadyToInstall"/>). A queued update that would only ask its user to close
-    /// something does not count: two blocked updates must not wait for each other.
+    /// something does not count: two blocked updates must not wait for each other. Nor does a per-user update whose user
+    /// has no tray agent: it cannot start before the agent is back.
     /// </summary>
     private bool AnotherInstallReady(string? exceptKey, DateTimeOffset now)
     {
@@ -811,7 +865,8 @@ public sealed class UpdateCoordinator : IAsyncDisposable
         foreach (var k in keys)
         {
             if (Get(k) is not { } other) continue;
-            var sessionId = other.Context == InstallContext.User ? SessionFor(other.UserSid) : null;
+            if (other.State == UpdateState.Installing) return true;
+            if (!TryGetProcessScope(other, out var sessionId)) continue;
             if (PolicyEngine.IsReadyToInstall(other, now, ProcessHelper.GetRunning(other.ProcessNames, sessionId).Count > 0)) return true;
         }
         return false;
@@ -946,6 +1001,18 @@ public sealed class UpdateCoordinator : IAsyncDisposable
         catch (Exception ex) { _logger.LogError(ex, "{App}: could not release the interrupted install", snapshot.DisplayName); }
     }
 
+    /// <summary>
+    /// True when <paramref name="u"/> is a per-user update whose user has no connected tray agent: its turn ends here
+    /// (<see cref="PolicyEngine.MarkUserAway"/>), and the policy tick picks it up again once the agent is back.
+    /// </summary>
+    private async Task<bool> PostponeWithoutAgentAsync(PendingUpdate u, CancellationToken ct)
+    {
+        if (TryGetProcessScope(u, out _)) return false;
+        _logger.LogInformation("{App}: user {Sid} has no connected tray agent; the install waits until the user is back", u.DisplayName, u.UserSid);
+        await MutateAsync(u.PendingKey(), PolicyEngine.MarkUserAway, ct).ConfigureAwait(false);
+        return true;
+    }
+
     /// <summary>What the agent's own update is doing while it replaces the agent (download included), or null.</summary>
     private string? AgentReplacementUnderway() => SelfUpdater?.ReplacementUnderway(DateTimeOffset.UtcNow);
 
@@ -986,6 +1053,10 @@ public sealed class UpdateCoordinator : IAsyncDisposable
                 return;
             }
 
+            // Nothing is checked, waited for, downloaded or closed for a per-user update whose user has no tray agent. The
+            // same question comes back after every wait below, since the user may sign out meanwhile.
+            if (await PostponeWithoutAgentAsync(u, ct).ConfigureAwait(false)) return;
+
             // First of all: would winget's package deliver the version it promises? A mislabeled one (VS Code 1.142.0 ran the
             // 1.141.2 installer) only reinstalls what is there, after a close prompt, and then fails as "still at".
             if (await HoldMislabeledPackageAsync(u, policy, settings, ct).ConfigureAwait(false)) return;
@@ -1011,7 +1082,7 @@ public sealed class UpdateCoordinator : IAsyncDisposable
             // is downloaded first, while the application keeps running, and the user is asked only once it is on disk - as
             // close to the install as possible. The install then finds the file in winget's download folder and does not
             // download again. A turn that yields to the installs ahead downloads nothing yet; it does so when it would ask.
-            var sessionId = u.Context == InstallContext.User ? SessionFor(u.UserSid) : null;
+            if (await PostponeWithoutAgentAsync(u, ct).ConfigureAwait(false) || !TryGetProcessScope(u, out var sessionId)) return;
             var runningNow = ProcessHelper.GetRunningDetails(u.ProcessNames, sessionId);
             if (runningNow.Count > 0)
             {
@@ -1041,6 +1112,8 @@ public sealed class UpdateCoordinator : IAsyncDisposable
                 }
             }
 
+            if (await PostponeWithoutAgentAsync(u, ct).ConfigureAwait(false) || !TryGetProcessScope(u, out sessionId)) return;
+
             // The waits are over and the install begins: from here until its result is recorded the agent does not replace
             // itself - unless it already began to, possibly during those waits, and then this update stays queued instead.
             if (!_runningInstallers.TryBegin(key, u.DisplayName, AgentReplacementUnderway, out var replacement))
@@ -1052,7 +1125,8 @@ public sealed class UpdateCoordinator : IAsyncDisposable
             // Its turn: re-check blocking processes right before the installer starts. For a machine-wide update this
             // looks across every interactive session (sessionId is null), which is why a pwsh running elevated or under
             // another user used to land here again and again: no tray agent can close either, so the prompt came
-            // straight back. Session 0 never counts (ProcessHelper.IsBlocking).
+            // straight back. For a per-user update it is the user's own session, never null. Session 0 never counts
+            // (ProcessHelper.IsBlocking).
             var details = ProcessHelper.GetRunningDetails(u.ProcessNames, sessionId);
             var blocking = details.Select(d => d.ProcessName).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             var turnAction = PolicyEngine.DecideAtTurn(u, now, blocking.Count > 0, blocking.Count > 0 && AnotherInstallReady(key, now));
@@ -1126,7 +1200,7 @@ public sealed class UpdateCoordinator : IAsyncDisposable
                 if (client is null)
                 {
                     _logger.LogWarning("{App}: user {Sid} has no connected tray agent; install postponed", u.DisplayName, u.UserSid);
-                    await MutateAsync(key, x => { x.State = UpdateState.Scheduled; PolicyEngine.ClearInstallProgress(x); }, ct).ConfigureAwait(false);
+                    await MutateAsync(key, PolicyEngine.MarkUserAway, ct).ConfigureAwait(false);
                     return;
                 }
                 var tcs = new TaskCompletionSource<InstallResult>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1816,7 +1890,7 @@ public sealed class UpdateCoordinator : IAsyncDisposable
     private Task OnClientDisconnectedAsync(PipeClientConnection conn)
     {
         foreach (var kv in _pendingUserScans.Where(kv => kv.Value.ConnectionId == conn.ConnectionId))
-            kv.Value.Tcs.TrySetResult(new UserScanResultMessage { ScanId = kv.Key, Results = [] });
+            kv.Value.Tcs.TrySetResult(null);
         foreach (var kv in _pendingUserPackageLists.Where(kv => kv.Value.ConnectionId == conn.ConnectionId))
             kv.Value.Tcs.TrySetResult(new UserPackageListResultMessage { ListId = kv.Key, Error = "The tray agent disconnected" });
         foreach (var kv in _pendingUserInstalls.Where(kv => kv.Value.ConnectionId == conn.ConnectionId))
@@ -2355,19 +2429,9 @@ public sealed class UpdateCoordinator : IAsyncDisposable
     private PipeClientConnection? ClientFor(string? sid) =>
         sid is null ? null : _pipe.Clients.Where(c => c.IsTray && string.Equals(c.UserSid, sid, StringComparison.OrdinalIgnoreCase)).OrderByDescending(c => c.ConnectedUtc).FirstOrDefault();
 
-    private int? SessionFor(string? sid)
-    {
-        if (sid is null) return null;
-        var c = ClientFor(sid);
-        if (c is not null) return c.SessionId;
-        try
-        {
-            foreach (var s in NativeMethods.EnumerateSessions().Where(s => s.IsInteractiveUser))
-                if (string.Equals(NativeMethods.GetSessionUserSid(s.SessionId), sid, StringComparison.OrdinalIgnoreCase)) return s.SessionId;
-        }
-        catch { }
-        return null;
-    }
+    /// <summary>The session(s) the processes of <paramref name="u"/> are looked for in; false when its user has no tray agent (<see cref="PolicyEngine.TryGetProcessScope"/>).</summary>
+    private bool TryGetProcessScope(PendingUpdate u, out int? sessionId) =>
+        PolicyEngine.TryGetProcessScope(u, u.Context == InstallContext.User ? ClientFor(u.UserSid)?.SessionId : null, out sessionId);
 
     public void EnsureTrayAgents() => _trayLauncher.EnsureRunning(_settings.Current);
 

@@ -249,7 +249,7 @@ public sealed class WebProvider : IUpdateProvider, IDisposable
         var after = ReadInstalledVersion(app, context);
         var target = update.AvailableVersion;
         if (!result.RebootRequired && Known(before) && Known(target)
-            && VersionComparer.Compare(before, update.InstalledVersion) == 0 && VersionComparer.Compare(before, target) < 0)
+            && VersionComparer.Compare(before, update.InstalledVersion) == 0 && VersionComparer.IsNewer(target, before))
         {
             for (var waited = TimeSpan.Zero; Unchanged(after) && waited < VersionChangeWait; waited += VersionChangePoll)
             {

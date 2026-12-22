@@ -189,6 +189,7 @@ public static class PolicyEngine
         var newUpdates = new List<PendingUpdate>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var held = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var answered = outcomes.Where(o => o.Result.Error is null).Select(o => o.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var restartsEnded = new List<string>();
 
         foreach (var o in outcomes)
@@ -343,8 +344,11 @@ public static class PolicyEngine
                 existing.InstallerBusyUntilUtc = null;
                 ClearMislabeled(existing);
                 ClearTechnologyMismatch(existing);
-                // A newer version superseded the one that failed: allow automatic retries again.
-                if (existing.State == UpdateState.Failed) { existing.State = UpdateState.Available; existing.FailureCount = 0; existing.LastError = null; }
+                // A newer version superseded the one that failed: allow automatic retries again, whatever state the failures
+                // left the update in (one tried again by now is Available or Deferred, with its count).
+                existing.FailureCount = 0;
+                existing.FailedAtUtc = null;
+                if (existing.State == UpdateState.Failed) { existing.State = UpdateState.Available; existing.LastError = null; }
             }
             // The installed version's uninstaller fails (PreviousUninstallFailed): every automatic retry would fail alike, so
             // only the user's own Update tries again while that version is installed.
@@ -368,10 +372,15 @@ public static class PolicyEngine
         }
 
         // Purge old "Installed" entries - but not one this scan is held back by: without it the update would be new again.
+        // Nor one that would hold a scan back which this time did not look, or failed to (the user signed out, winget timed
+        // out): only an answer ends NothingToInstall, and only an answer or its time limit a wait for the application's restart.
         foreach (var key in state.Keys.ToList())
         {
             var u = state[key];
-            if (u.State == UpdateState.Installed && u.InstalledAtUtc is { } t && now - t > InstalledRetention && !held.Contains(key)) state.Remove(key);
+            if (u.State != UpdateState.Installed || u.InstalledAtUtc is not { } t || now - t <= InstalledRetention || held.Contains(key)) continue;
+            if (!answered.Contains(key) && (u.NothingToInstall || (u.AppRestartPending && now - t < AppRestartPendingHold))) continue;
+            if (u.AppRestartPending) restartsEnded.Add(key);
+            state.Remove(key);
         }
 
         return new MergeSummary(added, updated, resolved, removed, newUpdates, restartsEnded);
@@ -893,6 +902,9 @@ public static class PolicyEngine
         u.State = UpdateState.Installed;
         u.InstalledAtUtc = now;
         u.LastError = null;
+        // The failures before it are over; the next version starts with all its automatic retries.
+        u.FailureCount = 0;
+        u.FailedAtUtc = null;
         u.ForceCloseAtUtc = null;
         u.ForceCloseRequestedUtc = null;
         u.InstallRequested = false;
@@ -989,6 +1001,7 @@ public static class PolicyEngine
         u.MislabeledUntilUtc = now + MislabeledRetryDelay;
         u.MislabeledInstallerVersion = installerVersion;
         u.LastError = message;
+        u.ForceCloseAtUtc = null; // as in MarkInstallerBusy
         ClearInstallProgress(u);
     }
 
@@ -1032,14 +1045,17 @@ public static class PolicyEngine
     /// The attempt found Windows Installer busy with another installation - the wait at the install turn ran out, or the
     /// installer was refused with MSI 1618 (<see cref="InstallResult.InstallerBusy"/>) - so nothing was installed. Not a
     /// failure: no <see cref="PendingUpdate.FailureCount"/>, no error, the user's deferrals, "Install now" and a "Close
-    /// apps and update" untouched. The update goes back to Available (a queued or running attempt) and is not tried
-    /// again automatically before <see cref="InstallerBusyRetryDelay"/> has passed (see <see cref="Decide"/>); with
+    /// apps and update" untouched. An announced forced close ends with the attempt: the user may well have reopened the
+    /// application by the next one, and is then asked, and given the grace period, again. The update goes back to
+    /// Available (a queued or running attempt) and is not tried again automatically before
+    /// <see cref="InstallerBusyRetryDelay"/> has passed (see <see cref="Decide"/>); with
     /// <see cref="PendingUpdate.InstallRequested"/>, auto-install or a passed deadline it then installs as before.
     /// </summary>
     public static void MarkInstallerBusy(PendingUpdate u, DateTimeOffset now)
     {
         if (u.State is UpdateState.Installing or UpdateState.Scheduled) u.State = UpdateState.Available;
         u.InstallerBusyUntilUtc = now + InstallerBusyRetryDelay;
+        u.ForceCloseAtUtc = null;
         ClearInstallProgress(u);
     }
 
@@ -1066,6 +1082,7 @@ public static class PolicyEngine
         u.NetworkUnavailableSinceUtc ??= now;
         u.NetworkRefusals++;
         u.LastError = message;
+        u.ForceCloseAtUtc = null; // as in MarkInstallerBusy
         ClearInstallProgress(u);
     }
 
@@ -1111,6 +1128,8 @@ public static class PolicyEngine
         u.InUseRetryUtc = now + ProcessesInUseRetryDelay;
         u.InUseRefusals++;
         u.LastError = message;
+        // Neither a countdown nor a "Close apps and update" extends to processes the user was not shown.
+        u.ForceCloseAtUtc = null;
         u.ForceCloseRequestedUtc = null;
         ClearInstallProgress(u);
     }

@@ -48,6 +48,7 @@ public sealed class AppEditor
     };
 
     private readonly Func<string, string> _globalValue;
+    private readonly List<KeyValuePair<string, SettingValue>> _unknown;
 
     public AppEditor(string appId, IReadOnlyDictionary<string, SettingValue> values, CatalogEntry? catalogEntry,
         Func<string, string> globalValue)
@@ -55,6 +56,7 @@ public sealed class AppEditor
         AppId = appId;
         CatalogEntry = catalogEntry;
         _globalValue = globalValue;
+        _unknown = [.. values.Where(v => SettingsSchema.FindApp(v.Key) is null)];
 
         Rows = SettingsSchema.App
             .Select(def => new SettingRow(def, values.TryGetValue(def.Name, out var v) ? v : null))
@@ -134,14 +136,18 @@ public sealed class AppEditor
 
     // ---------------------------------------------------------------- editing
 
-    /// <summary>The values to write for this application (empty when nothing is set).</summary>
-    public SortedDictionary<string, SettingValue> ToValues()
+    /// <summary>
+    /// The values to write for this application (empty when nothing is set). Settings this build of the console does
+    /// not know - written by a newer one - have no row and are passed on as they are, unless they are left out here.
+    /// </summary>
+    public SortedDictionary<string, SettingValue> ToValues(bool includeUnknown = true)
     {
         var values = new SortedDictionary<string, SettingValue>(StringComparer.OrdinalIgnoreCase);
         foreach (var row in Rows)
         {
             if (row.ToValue() is { } value) values[row.Name] = value;
         }
+        if (includeUnknown) foreach (var (name, value) in _unknown) values[name] = value;
         return values;
     }
 

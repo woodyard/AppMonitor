@@ -41,12 +41,9 @@ public sealed class DeviceService(
         if (string.IsNullOrWhiteSpace(request.MachineGuid)) return ApiOutcome<EnrollResponse>.BadRequest("machineGuid is required.");
         if (string.IsNullOrWhiteSpace(request.DeviceName)) return ApiOutcome<EnrollResponse>.BadRequest("deviceName is required.");
 
-        if (!rateLimiter.TryAcquire(clientIp, request.OrganizationId, out var retryAfter))
-        {
-            logger.LogWarning("Enrollment rate limit hit from {ClientIp} for organization {OrganizationId}", clientIp, request.OrganizationId);
-            return ApiOutcome<EnrollResponse>.Failure(HttpStatusCode.TooManyRequests, ErrorCodes.RateLimited,
-                "Too many enrollment attempts. Try again later.", retryAfter);
-        }
+        // Per address before anything is looked up; per organization only for callers that hold its key (below), so requests
+        // that merely name an organization cannot use up what its own devices need.
+        if (!rateLimiter.TryAcquireAddress(clientIp, out var retryAfter)) return RateLimited(clientIp, request.OrganizationId, retryAfter);
 
         var organization = await db.Organizations.FirstOrDefaultAsync(o => o.Id == request.OrganizationId, ct);
 
@@ -61,6 +58,7 @@ public sealed class DeviceService(
         }
         if (!organization.IsActive)
             return ApiOutcome<EnrollResponse>.Failure(HttpStatusCode.Forbidden, ErrorCodes.OrganizationInactive, "The organization is not active.");
+        if (!rateLimiter.TryAcquireOrganization(organization.Id, out retryAfter)) return RateLimited(clientIp, organization.Id, retryAfter);
 
         var machineGuid = Normalize(request.MachineGuid)!;
         var now = _time.GetUtcNow();
@@ -68,6 +66,10 @@ public sealed class DeviceService(
 
         var device = await db.Devices.FirstOrDefaultAsync(d => d.OrganizationId == organization.Id && d.MachineGuid == machineGuid, ct);
         var reattached = device is not null;
+        // A machine that asks again although its device is in use: a lost credential, a restored image, or another machine
+        // with the same MachineGuid. The credential in use stops working, so the audit log says so.
+        var active = device is { IsDeleted: false };
+        var lastSeen = device?.LastSeenUtc;
         if (device is null)
         {
             device = new Device
@@ -99,10 +101,14 @@ public sealed class DeviceService(
             TargetType = "Device",
             TargetId = device.Id.ToString(),
             Utc = now,
-            Details = $"{device.DeviceName} from {clientIp}",
+            Details = Truncate($"{device.DeviceName} from {clientIp}" + (active
+                ? $"; the device was already active (last seen {lastSeen?.ToString("u") ?? "never"}) and its previous device key was replaced"
+                : reattached ? "; the device had been deleted" : string.Empty), 4000),
         });
 
         await db.SaveChangesAsync(ct);
+        if (active)
+            logger.LogWarning("Active device {DeviceId} was enrolled again from {ClientIp}; its previous device key was replaced", device.Id, clientIp);
 
         return ApiOutcome<EnrollResponse>.Ok(new EnrollResponse
         {
@@ -111,6 +117,13 @@ public sealed class DeviceService(
             OrganizationName = organization.Name,
             ConfigVersion = config?.ConfigVersion ?? ConfigVersioning.Initial,
         });
+    }
+
+    private ApiOutcome<EnrollResponse> RateLimited(string clientIp, Guid organizationId, int retryAfterSeconds)
+    {
+        logger.LogWarning("Enrollment rate limit hit from {ClientIp} for organization {OrganizationId}", clientIp, organizationId);
+        return ApiOutcome<EnrollResponse>.Failure(HttpStatusCode.TooManyRequests, ErrorCodes.RateLimited,
+            "Too many enrollment attempts. Try again later.", retryAfterSeconds);
     }
 
     // ------------------------------------------------------------------------------------------------ configuration
@@ -122,14 +135,16 @@ public sealed class DeviceService(
         var version = config?.ConfigVersion ?? ConfigVersioning.Initial;
 
         // Commands ride on this response, so every unacknowledged command is re-delivered on each 200 until the
-        // device confirms it in DeviceReport.AcknowledgedCommands. Oldest first, capped so one stuck device
-        // cannot grow the payload without bound.
+        // device confirms it in DeviceReport.AcknowledgedCommands. Capped so one stuck device cannot grow the payload
+        // without bound; commands the device has never been given go first, because a device whose reporting is switched
+        // off never acknowledges anything and would otherwise get the same oldest ones forever. Executed oldest first.
         var commands = await db.DeviceCommands
             .AsNoTracking()
             .Where(c => c.DeviceId == identity.DeviceId && c.AcknowledgedUtc == null)
-            .OrderBy(c => c.IssuedUtc)
+            .OrderBy(c => c.DeliveredUtc != null).ThenBy(c => c.IssuedUtc)
             .Take(MaxCommandsPerResponse)
             .ToListAsync(ct);
+        commands = [.. commands.OrderBy(c => c.IssuedUtc)];
 
         await TouchLastSeenAsync(identity.DeviceId, now, ct);
 
@@ -179,11 +194,41 @@ public sealed class DeviceService(
         if (report.Events.Count > MaxEvents) return ApiOutcome<ReportResponse>.BadRequest($"events may hold at most {MaxEvents} entries.");
         if (report.AcknowledgedCommands.Count > MaxAcknowledgements) return ApiOutcome<ReportResponse>.BadRequest($"acknowledgedCommands may hold at most {MaxAcknowledgements} entries.");
 
-        var now = _time.GetUtcNow();
-        var device = await db.Devices.FirstOrDefaultAsync(d => d.Id == identity.DeviceId, ct);
-        if (device is null) return ApiOutcome<ReportResponse>.NotFound("The device no longer exists.");
+        // One transaction: a report that fails half-way leaves the previous snapshot in place instead of an empty device. The
+        // execution strategy (Azure SQL: retry on transient errors) has to wrap the whole transaction, and may run it again.
+        var version = await db.Database.CreateExecutionStrategy()
+            .ExecuteAsync(token => StoreReportAsync(identity, report, token), ct);
+        if (version is null) return ApiOutcome<ReportResponse>.NotFound("The device no longer exists.");
 
-        device.LastSeenUtc = now;
+        await PruneEventsAsync(identity.DeviceId, ct);
+        await archive.ArchiveAsync(identity.OrganizationId, identity.DeviceId, report.ReportedUtc, rawJson, ct);
+
+        return ApiOutcome<ReportResponse>.Ok(new ReportResponse
+        {
+            Accepted = true,
+            ConfigChanged = !string.Equals(version, report.ConfigVersionApplied, StringComparison.Ordinal),
+            ConfigVersion = version,
+        });
+    }
+
+    /// <summary>
+    /// Stores one report in one transaction and returns the organization's current configuration version, or null when the
+    /// device no longer exists. Safe to run again from the start: the snapshot is replaced, stored events are recognised.
+    /// </summary>
+    private async Task<string?> StoreReportAsync(DeviceIdentity identity, DeviceReport report, CancellationToken ct)
+    {
+        // A retry starts from nothing: whatever the previous attempt added to the context must not be saved twice.
+        db.ChangeTracker.Clear();
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+
+        // The device row comes first: updating it holds the row until the commit, so two reports of one device (the agent
+        // sends a report again when it did not get the answer) are applied one after the other, and the second one sees
+        // the events the first one stored. Everything below is read after that.
+        var now = _time.GetUtcNow();
+        if (await db.Devices.Where(d => d.Id == identity.DeviceId).ExecuteUpdateAsync(s => s.SetProperty(d => d.LastSeenUtc, now), ct) == 0)
+            return null;
+        var device = await db.Devices.FirstAsync(d => d.Id == identity.DeviceId, ct);
+
         device.AgentVersion = Truncate(Normalize(report.AgentVersion), 64) ?? device.AgentVersion;
         device.OsVersion = Truncate(Normalize(report.OsVersion), 128) ?? device.OsVersion;
         if (Truncate(Normalize(report.DeviceName), 256) is { } name) device.DeviceName = name;
@@ -278,15 +323,8 @@ public sealed class DeviceService(
         var version = config?.ConfigVersion ?? ConfigVersioning.Initial;
 
         await db.SaveChangesAsync(ct);
-        await PruneEventsAsync(device.Id, ct);
-        await archive.ArchiveAsync(device.OrganizationId, device.Id, report.ReportedUtc, rawJson, ct);
-
-        return ApiOutcome<ReportResponse>.Ok(new ReportResponse
-        {
-            Accepted = true,
-            ConfigChanged = !string.Equals(version, report.ConfigVersionApplied, StringComparison.Ordinal),
-            ConfigVersion = version,
-        });
+        await transaction.CommitAsync(ct);
+        return version;
     }
 
     // ------------------------------------------------------------------------------------------------ release mirror

@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
 using System.Text.Json;
 using Arkimentum.AppMonitor.Api.Contracts;
 using Arkimentum.AppMonitor.Api.Services;
@@ -30,21 +32,46 @@ internal static class HttpHelpers
     public static string? IfMatch(this HttpRequest request) =>
         request.Headers.TryGetValue(HeaderNames.IfMatch, out var values) ? values.ToString() : null;
 
-    /// <summary>The caller's address, preferring the first hop of X-Forwarded-For that the Functions front end sets.</summary>
-    public static string ClientIp(this HttpRequest request)
+    /// <summary>The caller's address, for the enrollment rate limit and the logs. See <see cref="ClientAddress"/>.</summary>
+    public static string ClientIp(this HttpRequest request) => ClientAddress(
+        request.Headers.TryGetValue("X-Forwarded-For", out StringValues forwarded) ? forwarded.ToString() : null,
+        request.HttpContext.Connection.RemoteIpAddress);
+
+    /// <summary>
+    /// The address closest to the service that is not one of the platform's own. Each proxy appends the address it was
+    /// called from, so only the right-hand end of X-Forwarded-For comes from Azure's front end; everything before it is
+    /// whatever the caller sent. The Functions ASP.NET Core integration has already moved the last entry into the connection's
+    /// remote address, so that counts as the last hop here; loopback and private addresses (the Functions host in front of
+    /// the worker) are skipped, and used only when there is nothing else.
+    /// </summary>
+    internal static string ClientAddress(string? forwardedFor, IPAddress? remote)
     {
-        if (request.Headers.TryGetValue("X-Forwarded-For", out StringValues forwarded) && forwarded.Count > 0)
+        IPAddress? inside = null;
+        if (remote is not null)
         {
-            var first = forwarded.ToString().Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).FirstOrDefault();
-            if (!string.IsNullOrEmpty(first))
-            {
-                // Azure appends the source port: "13.37.1.2:51234".
-                var colon = first.LastIndexOf(':');
-                if (colon > 0 && first.Count(c => c == ':') == 1) first = first[..colon];
-                return first;
-            }
+            if (!IsInside(remote)) return Text(remote);
+            inside = remote;
         }
-        return request.HttpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        foreach (var hop in (forwardedFor ?? string.Empty).Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Reverse())
+        {
+            // Azure appends the source port: "13.37.1.2:51234", "[2001:db8::1]:51234".
+            if (!IPEndPoint.TryParse(hop, out var endPoint)) break;
+            if (!IsInside(endPoint.Address)) return Text(endPoint.Address);
+            if (inside is null || IPAddress.IsLoopback(inside)) inside = endPoint.Address;
+        }
+        return inside is null ? "unknown" : Text(inside);
+
+        static string Text(IPAddress address) => (address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address).ToString();
+    }
+
+    private static bool IsInside(IPAddress address)
+    {
+        if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
+        if (IPAddress.IsLoopback(address) || address.IsIPv6LinkLocal || address.IsIPv6UniqueLocal || address.Equals(IPAddress.Any) || address.Equals(IPAddress.IPv6Any)) return true;
+        if (address.AddressFamily != AddressFamily.InterNetwork) return false;
+        var b = address.GetAddressBytes();
+        return b[0] == 10 || (b[0] == 172 && b[1] is >= 16 and <= 31) || (b[0] == 192 && b[1] == 168)
+            || (b[0] == 169 && b[1] == 254) || (b[0] == 100 && b[1] is >= 64 and <= 127);
     }
 
     public static string? Query(this HttpRequest request, string name) =>

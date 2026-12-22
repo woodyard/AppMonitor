@@ -11,6 +11,7 @@ namespace Arkimentum.AppMonitor.Web.Shared;
 public abstract class OrganizationPage : ComponentBase, IDisposable
 {
     private Guid? _loadedFor;
+    private int _running;
 
     [Inject] protected OrganizationState Organizations { get; set; } = default!;
 
@@ -18,7 +19,8 @@ public abstract class OrganizationPage : ComponentBase, IDisposable
 
     protected bool HasOrganization => Organizations.OrganizationId is not null;
 
-    protected bool IsBusy { get; private set; }
+    /// <summary>Something is running; with a load per organization under way after a switch, until the last one ends.</summary>
+    protected bool IsBusy => _running > 0;
 
     protected string? Error { get; set; }
 
@@ -26,6 +28,14 @@ public abstract class OrganizationPage : ComponentBase, IDisposable
 
     /// <summary>Loads everything the page shows for <see cref="OrganizationId"/>. Failures become the banner.</summary>
     protected abstract Task LoadAsync();
+
+    /// <summary>
+    /// The organization was switched and <see cref="LoadAsync"/> is about to run for the new one: a page forgets what
+    /// belonged to the previous organization (page number, selection, rows).
+    /// </summary>
+    protected virtual void OnOrganizationSwitched()
+    {
+    }
 
     protected override async Task OnInitializedAsync()
     {
@@ -38,7 +48,8 @@ public abstract class OrganizationPage : ComponentBase, IDisposable
     /// <summary>Runs an action with the busy flag set and any failure captured into <see cref="Error"/>.</summary>
     protected async Task RunAsync(Func<Task> action)
     {
-        IsBusy = true;
+        var organization = OrganizationId;
+        _running++;
         Error = null;
         StateHasChanged();
         try
@@ -47,11 +58,12 @@ public abstract class OrganizationPage : ComponentBase, IDisposable
         }
         catch (Exception ex)
         {
-            Error = ApiException.Describe(ex);
+            // A failure that belongs to the organization shown before says nothing about this one.
+            if (organization == OrganizationId) Error = ApiException.Describe(ex);
         }
         finally
         {
-            IsBusy = false;
+            _running--;
             StateHasChanged();
         }
     }
@@ -76,6 +88,8 @@ public abstract class OrganizationPage : ComponentBase, IDisposable
         }
         _loadedFor = Organizations.OrganizationId;
         Notice = null;
+        Error = null;
+        OnOrganizationSwitched();
         if (HasOrganization) await RunAsync(LoadAsync);
         else StateHasChanged();
     }

@@ -454,6 +454,8 @@ th.num .th-sort { justify-content: flex-end; }
 /* ------------------------------------------------------------------------------------------------- settings */
 
 .setting-group { margin-bottom: 1rem; }
+/* Only there to disable the editors together while a publish is under way; it has no looks of its own. */
+.editor-fields { border: 0; margin: 0; padding: 0; min-width: 0; }
 
 .setting { padding: .7rem 0; border-bottom: 1px solid var(--line); }
 .setting:last-child { border-bottom: 0; }

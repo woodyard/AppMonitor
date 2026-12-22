@@ -154,6 +154,7 @@ else
 
         // One page is enough to characterise a fleet of this size; the flag below is honest when it is not.
         var page = await Api.GetDevicesAsync(id, null, 1, DeviceSampleSize);
+        if (id != OrganizationId) return;
         _devices = page.Items;
         _total = page.Total;
         _sampled = page.Total > page.Items.Count;
@@ -170,6 +171,7 @@ else
             .ToList();
 
         var events = await Api.GetEventsAsync(id, null, 1, 10);
+        if (id != OrganizationId) return;
         _events = events.Items;
 
         // The configuration card reuses the shared pending document, so opening Applications next is instant.

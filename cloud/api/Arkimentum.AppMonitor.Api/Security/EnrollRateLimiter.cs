@@ -5,8 +5,14 @@ namespace Arkimentum.AppMonitor.Api.Security;
 
 public interface IEnrollRateLimiter
 {
-    /// <summary>False when the caller has exceeded the per-IP or per-organization budget for the current window.</summary>
-    bool TryAcquire(string clientIp, Guid organizationId, out int retryAfterSeconds);
+    /// <summary>Counts an attempt from this address; false when the address has used up its budget for the current window.</summary>
+    bool TryAcquireAddress(string clientIp, out int retryAfterSeconds);
+
+    /// <summary>
+    /// Counts an attempt for this organization; false when its budget for the current window is used up. Only for callers
+    /// that presented the organization's key, so nobody else can spend it.
+    /// </summary>
+    bool TryAcquireOrganization(Guid organizationId, out int retryAfterSeconds);
 }
 
 /// <summary>
@@ -19,21 +25,20 @@ public sealed class EnrollRateLimiter(ServerOptions options, TimeProvider? time 
     private readonly TimeProvider _time = time ?? TimeProvider.System;
     private readonly ConcurrentDictionary<string, Window> _windows = new(StringComparer.OrdinalIgnoreCase);
 
-    public bool TryAcquire(string clientIp, Guid organizationId, out int retryAfterSeconds)
-    {
-        var window = TimeSpan.FromMinutes(Math.Max(1, options.EnrollWindowMinutes));
-        var now = _time.GetUtcNow();
-        Prune(now);
+    public bool TryAcquireAddress(string clientIp, out int retryAfterSeconds) =>
+        TryCount($"ip:{clientIp}", options.EnrollLimitPerIp, out retryAfterSeconds);
 
-        if (!TryCount($"ip:{clientIp}", options.EnrollLimitPerIp, now, window, out retryAfterSeconds)) return false;
-        if (!TryCount($"org:{organizationId}", options.EnrollLimitPerOrganization, now, window, out retryAfterSeconds)) return false;
-        return true;
-    }
+    public bool TryAcquireOrganization(Guid organizationId, out int retryAfterSeconds) =>
+        TryCount($"org:{organizationId}", options.EnrollLimitPerOrganization, out retryAfterSeconds);
 
-    private bool TryCount(string key, int limit, DateTimeOffset now, TimeSpan window, out int retryAfterSeconds)
+    private bool TryCount(string key, int limit, out int retryAfterSeconds)
     {
         retryAfterSeconds = 0;
         if (limit <= 0) return true;
+
+        var window = TimeSpan.FromMinutes(Math.Max(1, options.EnrollWindowMinutes));
+        var now = _time.GetUtcNow();
+        Prune(now);
 
         var entry = _windows.GetOrAdd(key, _ => new Window(now));
         lock (entry)

@@ -115,8 +115,17 @@ else if (_info is { } info)
     protected override async Task LoadAsync()
     {
         if (OrganizationId is not { } id) return;
-        _info = await Api.GetEnrollmentAsync(id);
+        var info = await Api.GetEnrollmentAsync(id);
+        if (id != OrganizationId) return;
+        _info = info;
         _keyVisible = false;
+    }
+
+    protected override void OnOrganizationSwitched()
+    {
+        _info = null;
+        _keyVisible = false;
+        _confirmRotate = false;
     }
 
     private async Task RotateAsync()
@@ -125,7 +134,9 @@ else if (_info is { } info)
         if (OrganizationId is not { } id) return;
         await RunAsync(async () =>
         {
-            _info = await Api.RotateEnrollmentKeyAsync(id);
+            var info = await Api.RotateEnrollmentKeyAsync(id);
+            if (id != OrganizationId) return;
+            _info = info;
             _keyVisible = true;
             Notice = "A new enrollment key was issued. Copy it now - it is not shown again.";
         });

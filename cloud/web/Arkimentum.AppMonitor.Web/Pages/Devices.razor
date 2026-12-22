@@ -246,13 +246,30 @@ else
     private bool _commandBusy;
     private bool _confirmDelete;
     private CancellationTokenSource? _searchDebounce;
+    private Guid? _otherOrganizationsDevice;
 
     protected override async Task LoadAsync()
     {
         if (OrganizationId is not { } id) return;
-        _page = await Api.GetDevicesAsync(id, _search, _pageNumber, PageSize);
-        if (DeviceQuery is { } requested && _selectedId != requested) await SelectAsync(requested);
+        var page = await Api.GetDevicesAsync(id, _search, _pageNumber, PageSize);
+        if (id != OrganizationId) return;
+        _page = page;
+        if (DeviceQuery is { } requested && requested != _otherOrganizationsDevice && _selectedId != requested) await SelectAsync(requested);
     }
+
+    protected override void OnOrganizationSwitched()
+    {
+        _page = null;
+        _pageNumber = 1;
+        _selectedId = null;
+        _detail = null;
+        _detailLoading = false;
+        _confirmDelete = false;
+        // The address still names the device a link opened; it is not one of the new organization's.
+        _otherOrganizationsDevice = DeviceQuery;
+    }
+
+    private bool IsShown(Guid organizationId, Guid deviceId) => OrganizationId == organizationId && _selectedId == deviceId;
 
     /// <summary>Typing does not fire a request per keystroke; a short pause does.</summary>
     private async Task SearchAsync(ChangeEventArgs args)
@@ -283,9 +300,15 @@ else
         _detailLoading = true;
         _detail = null;
         StateHasChanged();
-        try { _detail = await Api.GetDeviceAsync(id, deviceId); }
-        catch (Exception ex) { Error = ApiException.Describe(ex); }
-        finally { _detailLoading = false; StateHasChanged(); }
+        DeviceDetail? detail = null;
+        string? error = null;
+        try { detail = await Api.GetDeviceAsync(id, deviceId); }
+        catch (Exception ex) { error = ApiException.Describe(ex); }
+        if (!IsShown(id, deviceId)) return;   // another device or organization was picked meanwhile
+        _detail = detail;
+        if (error is not null) Error = error;
+        _detailLoading = false;
+        StateHasChanged();
     }
 
     private async Task CommandAsync(DeviceCommandKind kind)
@@ -296,12 +319,13 @@ else
         try
         {
             await Api.SendCommandAsync(id, deviceId, kind);
-            Notice = $"{Display.Command(kind)} was queued; the device picks it up on its next sync.";
-            _detail = await Api.GetDeviceAsync(id, deviceId);
+            if (OrganizationId == id) Notice = $"{Display.Command(kind)} was queued; the device picks it up on its next sync.";
+            var detail = await Api.GetDeviceAsync(id, deviceId);
+            if (IsShown(id, deviceId)) _detail = detail;
         }
         catch (Exception ex)
         {
-            Error = ApiException.Describe(ex);
+            if (OrganizationId == id) Error = ApiException.Describe(ex);
         }
         finally
         {
@@ -317,14 +341,18 @@ else
         try
         {
             await Api.DeleteDeviceAsync(id, deviceId);
+            if (OrganizationId != id) return;
             Notice = "The device was deleted.";
-            _selectedId = null;
-            _detail = null;
+            if (_selectedId == deviceId)
+            {
+                _selectedId = null;
+                _detail = null;
+            }
             await LoadAsync();
         }
         catch (Exception ex)
         {
-            Error = ApiException.Describe(ex);
+            if (OrganizationId == id) Error = ApiException.Describe(ex);
         }
         finally
         {

@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 
 namespace Arkimentum.AppMonitor.Api.Contracts;
 
@@ -73,26 +74,56 @@ public sealed class SettingsDocument
         return doc;
     }
 
-    /// <summary>Re-creates the dictionaries with the case-insensitive comparer (model binding loses it).</summary>
+    /// <summary>
+    /// Re-creates the dictionaries with the case-insensitive comparer (the JSON serializer loses it) and leaves out what
+    /// cannot be used: values and applications that are null, and names that occur twice in different spellings (the first
+    /// one counts). Never throws; what was left out is reported by <see cref="Validate"/>.
+    /// </summary>
     public void Normalize()
     {
-        Global = new SortedDictionary<string, SettingValue>(Global, StringComparer.OrdinalIgnoreCase);
-        Apps = new SortedDictionary<string, SortedDictionary<string, SettingValue>>(
-            Apps.ToDictionary(k => k.Key, v => new SortedDictionary<string, SettingValue>(v.Value, StringComparer.OrdinalIgnoreCase)), StringComparer.OrdinalIgnoreCase);
+        var global = new SortedDictionary<string, SettingValue>(StringComparer.OrdinalIgnoreCase);
+        Copy(Global, global, string.Empty);
+
+        var apps = new SortedDictionary<string, SortedDictionary<string, SettingValue>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (appId, values) in Apps ?? [])
+        {
+            if (values is null) { _dropped.Add(NoSettings(appId)); continue; }
+            var app = new SortedDictionary<string, SettingValue>(StringComparer.OrdinalIgnoreCase);
+            Copy(values, app, appId + "\\");
+            if (!apps.TryAdd(appId, app)) _dropped.Add($"App '{appId}' is listed more than once (upper and lower case are the same).");
+        }
+        Global = global;
+        Apps = apps;
+
+        void Copy(SortedDictionary<string, SettingValue>? from, SortedDictionary<string, SettingValue> to, string prefix)
+        {
+            foreach (var (name, value) in from ?? [])
+            {
+                if (value is null) _dropped.Add(NoValue(prefix + name));
+                else if (!to.TryAdd(name, value)) _dropped.Add($"'{prefix}{name}' is set more than once (upper and lower case are the same).");
+            }
+        }
     }
 
-    /// <summary>Returns validation problems (unknown names, out-of-range numbers, invalid choices). Empty = valid.</summary>
+    /// <summary>What <see cref="Normalize"/> left out; it survives a second call, which finds nothing more to leave out.</summary>
+    private readonly List<string> _dropped = [];
+
+    private static string NoValue(string label) => $"'{label}' has no value (null).";
+    private static string NoSettings(string appId) => $"App '{appId}' has no settings (null).";
+
+    /// <summary>Returns validation problems (unknown names, null values, out-of-range numbers, invalid choices and patterns). Empty = valid.</summary>
     public IReadOnlyList<string> Validate()
     {
-        var problems = new List<string>();
-        foreach (var (name, value) in Global)
+        var problems = new List<string>(_dropped);
+        foreach (var (name, value) in Global ?? [])
         {
             var def = SettingsSchema.FindGlobal(name);
             if (def is null) { problems.Add($"Unknown global setting '{name}'."); continue; }
             problems.AddRange(ValidateValue(def, value, name));
         }
-        foreach (var (appId, values) in Apps)
+        foreach (var (appId, values) in Apps ?? [])
         {
+            if (values is null) { problems.Add(NoSettings(appId)); continue; }
             if (string.IsNullOrWhiteSpace(appId) || appId.IndexOfAny(['\\', '/']) >= 0) problems.Add($"Invalid AppId '{appId}'.");
             foreach (var (name, value) in values)
             {
@@ -104,10 +135,14 @@ public sealed class SettingsDocument
         return problems;
     }
 
-    private static IEnumerable<string> ValidateValue(SettingDefinition def, SettingValue value, string label)
+    private static IEnumerable<string> ValidateValue(SettingDefinition def, SettingValue? value, string label)
     {
+        if (value is null) { yield return NoValue(label); yield break; }
         switch (def.Kind)
         {
+            case SettingKind.String when def.Name.EndsWith("Regex", StringComparison.Ordinal):
+                if (PatternProblem(value.AsString()) is { } problem) yield return $"'{label}' {problem}";
+                break;
             case SettingKind.Int:
                 if (value.AsInt() is not { } i) yield return $"'{label}' must be a whole number.";
                 else if (i < def.Min || i > def.Max) yield return $"'{label}' must be between {def.Min} and {def.Max}.";
@@ -123,6 +158,22 @@ public sealed class SettingsDocument
                 if (value.AsIntList().Count == 0) yield return $"'{label}' must be a list of positive whole numbers.";
                 break;
         }
+    }
+
+    /// <summary>
+    /// Whether the agent can use a pattern: it is only compiled here (trimmed, like the agent reads it), never run. An
+    /// invalid one matches nothing on the device, so the application would silently not be detected. Blank = not set.
+    /// </summary>
+    private static string? PatternProblem(string? pattern)
+    {
+        if (string.IsNullOrWhiteSpace(pattern)) return null;
+        try
+        {
+            _ = new Regex(pattern.Trim(), RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
+            return null;
+        }
+        catch (RegexParseException ex) { return $"is not a valid regular expression (see position {ex.Offset})."; }
+        catch (ArgumentException) { return "is not a valid regular expression."; }
     }
 }
 

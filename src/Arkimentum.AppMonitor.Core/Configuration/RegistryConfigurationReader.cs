@@ -140,9 +140,19 @@ public sealed class RegistryConfigurationReader
 
     private readonly Func<SettingsDocument?>? _cloudLayer;
 
+    /// <summary>
+    /// The organization document as the reader uses it: a normalized copy, because the cached one comes straight from the
+    /// JSON serializer (names compared case-sensitively, null where the document says null) and is shared with others.
+    /// </summary>
     private SettingsDocument? SafeCloud()
     {
-        try { return _cloudLayer?.Invoke(); }
+        try
+        {
+            if (_cloudLayer?.Invoke() is not { } cached) return null;
+            var document = new SettingsDocument { Global = cached.Global, Apps = cached.Apps };
+            document.Normalize();
+            return document;
+        }
         catch (Exception ex) { _logger.LogWarning(ex, "The organization configuration layer could not be read; ignoring it"); return null; }
     }
 

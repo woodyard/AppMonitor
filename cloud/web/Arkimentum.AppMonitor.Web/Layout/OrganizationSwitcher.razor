@@ -1,11 +1,15 @@
 @inject OrganizationState Organizations
 @inject AdminApiClient Api
+@inject ConfigWorkspace Workspace
 @implements IDisposable
 
 @*
     Which organization the console is looking at. One organization selects itself and is shown as a badge; several
     give a picker, and the choice is remembered in localStorage. Global administrators can create one from here -
     the enrollment key that comes back is shown once, and never again.
+
+    A switch throws the pending configuration away, so it asks first when there is one, and waits while the
+    configuration is being read or published.
 *@
 
 <div class="org-switcher">
@@ -24,8 +28,9 @@
     else
     {
         <label class="visually-hidden" for="org-select">Organization</label>
-        <select id="org-select" class="scope-select" value="@Organizations.OrganizationId"
-                @onchange="SelectAsync">
+        @* A cancelled switch renders a new select: the browser's own already shows the other organization. *@
+        <select id="org-select" class="scope-select" value="@Organizations.OrganizationId" @key="_selectKey"
+                disabled="@Workspace.IsBusy" @onchange="SelectAsync">
             @foreach (var organization in Organizations.Organizations.OrderBy(o => o.Name, StringComparer.CurrentCultureIgnoreCase))
             {
                 <option value="@organization.OrganizationId">@organization.Name</option>
@@ -38,6 +43,12 @@
         <button type="button" class="btn btn-quiet" @onclick="() => _creating = true">New organization</button>
     }
 </div>
+
+<ConfirmDialog IsOpen="@(_switchTo is not null)"
+               Title="Discard unpublished changes?"
+               Body="@($"The configuration of {Organizations.OrganizationName} has changes that are not published. Switching the organization discards them.")"
+               ConfirmText="Discard and switch" Danger="true"
+               OnConfirm="ConfirmSwitchAsync" OnCancel="CancelSwitch" />
 
 <Modal IsOpen="_creating" Title="New organization" OnClose="CloseCreate">
     <ChildContent>
@@ -62,7 +73,13 @@
     }
     else
     {
-        <p><strong>@_created.Organization.Name</strong> was created.</p>
+        <p>
+            <strong>@_created.Organization.Name</strong> was created.
+            @if (Organizations.OrganizationId != _created.Organization.OrganizationId)
+            {
+                <text>Publish or discard your changes to @Organizations.OrganizationName, then pick it in the header.</text>
+            }
+        </p>
         <label class="field">
             <span class="field-label">Organization id</span>
             <div class="field-row">
@@ -102,14 +119,36 @@
     private string _tenantId = string.Empty;
     private string? _error;
     private CreateOrganizationResponse? _created;
+    private Guid? _switchTo;
+    private int _selectKey;
 
-    protected override void OnInitialized() => Organizations.Changed += OnChanged;
+    protected override void OnInitialized()
+    {
+        Organizations.Changed += OnChanged;
+        Workspace.Changed += OnChanged;
+    }
 
     private void OnChanged() => _ = InvokeAsync(StateHasChanged);
 
     private async Task SelectAsync(ChangeEventArgs args)
     {
-        if (Guid.TryParse(args.Value?.ToString(), out var id)) await Organizations.SelectAsync(id);
+        if (!Guid.TryParse(args.Value?.ToString(), out var id) || id == Organizations.OrganizationId) return;
+        if (Workspace.IsBusy) _selectKey++;
+        else if (Workspace.IsDirty) _switchTo = id;
+        else await Organizations.SelectAsync(id);
+    }
+
+    private async Task ConfirmSwitchAsync()
+    {
+        var id = _switchTo;
+        _switchTo = null;
+        if (id is { } organization) await Organizations.SelectAsync(organization);
+    }
+
+    private void CancelSwitch()
+    {
+        _switchTo = null;
+        _selectKey++;
     }
 
     private async Task CreateAsync()
@@ -119,9 +158,10 @@
         try
         {
             _created = await Api.CreateOrganizationAsync(_name, _tenantId);
-            // The new organization is not in /admin/me yet, so re-read it and switch to what was just created.
+            // The new organization is not in /admin/me yet, so re-read it and switch to what was just created -
+            // unless that would throw unpublished changes away.
             await Organizations.ReloadAsync();
-            await Organizations.SelectAsync(_created.Organization.OrganizationId);
+            if (!Workspace.IsDirty && !Workspace.IsBusy) await Organizations.SelectAsync(_created.Organization.OrganizationId);
         }
         catch (Exception ex)
         {
@@ -142,5 +182,9 @@
         _error = null;
     }
 
-    public void Dispose() => Organizations.Changed -= OnChanged;
+    public void Dispose()
+    {
+        Organizations.Changed -= OnChanged;
+        Workspace.Changed -= OnChanged;
+    }
 }

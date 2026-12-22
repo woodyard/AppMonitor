@@ -41,8 +41,11 @@ public sealed class ServerOptions
     /// <summary>Container for the raw device report archive.</summary>
     public string ReportContainer { get; init; } = "reports";
 
-    /// <summary>Enrollments allowed per IP address per <see cref="EnrollWindowMinutes"/>.</summary>
-    public int EnrollLimitPerIp { get; init; } = 20;
+    /// <summary>
+    /// Enrollments allowed per IP address per <see cref="EnrollWindowMinutes"/>. Roomy on purpose: a whole site behind one
+    /// NAT address shares it, for instance when a new agent is rolled out there.
+    /// </summary>
+    public int EnrollLimitPerIp { get; init; } = 100;
 
     /// <summary>Enrollments allowed per organization per <see cref="EnrollWindowMinutes"/>.</summary>
     public int EnrollLimitPerOrganization { get; init; } = 200;
@@ -81,7 +84,7 @@ public sealed class ServerOptions
             PollIntervalSeconds = ReadInt(configuration, "PollIntervalSeconds", 900),
             BlobServiceUri = configuration["BlobServiceUri"],
             ReportContainer = configuration["ReportContainer"] ?? "reports",
-            EnrollLimitPerIp = ReadInt(configuration, "EnrollLimitPerIp", 20),
+            EnrollLimitPerIp = ReadInt(configuration, "EnrollLimitPerIp", 100),
             EnrollLimitPerOrganization = ReadInt(configuration, "EnrollLimitPerOrganization", 200),
             EnrollWindowMinutes = ReadInt(configuration, "EnrollWindowMinutes", 10),
             MaxEventsPerDevice = ReadInt(configuration, "MaxEventsPerDevice", 500),

@@ -1,5 +1,6 @@
 @inject NavigationManager Navigation
 @inject OrganizationState Organizations
+@inject ConfigWorkspace Workspace
 
 @* Who is signed in, and the way out. *@
 
@@ -14,9 +15,28 @@
     <button type="button" class="btn btn-quiet" @onclick="SignOut">Sign out</button>
 </div>
 
+<ConfirmDialog IsOpen="_confirmSignOut"
+               Title="Discard unpublished changes?"
+               Body="@($"The configuration of {Organizations.OrganizationName} has changes that are not published. Signing out discards them.")"
+               ConfirmText="Discard and sign out" Danger="true"
+               OnConfirm="DiscardAndSignOut" OnCancel="() => _confirmSignOut = false" />
+
 @code {
     /// <summary>The authentication state of the surrounding <c>AuthorizeView</c>.</summary>
     [Parameter] public AuthenticationState? AuthState { get; set; }
 
-    private void SignOut() => Navigation.NavigateToLogout("authentication/logout");
+    private bool _confirmSignOut;
+
+    private void SignOut()
+    {
+        if (Workspace.IsDirty) _confirmSignOut = true;
+        else Navigation.NavigateToLogout("authentication/logout");
+    }
+
+    private void DiscardAndSignOut()
+    {
+        _confirmSignOut = false;
+        Workspace.Discard();
+        Navigation.NavigateToLogout("authentication/logout");
+    }
 }

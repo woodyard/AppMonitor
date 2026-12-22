@@ -29,15 +29,18 @@ public static class OrganizationLayer
         if (organization is null || !AppliesOn(policy, preference)) return null;
 
         var result = new SettingsDocument();
-        foreach (var (name, value) in organization.Global)
+        foreach (var (name, value) in organization.Global ?? [])
         {
+            if (value is null) continue;   // not a value; the agent's reader leaves it out as well
             if (name.StartsWith("Cloud", StringComparison.OrdinalIgnoreCase)) continue;
             result.Global[name] = value;
         }
-        foreach (var (appId, values) in organization.Apps)
+        foreach (var (appId, values) in organization.Apps ?? [])
         {
+            if (values is null) continue;
             var app = result.GetOrAddApp(appId);
-            foreach (var (name, value) in values) app[name] = value;
+            foreach (var (name, value) in values)
+                if (value is not null) app[name] = value;
         }
         return result;
     }

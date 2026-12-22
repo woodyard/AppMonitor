@@ -85,7 +85,7 @@ paths:
       description: |
         Matches on (organizationId, machineGuid) so a re-installed machine re-attaches to its own history. A new
         device key is issued on every call and returned **once**; the previous one stops working immediately.
-        Rate-limited per source address and per organization.
+        Rate-limited per source address, and per organization once the enrollment key has been verified.
       security: []
       requestBody:
         required: true

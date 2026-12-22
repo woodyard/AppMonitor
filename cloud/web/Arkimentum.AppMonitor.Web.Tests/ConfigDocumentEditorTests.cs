@@ -224,16 +224,17 @@ public sealed class ConfigDocumentEditorTests
     }
 
     [Fact]
-    public void Document_level_problems_surface_when_no_row_complains()
+    public void A_setting_without_a_row_is_carried_through()
     {
         // A value the schema does not know cannot be typed into a row - it can only arrive in a loaded document.
         var document = DocumentWith(("NoSuchSetting", SettingValue.From(1)));
         var editor = NewEditor(document);
 
-        // The unknown key is not represented by any row, so it disappears from what the editor would publish;
-        // the document itself still reports it when validated directly.
+        // No row represents it, so publishing must not drop it: a newer console may have written it. The server judges
+        // it against its own schema; validated directly against this build's, it is still reported.
         Assert.Contains(document.Validate(), p => p.Contains("NoSuchSetting"));
-        Assert.DoesNotContain("NoSuchSetting", editor.ToDocument().Global.Keys);
+        Assert.Contains("NoSuchSetting", editor.ToDocument().Global.Keys);
+        Assert.False(editor.IsDirty);
     }
 
     // ---------------------------------------------------------------- adding applications

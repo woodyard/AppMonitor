@@ -35,6 +35,8 @@ public sealed partial class ConfigDocumentEditor
 
     private readonly Func<string, CatalogEntry?> _catalog;
     private readonly List<AppEditor> _apps = [];
+    /// <summary>Global settings this build of the console does not know (a newer one wrote them), passed on as they are.</summary>
+    private List<KeyValuePair<string, SettingValue>> _unknownGlobal = [];
 
     private SettingsDocument _loaded = new();
     private string _baselineJson;
@@ -71,6 +73,7 @@ public sealed partial class ConfigDocumentEditor
     /// <summary>Loads the document the server returned and makes it the baseline. Also used by Discard.</summary>
     public void Load(SettingsDocument document)
     {
+        document.Normalize();   // a value without content reads as one that is not set
         _loaded = document;
         _baselineJson = Baseline(document);
         Build(document);
@@ -83,6 +86,7 @@ public sealed partial class ConfigDocumentEditor
     /// </summary>
     public void LoadPending(SettingsDocument document)
     {
+        document.Normalize();
         Build(document);
         Recompute();
     }
@@ -104,7 +108,9 @@ public sealed partial class ConfigDocumentEditor
     }
 
     /// <summary>The document the editor currently describes - what Publish sends.</summary>
-    public SettingsDocument ToDocument()
+    public SettingsDocument ToDocument() => ToDocument(includeUnknown: true);
+
+    private SettingsDocument ToDocument(bool includeUnknown)
     {
         // The description travels with the document: the editor does not show it, so it must not silently drop it.
         var document = new SettingsDocument { Description = _loaded.Description };
@@ -112,7 +118,8 @@ public sealed partial class ConfigDocumentEditor
         {
             if (row.ToValue() is { } value) document.Global[row.Name] = value;
         }
-        foreach (var app in _apps) document.Apps[app.AppId] = app.ToValues();
+        if (includeUnknown) foreach (var (name, value) in _unknownGlobal) document.Global[name] = value;
+        foreach (var app in _apps) document.Apps[app.AppId] = app.ToValues(includeUnknown);
         return document;
     }
 
@@ -122,6 +129,7 @@ public sealed partial class ConfigDocumentEditor
         try
         {
             foreach (var row in GlobalRows) row.ValueChanged -= OnGlobalChanged;
+            _unknownGlobal = [.. values.Global.Where(v => SettingsSchema.FindGlobal(v.Key) is null)];
             GlobalRows = SettingsSchema.Global
                 .Select(def => new SettingRow(def, values.Global.TryGetValue(def.Name, out var v) ? v : null))
                 .ToList();
@@ -374,7 +382,8 @@ public sealed partial class ConfigDocumentEditor
         var problems = new List<string>();
         problems.AddRange(GlobalRows.Where(r => r.HasError).Select(r => r.Error!));
         foreach (var app in _apps) problems.AddRange(app.Problems.Select(p => $"{app.AppId}: {p}"));
-        if (problems.Count == 0) problems.AddRange(document.Validate());
+        // Settings this build does not know are the server's to judge: it validates against its own, newer schema.
+        if (problems.Count == 0) problems.AddRange(ToDocument(includeUnknown: false).Validate());
         Problems = problems;
 
         Changed?.Invoke();

@@ -207,7 +207,7 @@ public static partial class WingetOutputParser
         var columns = ParseHeader(lines[sepIndex - 1]);
         if (columns.Count < 2) return [];
 
-        var rows = new List<WingetRow>();
+        var table = new List<string[]>();
         for (var i = sepIndex + 1; i < lines.Count; i++)
         {
             var line = lines[i];
@@ -215,8 +215,17 @@ public static partial class WingetOutputParser
             if (FooterCountRegex().IsMatch(line)) break;          // "4 upgrades available."
             if (IsFooterLine(line)) continue;
 
-            var row = SliceRow(line, columns);
-            if (row is not null) rows.Add(row);
+            table.Add(SliceRow(line, columns));
+        }
+
+        var positions = MapColumns(columns, table);
+        var rows = new List<WingetRow>();
+        foreach (var cells in table)
+        {
+            string Cell(int column) => positions[column] is var at and >= 0 ? cells[at] : string.Empty;
+            var (name, id) = (Cell(0), Cell(1));
+            if (string.IsNullOrWhiteSpace(id) && string.IsNullOrWhiteSpace(name)) continue;
+            rows.Add(new WingetRow(name, id, Cell(2), Cell(3), Cell(4)));
         }
         return rows;
     }
@@ -382,15 +391,19 @@ public static partial class WingetOutputParser
     private static List<Column> ParseHeader(string header)
     {
         var columns = new List<Column>();
-        foreach (Match m in HeaderTokenRegex().Matches(header))
+        var display = new DisplayLine(header);
+        foreach (Match m in HeaderTokenRegex().Matches(display.Columns))
         {
-            columns.Add(new Column(m.Value, m.Index));
+            columns.Add(new Column(display.Slice(m.Index, m.Index + m.Length), m.Index));
         }
         return columns;
     }
 
-    private static WingetRow? SliceRow(string line, List<Column> columns)
+    private static string[] SliceRow(string text, List<Column> columns)
     {
+        // Every position here is a display column (see DisplayLine), as in the header.
+        var display = new DisplayLine(text);
+        var line = display.Columns;
         var cells = new string[columns.Count];
         var start = columns[0].Start;
 
@@ -407,20 +420,10 @@ public static partial class WingetOutputParser
                 continue;
             }
             if (end > line.Length) end = line.Length;
-            cells[c] = end > start ? line[start..end].Trim() : string.Empty;
+            cells[c] = end > start ? display.Slice(start, end).Trim() : string.Empty;
             start = end;
         }
-
-        var name = Get(columns, cells, "Name", 0);
-        var id = Get(columns, cells, "Id", 1);
-        if (string.IsNullOrWhiteSpace(id) && string.IsNullOrWhiteSpace(name)) return null;
-
-        return new WingetRow(
-            name,
-            id,
-            Get(columns, cells, "Version", 2),
-            Get(columns, cells, "Available", 3),
-            Get(columns, cells, "Source", 4));
+        return cells;
     }
 
     /// <summary>
@@ -441,15 +444,33 @@ public static partial class WingetOutputParser
         return i;
     }
 
-    private static string Get(List<Column> columns, string[] cells, string name, int fallbackIndex)
+    /// <summary>
+    /// Where each of <see cref="KnownColumns"/> is in the table, -1 when it is not there. A column is found by its English
+    /// header, else - winget translates the headers - by its place among winget's columns, never at a place whose own
+    /// header is another known name. winget leaves out a column that is empty in every row, so the first three always
+    /// have their place, while the fourth of four is Available (a listing of one source) or Source (nothing to upgrade):
+    /// it is Available when every value in it looks like a version, Source when none does, and neither when they differ.
+    /// </summary>
+    private static int[] MapColumns(List<Column> columns, List<string[]> table)
     {
-        for (var i = 0; i < columns.Count; i++)
+        const int available = 3, source = 4;
+        var positions = new int[KnownColumns.Length];
+        for (var k = 0; k < KnownColumns.Length; k++)
         {
-            if (string.Equals(columns[i].Name, name, StringComparison.OrdinalIgnoreCase)) return cells[i];
+            positions[k] = columns.FindIndex(c => string.Equals(c.Name, KnownColumns[k], StringComparison.OrdinalIgnoreCase));
+            if (positions[k] >= 0) continue;
+            var place = columns.Count == KnownColumns.Length || (k < available && columns.Count is available or source) ? k
+                : columns.Count == source && k == FourthColumn() ? available
+                : -1;
+            if (place >= 0 && !KnownColumns.Contains(columns[place].Name, StringComparer.OrdinalIgnoreCase)) positions[k] = place;
         }
-        // Unknown/localised header: fall back to the canonical column order, but only when the table is wide enough
-        // that the position is unambiguous (a 4-column table without "Available" must not report Source as Available).
-        if (columns.Count == KnownColumns.Length && fallbackIndex < cells.Length) return cells[fallbackIndex];
-        return string.Empty;
+        return positions;
+
+        int FourthColumn()
+        {
+            var values = table.Select(cells => cells[available]).Where(v => v.Length > 0).ToList();
+            var versions = values.Count(v => char.IsAsciiDigit(VersionComparer.Normalize(v)[0]));
+            return values.Count == 0 ? -1 : versions == values.Count ? available : versions == 0 ? source : -1;
+        }
     }
 }

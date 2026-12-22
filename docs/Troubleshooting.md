@@ -335,7 +335,10 @@ Internet Options proxy.
   a `DeadlineHours` to enforce it.
 - Nothing closes at the deadline: `ForceCloseAtDeadline` is 0, or the grace period
   (`CloseGracePeriodMinutes`) has not elapsed yet.
-- User-context update with nobody logged on: it waits for a tray agent.
+- User-context update whose user is not signed in (or has no tray agent): it waits, tracked, until that
+  user's tray agent is connected (*user … has no connected tray agent; the install waits until the user is
+  back* in the service log). Nothing is checked, asked, closed or downloaded for it meanwhile. A mandatory
+  one that is overdue asks again, with a new grace period, when the user is back.
 - The installer fails: `LastError` and the exit code are in the log. Try the same installer command
   by hand, silently, as SYSTEM.
 - The installer's own log: winget runs get `--log`, so an MSI (or Inno, burn) writes its log to
@@ -470,7 +473,8 @@ event or toast); the executables named that still run in a user session (never s
 update's processes as full paths (`PendingUpdate.InUseProcessPaths`, e.g.
 `C:\Program Files\Git\usr\bin\grep.exe`), so the next turn asks the user to close *grep, cut, tail* like any
 blocking application, and *Close apps and update* closes exactly those executables - not another product's
-`grep.exe`. Without anything to ask about (the tools had already ended) the automatic install waits 10
+`grep.exe`. For a per-user install only the user's own running programs count, not elevated ones or another
+user's. Without anything to ask about (the tools had already ended) the automatic install waits 10
 minutes; the card says *The installer found its files in use; trying again at …*. After three such refusals
 in a row that the turn never saw coming, the next one is a normal failure. A newer version or a successful
 install forgets the learned paths. The catalog's `git` entry was left as it is: listing `grep`/`tail` by name
@@ -525,7 +529,10 @@ above, the tray asks `winget list --id X --exact --details --scope user` what is
 **every** installed row of that id has *Installer Category: msix* and one common *Package Family Name*
 does it hand the install to the service (`requestSystemInstall`, at most once per install). The
 service accepts only for the user-context install it is waiting for, from that very tray, for one of
-the update's own winget ids and a well-formed family name. It then runs an **unscoped**
+the update's own winget ids and a well-formed family name. From the release after 1.1.58 it also makes
+sure itself that the id is the application - configured in the application's `WingetId`, or a package
+whose name in `winget show --id X --exact`, asked as SYSTEM, matches the application's detection rule -
+and that the family is installed for that very user. It then runs an **unscoped**
 `winget install --id X --exact` as SYSTEM in session 0 (no UAC prompt is possible there), with
 `Get-AppxPackage -AllUsers` / `Get-AppxProvisionedPackage -Online` for that family before and after.
 Classic (exe/MSI) installs, portable-only packages and an older service (no answer within 60 seconds)
@@ -555,6 +562,12 @@ Reading the outcome from the cloud event alone (the tray's install result is the
 - *... no newer <family> package is on the device (user package ..., machine ...)* - winget reported
   success but nothing newer arrived.
 - *... could not install it for all users: <reason>* - refused, failed, or no answer.
+- *... the service refused: 'X' is not one of the application's configured winget ids, ...* - the user's
+  session resolved an id the service cannot match to the application (the name in winget differs from the
+  one the detection rule expects). When X is right, add it to the application's `WingetId`
+  (`;`-separated).
+- *... the service refused: the package family '...' is not installed for this user* - the user's copy is
+  gone, or registered for somebody else only.
 
 Every message ends with `Service: winget install for all users: exit 0x........; after: <packages>;
 before: <packages>`, where each package reads `<version> <arch> [<SID> <InstallState>, ...]`,
@@ -826,6 +839,18 @@ continuation after the next await - and every task started from them - ran as th
 covers the flow. `ImpersonationGuard` still logs and reverts should any thread ever be found
 impersonating (`Thread N was still impersonating ...` in the service log); on 1.1.8 that line should
 never appear.
+
+## The service state was lost or cannot be read
+
+`%ProgramData%\Arkimentum\AppMonitor\state.json` holds the tracked updates (deadlines, deferrals, holds)
+and the install history. Every save goes to a temporary file that is flushed to disk and moved into
+place, and the state before it stays next to it as `state.json.bak`. When `state.json` cannot be read
+at the start of the service, it is kept as `state.json.unreadable` and the backup is used; the service log
+says so. Without a usable backup the service starts with an empty state and the next scan finds the
+updates again, without their earlier deadlines and deferrals.
+
+To reset the state on purpose, stop the service and delete `state.json`: a missing file is a fresh start,
+the backup is not used for it.
 
 ## The close-apps prompt keeps coming back
 (Before the prompt became a toast it was a dialog window; what follows applies to both.)
@@ -1219,7 +1244,7 @@ Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Service Con
 $dest = "$env:TEMP\ArkimentumAppMonitor-support"
 New-Item -ItemType Directory -Path $dest -Force | Out-Null
 Copy-Item "$env:ProgramData\Arkimentum\AppMonitor\Logs\*.log" $dest -ErrorAction SilentlyContinue
-Copy-Item "$env:ProgramData\Arkimentum\AppMonitor\state.json" $dest -ErrorAction SilentlyContinue
+Copy-Item "$env:ProgramData\Arkimentum\AppMonitor\state.json*" $dest -ErrorAction SilentlyContinue
 Copy-Item "$env:LOCALAPPDATA\Arkimentum\AppMonitor\Logs\*.log" $dest -ErrorAction SilentlyContinue
 # installer logs written by winget --log (service and tray)
 Copy-Item "$env:ProgramData\Arkimentum\AppMonitor\Logs\Installers" "$dest\Installers" -Recurse -ErrorAction SilentlyContinue

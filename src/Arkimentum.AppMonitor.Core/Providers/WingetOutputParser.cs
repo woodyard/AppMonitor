@@ -103,9 +103,17 @@ public static partial class WingetOutputParser
     /// </summary>
     public const int ExitPackageAlreadyInstalled = unchecked((int)0x8A150061);
 
-    /// <summary>winget exit codes meaning "installed, reboot required".</summary>
+    /// <summary>winget exit code for "Restart your PC to finish installation" (0x8A150109): installed, a restart completes it.</summary>
     public const int ExitRebootRequiredToFinish = unchecked((int)0x8A150109);
+
+    /// <summary>
+    /// winget exit code for "Installation failed. Restart your PC then try again" (0x8A15010A,
+    /// APPINSTALLER_CLI_ERROR_INSTALL_REBOOT_REQUIRED_FOR_INSTALL): the installer wants a restart before it does anything.
+    /// Nothing was installed, unlike its two neighbours, so it is a failure.
+    /// </summary>
     public const int ExitRebootRequiredForInstall = unchecked((int)0x8A15010A);
+
+    /// <summary>winget exit code for "Your PC will restart to finish installation" (0x8A15010B): installed, the restart is on its way.</summary>
     public const int ExitRebootInitiated = unchecked((int)0x8A15010B);
 
     /// <summary>

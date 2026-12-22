@@ -1130,7 +1130,7 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
 
     /// <summary>The failure reported when a package only ships a machine-wide installer and the agent runs as the user.</summary>
     internal static string MachineOnlyMessage(string wingetId, bool portableSkipped = false) => portableSkipped
-        ? $"'{wingetId}' has no per-user or MSIX installer in winget that updates the installed copy: its user-scope installer is a portable package, which would install a second copy; the agent does not start installers that need administrator rights in a user's session."
+        ? $"'{wingetId}' has no per-user or MSIX installer in winget that updates the installed copy: its user-scope installer is a portable package (or of a type winget's output does not show), which would install a second copy; the agent does not start installers that need administrator rights in a user's session."
         : $"'{wingetId}' has no per-user or MSIX installer in winget, only a machine-wide one; the agent does not start installers that need administrator rights in a user's session.";
 
     /// <summary>
@@ -1621,7 +1621,7 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
         if (exitCode != 0 && IsNoApplicableInstaller(exitCode, run?.CombinedOutput))
             return InstallResult.Fail($"winget has no installer for the package even without a scope filter (exit 0x{exitCode:X8}).", exitCode);
         var result = InterpretWingetExitCode(exitCode, run);
-        if (result.Success || result.InstallerBusy || result.NetworkUnavailable) return result;
+        if (result.Success || result.InstallerBusy || result.NetworkUnavailable || exitCode == WingetOutputParser.ExitRebootRequiredForInstall) return result;
         var detail = run?.LastLines() ?? string.Empty;
         return InstallResult.Fail($"winget install failed with exit code {exitCode} (0x{exitCode:X8})." +
             (string.IsNullOrWhiteSpace(detail) ? string.Empty : $" Output: {detail}"), exitCode);
@@ -1684,9 +1684,12 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
             var plan = PlanSystemTakeOver(show.Started && !show.TimedOut, show.ExitCode, show.CombinedOutput);
             if (!plan.Proceed)
             {
-                var message = $"{prefix} winget has no installer for '{wingetId}' in the machine scope, so the current install was left in place.";
+                var none = IsNoApplicableInstaller(show.ExitCode, show.CombinedOutput);
+                var message = none
+                    ? $"{prefix} winget has no installer for '{wingetId}' in the machine scope, so the current install was left in place."
+                    : $"{prefix} winget did not name an installer for '{wingetId}' in the machine scope, so the current install was left in place (the take-over never removes what it may not be able to reinstall).";
                 _logger.LogWarning("{AppId}: {Message}", app.AppId, message);
-                return InstallResult.Fail(message, WingetOutputParser.ExitNoApplicableInstaller);
+                return InstallResult.Fail(message, none ? WingetOutputParser.ExitNoApplicableInstaller : -1);
             }
             systemInstallerType = plan.InstallerType;
             if (systemInstallerType is not null)
@@ -1883,13 +1886,15 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
     /// <summary>
     /// What the take-over as LocalSystem does, from <c>winget show --scope machine</c> for the package. Pure, so the rule is
     /// testable. No answer (not started, timed out) or any other failure: go ahead as before, with no installer type.
-    /// "No applicable installer": stop before anything is uninstalled - the install step would find nothing either. An
-    /// MSIX installer: go ahead with <c>--installer-type msix</c>.
+    /// "No applicable installer": stop before anything is uninstalled - the install step would find nothing either. The same
+    /// for an answer with exit 0 that names no installer (<see cref="NamesInstaller"/>): that is how the same message looks
+    /// in another language. An MSIX installer: go ahead with <c>--installer-type msix</c>.
     /// </summary>
     internal static (bool Proceed, string? InstallerType) PlanSystemTakeOver(bool answered, int exitCode, string? showOutput)
     {
         if (!answered) return (true, null);
         if (IsNoApplicableInstaller(exitCode, showOutput)) return (false, null);
+        if (exitCode == 0 && !NamesInstaller(showOutput)) return (false, null);
         return exitCode == 0 && IsMsixInstallerType(ParseInstallerType(showOutput)) ? (true, "msix") : (true, null);
     }
 
@@ -2001,7 +2006,7 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
             var show = await RunShowAsync(winget, wingetId, sourceName, context, filter, ct).ConfigureAwait(false);
             if (show.Started && !show.TimedOut)
             {
-                var portable = show.ExitCode == 0 && IsPortable(ParseInstallerType(show.CombinedOutput));
+                var portable = show.ExitCode == 0 && (IsPortable(ParseInstallerType(show.CombinedOutput)) || HasUnreadableInstallerType(show.CombinedOutput));
                 if (portable || IsNoApplicableInstaller(show.ExitCode, show.CombinedOutput))
                 {
                     var message = $"{prefix} '{wingetId}' cannot be installed over it: {MachineOnlyMessage(wingetId, portable)}";
@@ -2039,6 +2044,13 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
         }
 
         var result = InterpretWingetExitCode(run.ExitCode, run);
+        if (run.ExitCode == WingetOutputParser.ExitRebootRequiredForInstall)
+        {
+            // winget says that nothing was installed; whatever the registry shows is not this run's doing.
+            var message = $"{prefix} {result.Message}";
+            _logger.LogError("{AppId}: {Message}", app.AppId, message);
+            return InstallResult.Fail(message, run.ExitCode);
+        }
         var after = ReadInstalledAfterFromRegistry(app, context);
         var registryVersion = string.IsNullOrWhiteSpace(after?.DisplayVersion) ? null : after!.DisplayVersion!.Trim();
 
@@ -2104,7 +2116,8 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
     /// <summary>
     /// The installer type <c>winget show</c> reports for the installer it selected ("Installer Type: portable (zip)",
     /// "Installer Type: msix"), or null when the output has no such line. Pure, so the parsing is testable. Only the
-    /// line that starts with "Installer Type:" counts, not "Nested Installer Type:".
+    /// line that starts with "Installer Type:" counts, not "Nested Installer Type:". When winget speaks another language and
+    /// has no such line, the type is read by its value (<see cref="ParseLocalizedInstallerType"/>).
     /// </summary>
     internal static string? ParseInstallerType(string? showOutput)
     {
@@ -2117,7 +2130,7 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
             var value = line[label.Length..].Trim();
             return value.Length == 0 ? null : value;
         }
-        return null;
+        return ParseLocalizedInstallerType(showOutput);
     }
 
     /// <summary>
@@ -2175,6 +2188,13 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
             {
                 _logger.LogInformation("{AppId}: winget's user-scope installer for '{WingetId}' is portable ('{Type}') and would install a second copy instead of updating this one; skipping '{Filter}' and trying '{Next}'.",
                     app.AppId, wingetId, installerType, UserContextInstallFilter(0).Trim(), UserContextInstallFilter(1).Trim());
+                firstAttempt = 1;
+            }
+            else if (shown && HasUnreadableInstallerType(show.CombinedOutput))
+            {
+                // It could be portable, or a classic installer next to an MSIX copy: only the attempt that names its type runs.
+                _logger.LogInformation("{AppId}: the type of winget's user-scope installer for '{WingetId}' could not be read; skipping '{Filter}' and trying '{Next}'.",
+                    app.AppId, wingetId, UserContextInstallFilter(0).Trim(), UserContextInstallFilter(1).Trim());
                 firstAttempt = 1;
             }
             else if (installerType is not null && !IsMsixInstallerType(installerType) && installedAsMsix is not null && await installedAsMsix.Value.ConfigureAwait(false))
@@ -2299,7 +2319,7 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
     /// Asks <c>winget show</c> whether the package has a per-user or an MSIX installer, with the same two filters the
     /// install step uses. Available when either answers with a manifest that is not a portable package; None when both
     /// say "no applicable installer" or name a portable package (which the install step never runs, see
-    /// <see cref="RunInstallStepAsync"/>); Unknown otherwise (winget failed for another reason), in which case the
+    /// <see cref="RunInstallStepAsync"/>); Unknown otherwise (winget failed for another reason, or named no installer), in which case the
     /// take-over does not uninstall either. With <paramref name="installedAsMsix"/> only an MSIX installer counts.
     /// </summary>
     private async Task<InstallerAvailability> CheckPerUserInstallerAsync(AppPolicy app, string winget, string wingetId, string sourceName,
@@ -2330,6 +2350,14 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
                 _logger.LogInformation("{AppId}: winget's installer for '{WingetId}' matching '{Filter}' is '{Type}', but the installed copy is an MSIX package; it would install a second copy, so it does not count.",
                     app.AppId, wingetId, filter.Trim(), type);
                 none++;
+                continue;
+            }
+            // Exit 0 alone proves nothing (see NamesInstaller). The user-scope filter also needs a readable type, since a
+            // portable package must not count; behind the MSIX filter the filter itself is the type.
+            if (run.ExitCode == 0 && (attempt == 0 ? ParseInstallerType(run.CombinedOutput) is null : !NamesInstaller(run.CombinedOutput)))
+            {
+                _logger.LogWarning("{AppId}: 'winget show' for '{WingetId}' ({Filter}) did not name an installer the agent can judge: {Tail}", app.AppId, wingetId,
+                    filter.Trim(), run.LastLines(2));
                 continue;
             }
             if (run.ExitCode == 0)
@@ -3039,12 +3067,16 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
                 $"Another installation was in progress, so Windows Installer refused this one (exit 0x{exitCode:X8}, MSI 1618)." +
                 (string.IsNullOrWhiteSpace(detail) ? string.Empty : $" Output: {detail}"),
                 exitCode);
+        // Nothing was installed: a failure of its own, before the output is searched for other reasons.
+        if (exitCode == WingetOutputParser.ExitRebootRequiredForInstall)
+            return InstallResult.Fail(
+                $"The installer needs a restart of the PC before it can install, so the installation failed. Restart the PC, then try again (winget exit 0x{exitCode:X8})", exitCode);
         var success = exitCode is 0 or WingetOutputParser.ExitNoApplicableUpgrade or WingetOutputParser.ExitRebootRequiredToFinish
-            or WingetOutputParser.ExitRebootRequiredForInstall or WingetOutputParser.ExitRebootInitiated or InstallerRunner.ExitRebootRequired or InstallerRunner.ExitRebootInitiated;
+            or WingetOutputParser.ExitRebootInitiated or InstallerRunner.ExitRebootRequired or InstallerRunner.ExitRebootInitiated;
         // The download server could not be reached: nothing about the update, so the service holds it for a while.
         if (!success && InstallFailureClassifier.NetworkErrorCode(exitCode, run?.CombinedOutput) is { } network)
             return InstallResult.Fail(
-                $"The network was unavailable, so the installer could not be downloaded ({InstallFailureClassifier.DescribeNetworkError(network)}; winget exit 0x{exitCode:X8})." +
+                $"The network was unavailable, so {(network == InstallFailureClassifier.ExitInstallerNoNetwork ? "the installer stopped" : "the installer could not be downloaded")} ({InstallFailureClassifier.DescribeNetworkError(network)}; winget exit 0x{exitCode:X8})." +
                 (string.IsNullOrWhiteSpace(detail) ? string.Empty : $" Output: {detail}"),
                 exitCode) with { NetworkUnavailable = true };
         // The installed version's uninstaller, which winget runs first for packages that replace the previous version, failed.
@@ -3058,7 +3090,7 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
         {
             0 => InstallResult.Ok("Installed successfully."),
             WingetOutputParser.ExitNoApplicableUpgrade => InstallResult.Ok("already up to date", exitCode),
-            WingetOutputParser.ExitRebootRequiredToFinish or WingetOutputParser.ExitRebootRequiredForInstall or WingetOutputParser.ExitRebootInitiated
+            WingetOutputParser.ExitRebootRequiredToFinish or WingetOutputParser.ExitRebootInitiated
                 => InstallResult.Ok("Installed successfully; a restart is required to complete the update.", exitCode, reboot: true),
             InstallerRunner.ExitRebootRequired => InstallResult.Ok("Installed successfully; a restart is required to complete the update.", exitCode, reboot: true),
             InstallerRunner.ExitRebootInitiated => InstallResult.Ok("Installed successfully; a restart has been initiated.", exitCode, reboot: true),

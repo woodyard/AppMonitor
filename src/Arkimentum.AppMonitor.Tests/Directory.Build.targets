@@ -1,0 +1,15 @@
+<Project>
+
+  <!-- More WPF-free rules of the tray and the console, compiled into the tests like the linked files in the project. -->
+  <ItemGroup>
+    <Compile Include="..\Arkimentum.AppMonitor.Admin\Services\SignInTimeLimit.cs" Link="Admin\SignInTimeLimit.cs" />
+    <Compile Include="..\Arkimentum.AppMonitor.Admin\ViewModels\LatestRequest.cs" Link="Admin\LatestRequest.cs" />
+    <Compile Include="..\Arkimentum.AppMonitor.Admin\ViewModels\UnknownSettings.cs" Link="Admin\UnknownSettings.cs" />
+    <Compile Include="..\Arkimentum.AppMonitor.Tray\Infrastructure\BoundedStop.cs" Link="Tray\BoundedStop.cs" />
+    <Compile Include="..\Arkimentum.AppMonitor.Tray\Infrastructure\RunningWork.cs" Link="Tray\RunningWork.cs" />
+    <Compile Include="..\Arkimentum.AppMonitor.Tray\Infrastructure\UiTeardown.cs" Link="Tray\UiTeardown.cs" />
+    <Compile Include="..\Arkimentum.AppMonitor.Tray\Services\PendingToastAnswers.cs" Link="Tray\PendingToastAnswers.cs" />
+    <Compile Include="..\Arkimentum.AppMonitor.Tray\Services\UserProviderOptions.cs" Link="Tray\UserProviderOptions.cs" />
+  </ItemGroup>
+
+</Project>

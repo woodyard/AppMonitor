@@ -306,43 +306,33 @@ public sealed class AdminService(
         if (problems.Count > 0)
             return ApiOutcome<OrganizationConfigResponse>.Invalid(string.Join(" ", problems.Take(20)));
 
-        var config = await db.OrganizationConfigs.FirstOrDefaultAsync(c => c.OrganizationId == organizationId, ct);
-        var currentVersion = config?.ConfigVersion ?? ConfigVersioning.Initial;
-
         // Optimistic concurrency: If-Match wins over the body's baseConfigVersion; both are optional.
         var expected = ConfigVersioning.Unquote(ifMatch) ?? ConfigVersioning.Unquote(request.BaseConfigVersion);
-        if (expected is not null && expected != "*" && !string.Equals(expected, currentVersion, StringComparison.Ordinal))
-            return ApiOutcome<OrganizationConfigResponse>.Conflict(
-                $"The configuration has changed since {expected}; it is now {currentVersion}. Reload and re-apply your edit.");
+        if (expected == "*") expected = null;
 
         var now = _time.GetUtcNow();
         settings.ExportedUtc = now;
         settings.ExportedBy = principal.UserPrincipalName;
         var json = settings.ToCompactJson();
-        var version = ConfigVersioning.Next(currentVersion, json);
 
-        if (config is null)
+        string version;
+        for (var attempt = 1; ; attempt++)
         {
-            config = new OrganizationConfig { OrganizationId = organizationId };
-            db.OrganizationConfigs.Add(config);
+            var currentVersion = await db.OrganizationConfigs.AsNoTracking()
+                .Where(c => c.OrganizationId == organizationId).Select(c => c.ConfigVersion).FirstOrDefaultAsync(ct);
+            var shown = currentVersion ?? ConfigVersioning.Initial;
+            if (expected is not null && !string.Equals(expected, shown, StringComparison.Ordinal))
+                return ApiOutcome<OrganizationConfigResponse>.Conflict(
+                    $"The configuration has changed since {expected}; it is now {shown}. Reload and re-apply your edit.");
+
+            version = ConfigVersioning.Next(shown, json);
+            if (await TryStoreConfigAsync(principal, organizationId, currentVersion, version, json, now, Truncate(request.Comment, 1000), ct)) break;
+
+            // Somebody else published between the check above and the write. The next round answers a caller that named the
+            // version it edited with the 409; a caller that did not asked for "whatever is there now", so it is tried again.
+            if (attempt == 5)
+                return ApiOutcome<OrganizationConfigResponse>.Conflict("The configuration is being changed by somebody else. Reload and re-apply your edit.");
         }
-        config.ConfigVersion = version;
-        config.SettingsJson = json;
-        config.UpdatedUtc = now;
-        config.UpdatedBy = principal.UserPrincipalName;
-
-        db.OrganizationConfigHistory.Add(new OrganizationConfigHistory
-        {
-            OrganizationId = organizationId,
-            ConfigVersion = version,
-            SettingsJson = json,
-            UpdatedUtc = now,
-            UpdatedBy = principal.UserPrincipalName,
-            Comment = Truncate(request.Comment, 1000),
-        });
-
-        Audit(organizationId, principal, "config.updated", "OrganizationConfig", organizationId.ToString(), version);
-        await db.SaveChangesAsync(ct);
         logger.LogInformation("Organization {OrganizationId} configuration is now {ConfigVersion}", organizationId, version);
 
         return ApiOutcome<OrganizationConfigResponse>.Ok(new OrganizationConfigResponse
@@ -353,6 +343,69 @@ public sealed class AdminService(
             UpdatedBy = principal.UserPrincipalName,
             Settings = settings,
         }, version);
+    }
+
+    /// <summary>
+    /// Writes a new configuration version together with its history and audit rows, but only over
+    /// <paramref name="currentVersion"/> (null = the organization has no configuration row yet). False when another version
+    /// is there by now; nothing is written then. The version is part of the UPDATE's condition rather than an EF
+    /// concurrency token, so the model and the migrations stay as they are.
+    /// </summary>
+    internal async Task<bool> TryStoreConfigAsync(AdminPrincipal principal, Guid organizationId, string? currentVersion, string version,
+        string json, DateTimeOffset now, string? comment, CancellationToken ct)
+    {
+        var user = principal.UserPrincipalName;
+        try
+        {
+            return await db.Database.CreateExecutionStrategy().ExecuteAsync(async token =>
+            {
+                db.ChangeTracker.Clear();
+                await using var transaction = await db.Database.BeginTransactionAsync(token);
+                if (currentVersion is null)
+                {
+                    db.OrganizationConfigs.Add(new OrganizationConfig
+                    {
+                        OrganizationId = organizationId,
+                        ConfigVersion = version,
+                        SettingsJson = json,
+                        UpdatedUtc = now,
+                        UpdatedBy = user,
+                    });
+                }
+                else if (await db.OrganizationConfigs
+                    .Where(c => c.OrganizationId == organizationId && c.ConfigVersion == currentVersion)
+                    .ExecuteUpdateAsync(s => s
+                        .SetProperty(c => c.ConfigVersion, version)
+                        .SetProperty(c => c.SettingsJson, json)
+                        .SetProperty(c => c.UpdatedUtc, now)
+                        .SetProperty(c => c.UpdatedBy, user), token) == 0)
+                {
+                    // Or a retry after a commit whose answer was lost: then the history already holds exactly this version.
+                    return await db.OrganizationConfigHistory.AnyAsync(h => h.OrganizationId == organizationId && h.ConfigVersion == version, token);
+                }
+
+                db.OrganizationConfigHistory.Add(new OrganizationConfigHistory
+                {
+                    OrganizationId = organizationId,
+                    ConfigVersion = version,
+                    SettingsJson = json,
+                    UpdatedUtc = now,
+                    UpdatedBy = user,
+                    Comment = comment,
+                });
+                Audit(organizationId, principal, "config.updated", "OrganizationConfig", organizationId.ToString(), version);
+                await db.SaveChangesAsync(token);
+                await transaction.CommitAsync(token);
+                return true;
+            }, ct);
+        }
+        catch (DbUpdateException) when (currentVersion is null)
+        {
+            // Two first saves at the same time: the second insert hits the primary key.
+            db.ChangeTracker.Clear();
+            if (await db.OrganizationConfigs.AnyAsync(c => c.OrganizationId == organizationId, ct)) return false;
+            throw;
+        }
     }
 
     public async Task<ApiOutcome<PagedResult<ConfigHistoryEntry>>> ConfigHistoryAsync(

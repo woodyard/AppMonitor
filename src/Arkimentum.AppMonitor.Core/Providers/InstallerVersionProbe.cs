@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text.RegularExpressions;
+using Arkimentum.AppMonitor.Networking;
 using Arkimentum.AppMonitor.Versioning;
 
 namespace Arkimentum.AppMonitor.Providers;
@@ -35,6 +36,15 @@ public static partial class InstallerVersionProbe
 
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(60);
 
+    /// <summary>How long the server may stay silent within an answer. Shorter than for a download: the probe reads a few MB at most.</summary>
+    private static readonly TimeSpan IdleTimeout = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// The most one probe may take, both requests together. An install turn waits for it, and what it finds out is not
+    /// worth more than that: without an answer the install goes ahead.
+    /// </summary>
+    private static readonly TimeSpan Deadline = TimeSpan.FromMinutes(2);
+
     /// <summary>
     /// Reads bytes [0, count) of a URL: a ranged GET, or the first <c>count</c> bytes of a full answer from a server that
     /// ignores the range. Null when the server does not answer with content. May throw; the caller catches.
@@ -44,17 +54,20 @@ public static partial class InstallerVersionProbe
     /// <summary>
     /// The installer's product version (<see cref="FileVersionInfo.ProductVersion"/>, else the file version), reduced to
     /// its leading numeric version ("1.141.2"), or null when the URL is no exe, the file has no version resource within
-    /// <see cref="MaxBytes"/>, or anything fails. Never throws, except for cancellation by <paramref name="ct"/>.
+    /// <see cref="MaxBytes"/>, anything fails, or it takes longer than <paramref name="deadline"/> (default
+    /// <see cref="Deadline"/>). Never throws, except for cancellation by <paramref name="ct"/>.
     /// </summary>
-    public static async Task<string?> ReadVersionAsync(string installerUrl, string tempDirectory, RangeReader read, CancellationToken ct)
+    public static async Task<string?> ReadVersionAsync(string installerUrl, string tempDirectory, RangeReader read, CancellationToken ct, TimeSpan? deadline = null)
     {
         if (!IsExeUrl(installerUrl, out var uri)) return null;
         string? file = null;
+        using var limited = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limited.CancelAfter(deadline ?? Deadline);
         try
         {
-            var head = await read(uri, HeaderBytes, ct).ConfigureAwait(false);
+            var head = await read(uri, HeaderBytes, limited.Token).ConfigureAwait(false);
             if (head is null || ImageEnd(head) is not { } end || end > MaxBytes) return null;
-            var bytes = end <= head.Length ? head : await read(uri, end, ct).ConfigureAwait(false);
+            var bytes = end <= head.Length ? head : await read(uri, end, limited.Token).ConfigureAwait(false);
             if (bytes is null || bytes.Length < end) return null;
 
             Directory.CreateDirectory(tempDirectory);
@@ -145,14 +158,15 @@ public static partial class InstallerVersionProbe
     /// <summary>
     /// The built-in <see cref="RangeReader"/>: a ranged GET through <paramref name="proxyUrl"/> when one is configured,
     /// else the system proxy; redirects followed (GitHub, CDNs). At most <c>count</c> bytes are read even when the
-    /// server ignores the range and sends the whole file.
+    /// server ignores the range and sends the whole file. A server that goes silent within its answer for
+    /// <paramref name="idleTimeout"/> (default <see cref="IdleTimeout"/>) is a <see cref="TimeoutException"/>.
     /// </summary>
-    public static RangeReader CreateReader(string? proxyUrl) => async (url, count, ct) =>
+    public static RangeReader CreateReader(string? proxyUrl, TimeSpan? idleTimeout = null) => async (url, count, ct) =>
     {
         var handler = new SocketsHttpHandler { AllowAutoRedirect = true, MaxAutomaticRedirections = 10, ConnectTimeout = Timeout, UseCookies = false };
-        if (!string.IsNullOrWhiteSpace(proxyUrl))
+        if (ProxyAddress.Create(proxyUrl, useDefaultCredentials: true) is { } proxy)
         {
-            handler.Proxy = new WebProxy(proxyUrl) { UseDefaultCredentials = true };
+            handler.Proxy = proxy;
             handler.UseProxy = true;
         }
         using var http = new HttpClient(handler, disposeHandler: true) { Timeout = Timeout };
@@ -167,7 +181,7 @@ public static partial class InstallerVersionProbe
         var filled = 0;
         while (filled < count)
         {
-            var n = await stream.ReadAsync(buffer.AsMemory(filled, (int)Math.Min(count - filled, 1 << 20)), ct).ConfigureAwait(false);
+            var n = await BodyReader.ReadAsync(stream, buffer.AsMemory(filled, (int)Math.Min(count - filled, 1 << 20)), idleTimeout ?? IdleTimeout, ct).ConfigureAwait(false);
             if (n == 0) break;
             filled += n;
         }

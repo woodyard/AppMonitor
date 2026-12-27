@@ -1,4 +1,5 @@
 using System.Text;
+using Arkimentum.AppMonitor.Install;
 using Arkimentum.AppMonitor.Models;
 
 namespace Arkimentum.AppMonitor.Admin.Infrastructure;
@@ -96,7 +97,7 @@ public static class ProvisioningSnippets
 
     private static string PsRegistryPath() => "HKLM:\\" + AgentSettings.RegistryRoot;
 
-    private static string PsEscape(string value) => value.Replace("'", "''");
+    private static string PsEscape(string value) => PowerShellLiteral.EscapeSingleQuoted(value);
 
     private static string RegEscape(string value) => value.Replace("\\", "\\\\").Replace("\"", "\\\"");
 

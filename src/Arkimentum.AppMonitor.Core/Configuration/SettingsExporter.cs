@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using Arkimentum.AppMonitor.Install;
 using Arkimentum.AppMonitor.Models;
 
 namespace Arkimentum.AppMonitor.Configuration;
@@ -41,6 +42,13 @@ public static class SettingsExporter
         SettingsExportFormat.PowerShell => ".ps1",
         _ => ".txt",
     };
+
+    /// <summary>
+    /// The encoding an export is saved in. A script needs the byte order mark: without it Windows PowerShell 5.1 reads the file in
+    /// the machine's ANSI code page, where bytes of an ordinary letter (U+0412, a Cyrillic letter, is D0 92) are a
+    /// typographic quote and end the string they stand in.
+    /// </summary>
+    public static Encoding FileEncoding(SettingsExportFormat format) => new UTF8Encoding(encoderShouldEmitUTF8Identifier: format == SettingsExportFormat.PowerShell);
 
     // ------------------------------------------------------------------------------------------------------ .reg
 
@@ -136,7 +144,7 @@ public static class SettingsExporter
         var sb = new StringBuilder();
         sb.AppendLine("<#");
         sb.AppendLine($"  {AgentSettings.ProductName} settings deployment script");
-        if (!string.IsNullOrWhiteSpace(options.Description ?? doc.Description)) sb.AppendLine($"  {options.Description ?? doc.Description}");
+        if ((options.Description ?? doc.Description) is { } description && !string.IsNullOrWhiteSpace(description)) sb.AppendLine($"  {PowerShellLiteral.Comment(description)}");
         sb.AppendLine($"  Exported {DateTimeOffset.Now:yyyy-MM-dd HH:mm} from {Environment.MachineName}.");
         sb.AppendLine();
         sb.AppendLine("  Run as SYSTEM or an administrator (Intune platform script, Win32 app install command, GPO startup script, RMM).");
@@ -167,7 +175,7 @@ public static class SettingsExporter
         sb.AppendLine("}");
         sb.AppendLine();
         sb.AppendLine("$apps = @(");
-        sb.AppendLine(string.Join(",\r\n", doc.Apps.Keys.Select(a => $"    '{PsEscape(a)}'")));
+        sb.AppendLine(string.Join(",\r\n", doc.Apps.Keys.Select(a => $"    {PowerShellLiteral.Quote(a)}")));
         sb.AppendLine(")");
         sb.AppendLine();
         sb.AppendLine("Write-Host \"Writing Arkimentum AppMonitor settings to $RegistryPath\"");
@@ -192,9 +200,9 @@ public static class SettingsExporter
         sb.AppendLine("}");
         foreach (var (appId, values) in doc.Apps)
         {
-            var key = $"\"$RegistryPath\\Apps\\{PsEscapeDq(appId)}\"";
+            var key = $"\"$RegistryPath\\Apps\\{PowerShellLiteral.EscapeDoubleQuoted(appId)}\"";
             sb.AppendLine();
-            sb.AppendLine($"# {appId}");
+            sb.AppendLine($"# {PowerShellLiteral.Comment(appId)}");
             sb.AppendLine($"if (-not (Test-Path -LiteralPath {key})) {{ New-Item -Path {key} -Force | Out-Null }}");
             foreach (var def in SettingsSchema.App)
             {
@@ -213,13 +221,10 @@ public static class SettingsExporter
         {
             SettingKind.Bool => ((value.AsBool() is true ? "1" : "0"), "DWord"),
             SettingKind.Int => ((value.AsInt() ?? 0).ToString(CultureInfo.InvariantCulture), "DWord"),
-            SettingKind.StringList => ("@(" + string.Join(", ", value.AsStringList().Select(s => $"'{PsEscape(s)}'")) + ")", "MultiString"),
-            SettingKind.Path => ($"'{PsEscape(value.AsString() ?? "")}'", "ExpandString"),
-            _ => ($"'{PsEscape(value.AsString() ?? "")}'", "String"),
+            SettingKind.StringList => ("@(" + string.Join(", ", value.AsStringList().Select(PowerShellLiteral.Quote)) + ")", "MultiString"),
+            SettingKind.Path => (PowerShellLiteral.Quote(value.AsString() ?? ""), "ExpandString"),
+            _ => (PowerShellLiteral.Quote(value.AsString() ?? ""), "String"),
         };
         return $"Set-Value {key} '{def.Name}' {literal} {kind}";
     }
-
-    private static string PsEscape(string s) => s.Replace("'", "''");
-    private static string PsEscapeDq(string s) => s.Replace("`", "``").Replace("\"", "`\"").Replace("$", "`$");
 }

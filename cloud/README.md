@@ -122,19 +122,24 @@ leave the machine that owns them.
 time, and the request is rejected if the device is soft-deleted or its organization is inactive. Every subsequent
 query is scoped by the `OrganizationId` that came out of that lookup - never by anything in the request body.
 
-Enrollment matches on `(OrganizationId, MachineGuid)`, so a re-imaged machine re-attaches to its own history
-instead of becoming a duplicate. Every enrollment issues a **new** device key and invalidates the old one, which
+Enrollment matches on `(OrganizationId, MachineGuid)`, so a re-imaged machine re-attaches to its own record
+instead of becoming a duplicate (after a deletion: the same device id, but an empty history, see §12). Every enrollment issues a **new** device key and invalidates the old one, which
 is also how key rotation works: re-enrol. The match rests on the enrollment key and the `MachineGuid` alone, so
 whoever knows both can re-attach as that device; the audit log records every `device.reenrolled` and says whether
 the device was still active when its key was replaced.
 
-`POST /device/enroll` is rate-limited in memory: per source address before anything is looked up (default 100 per
-10 minutes, enough for a site whose devices share one public address), and per organization once the enrollment key
+`POST /device/enroll` is rate-limited in memory: per source address before the body is read (default 100 per
+10 minutes, enough for a site whose devices share one public address; malformed and oversized requests count too), and per organization once the enrollment key
 has been verified (default 200 per 10 minutes), so failed attempts do not use up an organization's budget. The source
 address is the last public one in `X-Forwarded-For` - the one the platform appends - not what a client may have put
-in front of it. The limiter is per worker instance - it is a brute-force brake, not a
+in front of it. To see what the platform delivers, read the `from ...` part of the `device.enrolled` audit entries: it
+should be the sites' public addresses. The limiter is per worker instance - it is a brute-force brake, not a
 quota. Guessing a key is a 2^256 problem; the limiter exists so that a leaked *organization id* cannot be used to
 hammer the endpoint cheaply.
+
+Request bodies are read up to a limit and refused with `413 payload_too_large` beyond it, counted while reading:
+8 KB for an enrollment, 16 MB for a report (a usual one is ~30 KB), 4 MB for an admin request. The constants are in
+`Functions/HttpHelpers.cs`.
 
 ### Administrator authentication
 
@@ -171,7 +176,7 @@ covers the cross-tenant cases directly.
 | **Device key leaks** (a stolen disk) | The key is DPAPI-protected per machine by the agent. It is scoped to one device: it reads configuration and posts reports for that device only. Deleting the device in the console ends the key at once. | Whoever has the key can post false inventory for that one device. A deleted device enrolls again by itself while its enrollment key is valid: rotate that key too to keep the machine out. |
 | **Cross-tenant access** | `tid` -> `Organizations.EntraTenantId`, checked on every call; `GlobalAdmin` gated on the operator tenant. | A customer administrator who is deliberately given the role by Arkimentum. |
 | **Config poisoning** | The configuration drives installs that run as SYSTEM, so writes require the `AppMonitor.Admin` role and are validated against `SettingsSchema` before being stored. Every write is versioned and kept in `OrganizationConfigHistory` with who/when/comment. | A compromised customer administrator account. Enable Conditional Access / PIM on the role assignment. |
-| **Report flooding** | Reports are capped (5000 apps, 2000 updates, 1000 events, 200 acknowledgements) and per-device events are pruned to the newest 500. | A device can still post often; the Flex Consumption plan absorbs it and Application Insights shows it. |
+| **Report flooding** | Reports are capped (16 MB, 5000 apps, 2000 updates, 1000 events, 200 acknowledgements) and per-device events are pruned to the newest 500. | A device can still post often; the Flex Consumption plan absorbs it and Application Insights shows it. |
 | **SQL injection** | EF Core parameterises everything; there is no raw SQL in the API. | - |
 | **Secret sprawl** | No connection strings, no storage keys, no client secrets anywhere - managed identity throughout. | The `sqlAdminObjectId` principal owns the database; make it a PIM-eligible group. |
 
@@ -210,10 +215,10 @@ EF Core with the SQL Server provider; the migration is in `api/Arkimentum.AppMon
 | `Organizations` | `Id` | `EntraTenantId` unique (filtered on `IS NOT NULL`), `EnrollmentKeyHash` |
 | `OrganizationConfigs` | `OrganizationId` | current `ConfigVersion` + `SettingsJson` |
 | `OrganizationConfigHistory` | `Id` | one row per save: version, json, who, when, comment |
-| `Devices` | `Id` | unique `(OrganizationId, MachineGuid)`; indexes on `(OrganizationId, IsDeleted, DeviceName)` and `(OrganizationId, LastSeenUtc)` |
+| `Devices` | `Id` | a deleted device keeps its row, blanked (§12); unique `(OrganizationId, MachineGuid)`; indexes on `(OrganizationId, IsDeleted, DeviceName)` and `(OrganizationId, LastSeenUtc)` |
 | `DeviceApps` | `Id` | latest snapshot, replaced per report; indexes on `DeviceId`, `(OrganizationId, WingetId)`, `(OrganizationId, DisplayName)` |
 | `DeviceUpdates` | `Id` | latest snapshot, replaced per report |
-| `DeviceEvents` | `Id` | append-only; indexes on `(OrganizationId, OccurredUtc)` and `(DeviceId, OccurredUtc)` |
+| `DeviceEvents` | `Id` | appended per report, pruned to the newest 500 per device (`MaxEventsPerDevice`); indexes on `(OrganizationId, OccurredUtc)` and `(DeviceId, OccurredUtc)` |
 | `DeviceCommands` | `Id` | `DeliveredUtc` + `AcknowledgedUtc`; index on `(DeviceId, AcknowledgedUtc)` |
 | `ReleaseManifests` | `Channel` | the agent-release mirror |
 | `AuditLog` | `Id` | every mutating admin call; index on `(OrganizationId, Utc)` |
@@ -479,7 +484,8 @@ available it writes `artifacts/cloud/{env}/grant-managed-identity.sql` and tells
 9. `dotnet publish` -> zip -> `az functionapp deployment source config-zip` (falling back to `az functionapp deploy`).
 10. Publishes the web console to `artifacts/cloud/{env}/web`, writes `wwwroot/appsettings.json` with the
     `ApiBaseUrl`, reads the deployment token with `az staticwebapp secrets list` and uploads the folder with
-    `npx --yes @azure/static-web-apps-cli deploy ... --env production`. The token is never printed. Without
+    `npx --yes @azure/static-web-apps-cli@2.1.0 deploy ... --env production` (an exact version, `$SwaCliVersion` in the
+    script). The token travels in the `SWA_CLI_DEPLOYMENT_TOKEN` environment variable and is never printed. Without
     `npx` on PATH (or without a token) the script warns and prints the exact manual command instead. Skipped by
     `-SkipPublish` or `-SkipWebPublish`.
 11. Creates the first organization through the admin API and prints `CloudServerUrl`, `CloudOrganizationId`,
@@ -521,7 +527,7 @@ Function App's identity deliberately has no DDL rights.
 | Function App | `appmon-{env}-func-{suffix}` | Flex Consumption FC1 (Linux), dotnet-isolated 10.0, system-assigned identity, HTTPS only, TLS 1.2, CORS = the Static Web App origin + `additionalCorsOrigins` |
 | Plan | `appmon-{env}-plan` | FC1, or Y1 with `-UseFlexConsumption:$false` |
 | Static Web App | `appmon-{env}-web-{suffix}` | Free SKU, **`staticWebAppLocation`** (default westeurope - the Free SKU has only five regions), no repository link, staging environments disabled, `allowConfigFileUpdates`. Skipped entirely with `deployWebAdmin: false` |
-| Storage | `appmon{env}st{suffix}` | `reports` + `function-releases` containers, shared keys disabled, no public blob access |
+| Storage | `appmon{env}st{suffix}` | `reports` + `function-releases` containers, shared keys disabled, no public blob access; blob soft delete 7 days; a lifecycle rule deletes reports after **`reportRetentionDays`** (default 90) |
 | Azure SQL | `appmon-{env}-sql-{suffix}` / `appmon-{env}-db` | **`sqlSkuName`** (default Basic: 5 DTU, 2 GB; S0-S2 for headroom; GP_S_Gen5 serverless still available), Entra-only auth |
 | App Insights | `appmon-{env}-ai` | workspace-based |
 | Log Analytics | `appmon-{env}-law` | 30 days (dev) / 90 days (prod) |
@@ -591,9 +597,15 @@ $env:DOTNET_ROOT = "$env:LOCALAPPDATA\Microsoft\dotnet"; $env:PATH = "$env:DOTNE
 dotnet publish cloud\web\Arkimentum.AppMonitor.Web\Arkimentum.AppMonitor.Web.csproj -c Release -o out
 '{ "ApiBaseUrl": "https://appmon-prod-func-ab12cd.azurewebsites.net" }' | Set-Content out\wwwroot\appsettings.json -Encoding UTF8
 
-$token = az staticwebapp secrets list -n appmon-prod-web-ab12cd -g appmon-prod-rg --query properties.apiKey -o tsv
-npx --yes @azure/static-web-apps-cli deploy out\wwwroot --deployment-token $token --env production
+$env:SWA_CLI_DEPLOYMENT_TOKEN = az staticwebapp secrets list -n appmon-prod-web-ab12cd -g appmon-prod-rg --query properties.apiKey -o tsv
+npx --yes "@azure/static-web-apps-cli@2.1.0" deploy out\wwwroot --env production
+Remove-Item Env:SWA_CLI_DEPLOYMENT_TOKEN
 ```
+
+The version is pinned because `npx` would otherwise run whatever was published last, with the token at hand. The pin
+does not reach the CLI's own dependencies or the upload program it downloads from Microsoft when it runs. The GitHub
+workflow is in the same position: its actions are pinned to commits, but `Azure/static-web-apps-deploy` runs inside
+Microsoft's `staticappsclient:stable` image, which moves.
 
 The deployment token is a **write credential for the site**. Do not echo it, do not commit it; regenerate it
 with `az staticwebapp secrets reset-api-key -n <name> -g <rg>` if it leaks.
@@ -761,7 +773,7 @@ minutes across all organizations; "medium" is ~5 000.
 | --- | --- | --- | --- |
 | Function App (Flex Consumption) | 0 - 3 | 15 - 30 | ~1.5 M requests/month at 5 000 devices; the free grant covers most of the small case |
 | Azure SQL (Basic, 5 DTU / Standard S0, 10 DTU) | ~5 | ~15 (S0) | Flat price, no cold start. Basic holds 2 GB; 500 devices use well under 1 GB. Move to S0/S1 when the admin console gets slow or the data outgrows 2 GB (online change, a few seconds of disconnect) |
-| Blob Storage (raw report archive) | 1 - 2 | 8 - 15 | ~30 KB per report -> ~1 GB/month at 500 devices, ~10 GB at 5 000. Add a lifecycle rule to cool/archive after 30 days |
+| Blob Storage (raw report archive) | 1 - 2 | 8 - 15 | ~30 KB per report -> ~1 GB/month at 500 devices, ~10 GB at 5 000; 90 days are kept (`reportRetentionDays`) |
 | Application Insights + Log Analytics | 2 - 5 | 10 - 25 | ~2.30/GB ingested after the 5 GB free grant; sampling is on in `host.json` |
 | Static Web App (web admin console) | **0** | **0** | Free SKU: 100 GB bandwidth/month, free managed TLS and custom domains, no per-request charge. The console is a few MB of static files loaded once and cached |
 | **Total** | **~8 - 15** | **~50 - 85** | |
@@ -773,8 +785,8 @@ Levers, in order of effect:
    it bills its 0.5 vCore floor around the clock: ~200 EUR/month measured on the first production deployment
    (3 devices, 30 MB of data, CPU peak 1 %). Basic does the same job for ~5 EUR.
 2. **Polling interval.** `CloudSyncIntervalMinutes` drives the Function App and log volume.
-3. **Report archive retention.** The archive is for forensics, not for queries - a lifecycle rule to Cool at 30
-   days and Archive at 90 cuts storage by ~80 %.
+3. **Report archive retention.** The archive is for forensics, not for queries - lower `reportRetentionDays`
+   (`-ReportRetentionDays`) if you do not need three months of it.
 4. **Log Analytics retention.** 30 days is plenty for an API this size.
 
 Not included: the Entra ID app registrations (free), egress (negligible), and the optional release mirror in Blob
@@ -843,8 +855,9 @@ Two smaller observations, no change required:
 | --- | --- |
 | Rotate an enrollment key | `.\Rotate-EnrollmentKey.ps1 -ServerUrl ... -ApiClientId ... -OrganizationId ...` |
 | Add an organization | `.\New-Organization.ps1 -ServerUrl ... -ApiClientId ... -Name ... -EntraTenantId ...` |
-| Revoke one device | `DELETE /api/v1/admin/organizations/{id}/devices/{deviceId}` - soft-deletes, clears the key hash and drops the snapshot. The device enrolls again by itself as long as the enrollment key it has is valid; rotate the enrollment key as well to keep it out |
-| Deactivate an organization | set `Organizations.IsActive = 0`; enrollment is refused and every device credential stops working |
+| Revoke one device | `DELETE /api/v1/admin/organizations/{id}/devices/{deviceId}` (or Delete on the Devices page) - ends its key and deletes its data, see Retention below. The device enrolls again by itself as long as the enrollment key it has is valid; rotate the enrollment key as well to keep it out |
+| Finish or repeat a deletion | Send the same `DELETE` again. It answers 204 also for a device that is already deleted, and cleans what is left. Device ids are in the `device.deleted` audit entries |
+| Deactivate an organization | set `Organizations.IsActive = 0`; enrollment is refused and every device credential stops working. Its data stays; there is no organization delete in the API |
 | See who changed what | `AuditLog`, and `GET .../config/history` for configuration |
 | Find a device's raw reports | Blob `reports/{organizationId}/{deviceId}/{yyyy}/{MM}/*.json` |
 | Trace a failing call | The `traceId` in every `ApiError` is the Application Insights operation id |
@@ -852,5 +865,28 @@ Two smaller observations, no change required:
 | Redeploy the web console only | Push to `main` (or run `cloud-web.yml` by hand), or publish and upload it yourself with the SWA CLI - both in §8 |
 | Rotate the Static Web App deployment token | `az staticwebapp secrets reset-api-key -n <swa> -g <rg>`, then update the `AZURE_STATIC_WEB_APPS_API_TOKEN` repository secret |
 
-Backups: the database has 7 days of point-in-time restore (`sqlBackupRetentionDays`); raise it for production.
-Blob soft-delete is on for 7 days.
+### Retention
+
+| Data | Kept | Set by |
+| --- | --- | --- |
+| Device snapshot (applications, updates, prerequisites, last user) | until the next report replaces it or the device is deleted | - |
+| Events | the newest 500 per device, or until the device is deleted | app setting `MaxEventsPerDevice` (at least 50); not in the template |
+| Archived raw reports | 90 days after they were written, or until the device is deleted | `reportRetentionDays` / `-ReportRetentionDays`, 7-730 |
+| Row of a deleted device | not removed: `Id`, `OrganizationId`, `MachineGuid`, `EnrolledUtc`; everything else is blank | - |
+| `OrganizationConfigHistory` | not removed | - |
+| `AuditLog` | not removed. `device.deleted` holds the administrator, the time, the device id and its name; `device.enrolled` / `device.reenrolled` the `MachineGuid`, the device name and the source address | - |
+| Application and request logs | 30 days (dev) / 90 days (prod) | `logRetentionDays` |
+
+**Deleting a device** first ends its key, then deletes its reports from Blob Storage, then deletes its snapshot, events and
+commands and blanks the row in one transaction. When Blob Storage fails, the answer is `503 deletion_incomplete`, the audit
+log gets `device.delete_incomplete`, and the device stays in the list until deleting it again succeeds. If
+`BlobServiceUri` is not set the archive is off, and reports written before it was switched off are left to the lifecycle
+rule. Devices deleted before this existed (their events, reports and last user were kept) are cleaned by the same call.
+
+**The lifecycle rule** (`delete-old-device-reports`) covers the `reports` container only. Azure runs it about once a day,
+and a new or changed rule can take a day or two to have an effect; the first run also deletes everything that is already
+older. A storage account has one policy, so a rule added in the portal is replaced at the next deployment: add it to
+`main.bicep` instead.
+
+Backups outlive a deletion: blob soft delete keeps a deleted report for 7 more days (versioning is off, so there are no
+other copies), and the database has 7 days of point-in-time restore (`sqlBackupRetentionDays`; Basic allows no more).

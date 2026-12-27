@@ -25,8 +25,8 @@
       9. Publishes the Functions project and zip-deploys it.
      10. Publishes the Blazor WebAssembly admin console, writes its one deployment-time setting
          (wwwroot/appsettings.json -> ApiBaseUrl) and uploads it to the Static Web App with the SWA CLI
-         (npx @azure/static-web-apps-cli). The deployment token is read with `az staticwebapp secrets list`
-         and never printed.
+         (npx @azure/static-web-apps-cli, an exact version: see $SwaCliVersion). The deployment token is read with
+         `az staticwebapp secrets list`, handed to the CLI in an environment variable and never printed.
      11. Creates the first organization and prints the three registry values the agent needs.
 
     Nothing is deployed from a machine without Azure credentials: every step goes through the signed-in az CLI.
@@ -78,6 +78,11 @@
 .PARAMETER UseFlexConsumption
     Deploy on a Flex Consumption (FC1, Linux) plan. Use -UseFlexConsumption:$false for classic Consumption (Y1).
 
+.PARAMETER ReportRetentionDays
+    Days an archived device report stays in Blob Storage (7-730, default 90). The storage account then deletes it by
+    itself; the first deployment with this rule, or one with a lower value, also removes the reports that are already
+    older. A deleted report can be recovered for 7 more days (blob soft delete).
+
 .PARAMETER WhatIfDeployment
     Run the Bicep deployment in what-if mode and stop.
 
@@ -109,6 +114,7 @@ param(
     [string] $StaticWebAppLocation = 'westeurope',
     [string[]] $AdditionalWebOrigins = @(),
     [bool]   $UseFlexConsumption = $true,
+    [ValidateRange(7, 730)][int] $ReportRetentionDays = 90,
     [switch] $WhatIfDeployment
 )
 
@@ -126,6 +132,13 @@ $ApiProject = Join-Path $CloudRoot 'api\Arkimentum.AppMonitor.Api\Arkimentum.App
 $WebProject = Join-Path $CloudRoot 'web\Arkimentum.AppMonitor.Web\Arkimentum.AppMonitor.Web.csproj'
 $BicepFile  = Join-Path $CloudRoot 'infra\main.bicep'
 $LoginCallbackPath = '/authentication/login-callback'          # MSAL.NET/Blazor WebAssembly convention
+
+# npx runs whatever this names with the site's deployment token in its environment, so it is an exact version and never
+# "latest". Raise it deliberately, here and in cloud/README.md (npm view @azure/static-web-apps-cli version). The pin covers
+# the CLI's own package: npm still resolves its dependencies within the ranges it declares, and the CLI downloads
+# Microsoft's current upload program (StaticSitesClient) when it runs.
+$SwaCliVersion = '2.1.0'
+$SwaCliPackage = '@azure/static-web-apps-cli@' + $SwaCliVersion
 $OutputRoot = Join-Path (Split-Path -Parent $CloudRoot) ('artifacts\cloud\' + $Environment)   # <repo>\artifacts\cloud\{env}
 
 # ---------------------------------------------------------------------------------------------------- helpers
@@ -394,6 +407,7 @@ $bicepParameters = @(
     "sqlAdminPrincipalType=$SqlAdminPrincipalType",
     "staticWebAppLocation=$StaticWebAppLocation",
     "deployWebAdmin=true",
+    "reportRetentionDays=$ReportRetentionDays",
     ("useFlexConsumption=" + $UseFlexConsumption.ToString().ToLowerInvariant())
 )
 
@@ -628,8 +642,10 @@ function Get-NpxPath {
 function Write-ManualSwaInstructions([string] $Folder, [string] $SiteName, [string] $Group) {
     Write-Host ''
     Write-Host '  Upload the site yourself with Node.js 18+ installed:' -ForegroundColor Yellow
-    Write-Host ("    az staticwebapp secrets list -n {0} -g {1} --query properties.apiKey -o tsv" -f $SiteName, $Group) -ForegroundColor Yellow
-    Write-Host ("    npx --yes @azure/static-web-apps-cli deploy `"{0}`" --deployment-token <token> --env production" -f $Folder) -ForegroundColor Yellow
+    # The token goes into the variable the CLI reads, not onto the command line, where other programs could see it.
+    Write-Host ("    `$env:SWA_CLI_DEPLOYMENT_TOKEN = az staticwebapp secrets list -n {0} -g {1} --query properties.apiKey -o tsv" -f $SiteName, $Group) -ForegroundColor Yellow
+    Write-Host ("    npx --yes `"{0}`" deploy `"{1}`" --env production" -f $SwaCliPackage, $Folder) -ForegroundColor Yellow
+    Write-Host '    Remove-Item Env:SWA_CLI_DEPLOYMENT_TOKEN' -ForegroundColor Yellow
     Write-Host ''
 }
 
@@ -680,21 +696,25 @@ else {
         Write-ManualSwaInstructions $webRoot $staticWebAppName $ResourceGroup
     }
     else {
-        # The SWA CLI uploads a pre-built folder; --deployment-token authenticates it, so no az context is used
-        # and nothing about the token is printed here.
-        Write-Detail 'Uploading with the Static Web Apps CLI (npx @azure/static-web-apps-cli)'
+        # The SWA CLI uploads a pre-built folder; the deployment token authenticates it, so no az context is used and
+        # nothing about the token is printed here. It travels in SWA_CLI_DEPLOYMENT_TOKEN, which the CLI reads when there
+        # is no --deployment-token: a command line can be read by every program of this user and ends up in process logs.
+        Write-Detail ("Uploading with the Static Web Apps CLI (npx {0})" -f $SwaCliPackage)
         $previousPreference = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         # npm prints "deprecated" notices for the CLI's own transitive dependencies (Microsoft's to fix, not ours, and
         # nothing of the CLI ships to the site). Errors only, so a routine run stays readable.
         $previousNpmLogLevel = $env:npm_config_loglevel
         $env:npm_config_loglevel = 'error'
+        $previousSwaToken = $env:SWA_CLI_DEPLOYMENT_TOKEN
+        $env:SWA_CLI_DEPLOYMENT_TOKEN = $deploymentToken
         try {
-            & $npx --yes '@azure/static-web-apps-cli' deploy $webRoot --deployment-token $deploymentToken --env production
+            & $npx --yes $SwaCliPackage deploy $webRoot --env production
         }
         finally {
             $ErrorActionPreference = $previousPreference
             $env:npm_config_loglevel = $previousNpmLogLevel
+            $env:SWA_CLI_DEPLOYMENT_TOKEN = $previousSwaToken
         }
 
         if ($LASTEXITCODE -ne 0) {

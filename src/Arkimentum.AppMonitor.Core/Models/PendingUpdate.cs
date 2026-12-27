@@ -6,6 +6,9 @@ namespace Arkimentum.AppMonitor.Models;
 /// </summary>
 public sealed class PendingUpdate
 {
+    /// <summary>How many failures in a row are retried automatically; after that only the user's own Update tries again.</summary>
+    public const int MaxAutomaticRetries = 3;
+
     public required string AppId { get; set; }
     public string DisplayName { get; set; } = string.Empty;
     public string? InstalledVersion { get; set; }
@@ -29,8 +32,17 @@ public sealed class PendingUpdate
     /// The tray closes and then kills what it can reach in its own session; whatever still blocks is elevated or
     /// in another session, so the service - running as LocalSystem - terminates it instead of prompting again,
     /// which is what used to make the dialog reappear forever. Cleared when the install finishes or fails.
+    /// The time is the user's click, and it covers only the processes that were running then
+    /// (<see cref="Native.CloseRequestScope"/>): when one started since is in the way, the user is asked again and this is cleared.
     /// </summary>
     public DateTimeOffset? ForceCloseRequestedUtc { get; set; }
+    /// <summary>
+    /// When the user was last asked again because a process started after their "Close apps and update" was in the way. A
+    /// renewed click that is overtaken the same way ends the attempt instead of asking forever (see
+    /// <c>PolicyEngine.IsCloseRequestOvertakenAgain</c>, which also says when this no longer counts). Added after 1.1.60; a
+    /// state file or an IPC message without it means the user was not asked again.
+    /// </summary>
+    public DateTimeOffset? CloseAskedAgainUtc { get; set; }
     public DateTimeOffset? InstalledAtUtc { get; set; }
 
     /// <summary>
@@ -116,6 +128,15 @@ public sealed class PendingUpdate
     public DateTimeOffset? InstallerBusyUntilUtc { get; set; }
 
     /// <summary>
+    /// When the current run of attempts that found Windows Installer busy began (see <see cref="InstallerBusyUntilUtc"/>);
+    /// null when there is none. Added after 1.1.60, like <see cref="InstallerBusyRefusals"/>.
+    /// </summary>
+    public DateTimeOffset? InstallerBusySinceUtc { get; set; }
+
+    /// <summary>How many attempts in a row found Windows Installer busy (see <see cref="InstallerBusyUntilUtc"/>).</summary>
+    public int InstallerBusyRefusals { get; set; }
+
+    /// <summary>
     /// The check at the last install turn found winget's package mislabeled: the installer it would run carries
     /// <see cref="MislabeledInstallerVersion"/>, the installed version, not <see cref="AvailableVersion"/>
     /// (Microsoft.VisualStudioCode 1.142.0 with the 1.141.2 installers, October 2026). Nothing was closed or started; no
@@ -179,6 +200,21 @@ public sealed class PendingUpdate
     /// button still tries. Cleared by a newer available version and an installed update. Added after 1.1.58.
     /// </summary>
     public string? UninstallFailedVersion { get; set; }
+
+    /// <summary>
+    /// The application was removed by the take-over and is still to be installed again (see <see cref="OwedReinstall"/>):
+    /// <see cref="InstalledVersion"/> is then the version that was there before. A scan that finds nothing installed keeps the
+    /// update, and every attempt is a plain <c>winget install</c>. Ends when the application is installed again or some days
+    /// later (<c>OwedReinstalls</c>). Added after 1.1.60; a state file or an IPC message without it means nothing is owed.
+    /// </summary>
+    public OwedReinstall? ReinstallOwed { get; set; }
+
+    /// <summary>
+    /// What has to be closed before this update installs: <see cref="ProcessNames"/>, or - while the application is removed
+    /// (<see cref="ReinstallOwed"/>) and so nothing of it is in the way - only the executables an installer itself refused to
+    /// run beside (<see cref="InUseProcessPaths"/>).
+    /// </summary>
+    public IReadOnlyList<string> ProcessesToClose() => ReinstallOwed is null ? ProcessNames : InUseProcessPaths;
 
     /// <summary>
     /// Set while this update holds the install turn and waits for another installation to release Windows Installer,

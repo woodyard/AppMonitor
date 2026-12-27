@@ -85,6 +85,14 @@ public sealed class InstallNowMessage : IpcMessage
     public bool CloseBlockingProcesses { get; set; }
 
     /// <summary>
+    /// Optional (added after 1.1.60), with <see cref="CloseBlockingProcesses"/>: when the user pressed the button. The tray
+    /// spends up to half a minute closing before it sends this message, and the user's agreement covers only what ran at
+    /// the click (<see cref="Native.CloseRequestScope"/>). An older tray leaves it null and the service takes the time the
+    /// message arrived; an older service ignores it.
+    /// </summary>
+    public DateTimeOffset? CloseRequestedUtc { get; set; }
+
+    /// <summary>
     /// Optional (added in 1.1.53): the user picked this update on its own, so it goes before every other queued install
     /// (<see cref="Models.PendingUpdate.PrioritizedUtc"/>). "Update all" leaves it false; an older service ignores it.
     /// </summary>
@@ -116,6 +124,16 @@ public sealed class UserInstallProgressMessage : IpcMessage
     public InstallPhase? Phase { get; set; }
     public long? DownloadedBytes { get; set; }
     public long? DownloadTotalBytes { get; set; }
+
+    /// <summary>
+    /// Optional (added after 1.1.60), from a take-over in the user's session: true right before it removes the installed
+    /// copy, false when that copy turned out to be still there. The service keeps <see cref="ReinstallOwed"/> from the first
+    /// on, so an install that is cut off in between (sign-out, crash) is not forgotten. Null in every other message.
+    /// </summary>
+    public bool? RemovingInstall { get; set; }
+
+    /// <summary>What has to be installed again should the install be cut off (with <see cref="RemovingInstall"/> true).</summary>
+    public OwedReinstall? ReinstallOwed { get; set; }
 }
 
 /// <summary>Tray agent reports the outcome of a user-context install requested by the service.</summary>

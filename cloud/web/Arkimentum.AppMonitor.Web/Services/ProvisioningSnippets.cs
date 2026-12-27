@@ -103,7 +103,12 @@ public static class ProvisioningSnippets
 
     private static string PsRegistryPath() => "HKLM:\\" + RegistryRoot;
 
-    private static string PsEscape(string value) => value.Replace("'", "''");
+    /// <summary>
+    /// Copy of Core's <c>PowerShellLiteral.EscapeSingleQuoted</c>: PowerShell also ends a single-quoted string at the
+    /// typographic quotes U+2018 to U+201B, so those are doubled as well.
+    /// </summary>
+    private static string PsEscape(string value) =>
+        string.Concat(value.Select(c => c is '\'' or '\u2018' or '\u2019' or '\u201A' or '\u201B' ? new string(c, 2) : c.ToString()));
 
     private static string RegEscape(string value) => value.Replace("\\", "\\\\").Replace("\"", "\\\"");
 }

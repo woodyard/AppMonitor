@@ -231,6 +231,7 @@ public partial class App : Application
         services.AddSingleton<CloudStatusReader>();
         services.AddSingleton<ICloudClientFactory, CloudClientFactory>();
         services.AddSingleton<IAuthenticator, MsalAuthenticator>();
+        services.AddSingleton<ICloudSessionHost, CloudSessionHost>();
         services.AddSingleton<CloudSession>();
 
         services.AddSingleton<OverviewViewModel>();

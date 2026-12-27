@@ -44,11 +44,20 @@ public sealed partial class WingetProvider
         if (winget is null) return InstallerPrefetchResult.Fail("winget.exe was not found on this machine.");
         var sourceName = FirstNonEmpty(update.WingetSourceName, app.WingetSourceName, "winget");
         var selection = WingetPrefetch.SelectionArguments(update.WingetExtraArgs ?? app.WingetExtraArgs);
-        var scope = ScopeArgument(context);
+        return await DownloadAheadAsync(app, winget, wingetId, version!, sourceName, ScopeArgument(context), selection, context, progress, ct).ConfigureAwait(false);
+    }
 
+    /// <summary>
+    /// The download behind <see cref="PrefetchInstallerAsync"/>, and of the take-over before it removes anything: the
+    /// installer winget selects for <paramref name="wingetId"/> at <paramref name="version"/> with <paramref name="scope"/>
+    /// (the install step's scope or installer-type filter) and <paramref name="selection"/>.
+    /// </summary>
+    private async Task<InstallerPrefetchResult> DownloadAheadAsync(AppPolicy app, string winget, string wingetId, string version, string sourceName, string scope,
+        string? selection, ExecutionContextInfo context, IProgress<string>? progress, CancellationToken ct)
+    {
         // Which installer winget selects, and its hash.
         var show = await RunInstallProcessAsync(winget,
-            WingetPrefetch.ShowArguments(wingetId, version!, sourceName, scope, selection, _options.WingetGlobalArgs),
+            WingetPrefetch.ShowArguments(wingetId, version, sourceName, scope, selection, _options.WingetGlobalArgs),
             _options.CheckTimeout, null, context, ct).ConfigureAwait(false);
         if (!show.Started) return InstallerPrefetchResult.Fail(show.StartFailure!);
         if (show.TimedOut) return InstallerPrefetchResult.Fail($"winget show timed out after {_options.CheckTimeout.TotalSeconds:0} s.");
@@ -72,6 +81,7 @@ public sealed partial class WingetProvider
             return InstallerPrefetchResult.Fail($"Cannot create the download folder '{staging}': {ex.Message}");
         }
 
+        var verified = false;
         try
         {
             // A little slack: the folder's time is the file system's, the clock is this process's.
@@ -81,7 +91,7 @@ public sealed partial class WingetProvider
                 app.AppId, wingetId, version, installerType ?? "type unknown", context.Context, winget, Native.ImpersonationGuard.DescribeCurrentIdentity());
             var lastLine = string.Empty;
             var run = await RunInstallProcessAsync(winget,
-                WingetPrefetch.DownloadArguments(wingetId, version!, sourceName, scope, selection, staging, _options.WingetGlobalArgs),
+                WingetPrefetch.DownloadArguments(wingetId, version, sourceName, scope, selection, staging, _options.WingetGlobalArgs),
                 _options.InstallTimeout,
                 line =>
                 {
@@ -104,7 +114,8 @@ public sealed partial class WingetProvider
             }
 
             var file = FindDownloadedInstaller(staging, WingetPrefetch.ParseDownloadedPath(run.CombinedOutput));
-            if (file is null) return InstallerPrefetchResult.Fail($"winget download of '{wingetId}' {version} reported success, but no installer is in '{staging}'.");
+            // winget checked the hash itself before it reported success; the file only cannot be told apart from others.
+            if (file is null) return DownloadedOnly($"winget download of '{wingetId}' {version} reported success, but no installer is in '{staging}'.");
 
             string hash;
             long bytes;
@@ -116,10 +127,11 @@ public sealed partial class WingetProvider
             if (expectedHash is not null && !string.Equals(hash, expectedHash, StringComparison.OrdinalIgnoreCase))
                 return InstallerPrefetchResult.Fail($"The downloaded installer's SHA-256 {hash} is not the manifest's {expectedHash}.");
 
-            var folderName = WingetPrefetch.TempFolderName(wingetId, version!);
+            verified = true;
+            var folderName = WingetPrefetch.TempFolderName(wingetId, version);
             var folder = WingetPrefetch.ResolveTempFolder(WingetTempRoots ?? InstallProgressTracker.DefaultWingetTempRoots(), folderName, startedUtc);
             if (folder is null)
-                return InstallerPrefetchResult.Fail($"winget's download folder '{folderName}' was not found under its temp folders, so the install could not find the installer there; it downloads it itself.");
+                return DownloadedOnly($"winget's download folder '{folderName}' was not found under its temp folders, so the install could not find the installer there; it downloads it itself.");
 
             var target = Path.Combine(folder, hash);
             File.Move(file, target, overwrite: true);
@@ -139,12 +151,20 @@ public sealed partial class WingetProvider
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            return InstallerPrefetchResult.Fail($"The downloaded installer could not be put where winget looks for it: {ex.Message}");
+            var message = $"The downloaded installer could not be put where winget looks for it: {ex.Message}";
+            return verified ? DownloadedOnly(message) : InstallerPrefetchResult.Fail(message);
         }
         finally
         {
             try { Directory.Delete(staging, recursive: true); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { _logger.LogDebug(ex, "Could not delete {Folder}", staging); }
+        }
+
+        static InstallerPrefetchResult DownloadedOnly(string message)
+        {
+            var result = InstallerPrefetchResult.Fail(message);
+            result.Downloaded = true;
+            return result;
         }
     }
 

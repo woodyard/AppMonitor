@@ -99,7 +99,7 @@ public sealed class UpdateViewModel : ObservableObject
     public string DisplayName => string.IsNullOrWhiteSpace(_update.DisplayName) ? _update.AppId : _update.DisplayName;
 
     public string VersionText =>
-        $"{_update.InstalledVersion ?? Strings.UnknownVersion}{Strings.VersionArrow}{_update.AvailableVersion ?? Strings.UnknownVersion}";
+        $"{(OwedReinstallText.IsMissing(_update) ? OwedReinstallText.NotInstalled : _update.InstalledVersion ?? Strings.UnknownVersion)}{Strings.VersionArrow}{_update.AvailableVersion ?? Strings.UnknownVersion}";
 
     public string SourceBadge => _update.Source == UpdateSource.Winget ? Strings.BadgeWinget : Strings.BadgeWeb;
 
@@ -133,6 +133,8 @@ public sealed class UpdateViewModel : ObservableObject
             // Installer; the service waits for it before it closes or starts anything.
             if (_update.WaitingForInstallerSinceUtc is not null && _update.State is not (UpdateState.Installing or UpdateState.Installed))
                 return Strings.StateWaitingForInstaller;
+            // Removed for its update and still to be installed again: that comes before any other reason.
+            if (OwedReinstallText.Status(_update, DateTimeOffset.UtcNow) is { } missing) return missing;
             return _update.State switch
             {
                 // The last attempt found Windows Installer busy; it is tried again by itself, so say when.
@@ -172,6 +174,7 @@ public sealed class UpdateViewModel : ObservableObject
         UpdateState.Failed => StatusSeverity.Error,
         UpdateState.Installed => StatusSeverity.Success,
         UpdateState.WaitingForClose => StatusSeverity.Attention,
+        not UpdateState.Installing when OwedReinstallText.IsMissing(_update) => StatusSeverity.Attention,
         _ => _update.IsPastDeadline(DateTimeOffset.UtcNow) ? StatusSeverity.Attention : StatusSeverity.Normal,
     };
 
@@ -224,7 +227,8 @@ public sealed class UpdateViewModel : ObservableObject
         && _update.State is not (UpdateState.Installing or UpdateState.Installed or UpdateState.WaitingForClose)
         && !(_update.State == UpdateState.Scheduled && _update.PrioritizedUtc is not null);
 
-    public string InstallText => _update.State == UpdateState.Scheduled ? Strings.UpdateAppNext : Strings.UpdateApp;
+    public string InstallText => _update.State == UpdateState.Scheduled ? Strings.UpdateAppNext
+        : OwedReinstallText.IsMissing(_update) ? OwedReinstallText.Install : Strings.UpdateApp;
 
     public bool IsInstallEnabled => ShowInstall && _isConnected;
 

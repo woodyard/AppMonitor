@@ -44,12 +44,28 @@ public sealed class AgentPackageTests : IDisposable
 
     private sealed class Responses(byte[] zip, string sha) : HttpMessageHandler
     {
+        /// <summary>The package's connection goes silent halfway.</summary>
+        public bool Silent { get; set; }
+        public string PackageUrl { get; init; } = Package;
+        public List<string> Requests { get; } = [];
+
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
-            HttpContent content = request.RequestUri!.AbsoluteUri == Package
-                ? new ByteArrayContent(zip)
-                : new StringContent(JsonSerializer.Serialize(new ReleaseManifest { Version = "99.0.0", Channel = "stable", PackageUrl = Package, Sha256 = sha, SizeBytes = zip.Length }, CloudJson.Options));
+            Requests.Add(request.RequestUri!.AbsoluteUri);
+            HttpContent content = request.RequestUri!.AbsoluteUri == PackageUrl
+                ? Silent ? new StreamContent(new HalfAPackage(zip[..(zip.Length / 2)])) { Headers = { ContentLength = zip.Length } } : new ByteArrayContent(zip)
+                : new StringContent(JsonSerializer.Serialize(new ReleaseManifest { Version = "99.0.0", Channel = "stable", PackageUrl = PackageUrl, Sha256 = sha, SizeBytes = zip.Length }, CloudJson.Options));
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content, RequestMessage = request });
+        }
+    }
+
+    /// <summary>The first bytes, then a read that only ends when it is cancelled, as on a connection that is still open.</summary>
+    private sealed class HalfAPackage(byte[] bytes) : MemoryStream(bytes)
+    {
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default)
+        {
+            if (Position == Length) await Task.Delay(Timeout.Infinite, ct);
+            return Read(buffer.Span);
         }
     }
 
@@ -68,16 +84,18 @@ public sealed class AgentPackageTests : IDisposable
     private static readonly byte[] Complete = Zip("Install-ArkimentumAppMonitor.ps1", "Service/Arkimentum.AppMonitor.Service.exe");
     private static string Sha(byte[] bytes) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)).ToLowerInvariant();
 
-    private AgentUpdater Updater(byte[] zip, string? sha = null)
+    private AgentUpdater Updater(byte[] zip, string? sha = null) => Updater(new Responses(zip, sha ?? Sha(zip)));
+
+    private AgentUpdater Updater(HttpMessageHandler handler, Func<AgentSettings, AgentSettings>? overrides = null)
     {
         var logs = NullLoggerFactory.Instance;
-        var settings = new SettingsProvider(new RegistryConfigurationReader(NullLogger<RegistryConfigurationReader>.Instance, null, _hive), NullLogger<SettingsProvider>.Instance);
+        var settings = new SettingsProvider(new RegistryConfigurationReader(NullLogger<RegistryConfigurationReader>.Instance, null, _hive), NullLogger<SettingsProvider>.Instance) { Overrides = overrides };
         var coordinator = new UpdateCoordinator(NullLogger<UpdateCoordinator>.Instance, logs, settings, new StateStore(NullLogger<StateStore>.Instance), _pipe,
             new InstalledAppScanner(NullLogger<InstalledAppScanner>.Instance), new TrayLauncher(NullLogger<TrayLauncher>.Instance, _pipe),
             new PrerequisiteManager(NullLogger<PrerequisiteManager>.Instance));
         settings.Reload();
         return new AgentUpdater(NullLogger<AgentUpdater>.Instance, logs, settings, coordinator,
-            new AgentUpdaterOptions { StateDirectory = _state, DryRun = true, Handler = new Responses(zip, sha ?? Sha(zip)), ServiceDirectory = _state });
+            new AgentUpdaterOptions { StateDirectory = _state, DryRun = true, Handler = handler, ServiceDirectory = _state, DownloadIdleTimeout = TimeSpan.FromMilliseconds(500) });
     }
 
     private string[] Packages() => Directory.Exists(Path.Combine(_state, "AgentUpdates")) ? Directory.GetDirectories(Path.Combine(_state, "AgentUpdates")) : [];
@@ -113,6 +131,46 @@ public sealed class AgentPackageTests : IDisposable
         Assert.Equal(AgentUpdateAction.Failed, (await Updater(Zip("readme.txt")).UpdateAsync("test", null, CancellationToken.None)).Action);
         Assert.Empty(Packages());
         Assert.Equal(AgentUpdateAction.Failed, (await Updater([1, 2, 3]).UpdateAsync("test", null, CancellationToken.None)).Action);
+        Assert.Empty(Packages());
+    }
+
+    [Fact]
+    public async Task A_package_download_that_goes_silent_fails_and_leaves_the_agent_free_for_the_next_attempt()
+    {
+        var responses = new Responses(Complete, Sha(Complete)) { Silent = true };
+        var updater = Updater(responses);
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(30));   // what would end the test without a limit on the silence
+
+        var outcome = await updater.UpdateAsync("test", null, guard.Token);
+
+        Assert.Equal(AgentUpdateAction.Failed, outcome.Action);
+        Assert.Contains("The download stalled", outcome.Reason);
+        Assert.Contains("The download stalled", updater.Status.LastError);
+        Assert.False(updater.Status.InProgress);
+        Assert.Null(updater.ReplacementUnderway(DateTimeOffset.UtcNow));
+        Assert.False(File.Exists(updater.MarkerPath));
+        Assert.Empty(Packages());
+
+        // Neither the updater's own gate nor the scan lock is still held.
+        responses.Silent = false;
+        Assert.Equal(AgentUpdateAction.WouldLaunch, (await updater.UpdateAsync("test", null, guard.Token)).Action);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_package_that_is_not_https_is_refused_wherever_the_manifest_comes_from(bool fromCloud)
+    {
+        const string insecure = "http://localhost/agent.zip";
+        var responses = new Responses(Complete, Sha(Complete)) { PackageUrl = insecure };
+        var updater = Updater(responses, s => fromCloud ? s with { AgentUpdateFeedUrl = "", CloudServerUrl = "https://cloud.example.invalid", CloudOrganizationId = Guid.NewGuid().ToString() } : s);
+        updater.CloudManifestResolver = (_, _) => Task.FromResult<ReleaseManifest?>(new ReleaseManifest { Version = "99.0.0", Channel = "stable", PackageUrl = insecure, Sha256 = Sha(Complete) });
+
+        var outcome = await updater.UpdateAsync("test", null, CancellationToken.None);
+
+        Assert.Equal(AgentUpdateAction.NoManifest, outcome.Action);
+        Assert.Contains("packageUrl must be https", outcome.Reason);
+        Assert.Equal(fromCloud ? [] : [Feed], responses.Requests);
         Assert.Empty(Packages());
     }
 

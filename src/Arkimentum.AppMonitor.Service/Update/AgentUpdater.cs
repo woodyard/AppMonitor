@@ -8,6 +8,7 @@ using System.Text.Json.Serialization;
 using Arkimentum.AppMonitor.Cloud;
 using Arkimentum.AppMonitor.Ipc;
 using Arkimentum.AppMonitor.Models;
+using Arkimentum.AppMonitor.Networking;
 using Arkimentum.AppMonitor.Security;
 using Arkimentum.AppMonitor.Versioning;
 using Microsoft.Extensions.Logging;
@@ -19,7 +20,7 @@ public enum AgentUpdateAction
 {
     /// <summary>No feed configured and no cloud mirror available, or AgentAutoUpdate is off for a scheduled check.</summary>
     Disabled,
-    /// <summary>The feed could not be read (network, malformed manifest, missing asset).</summary>
+    /// <summary>The feed could not be read (network, malformed manifest, missing asset) or is refused (not https).</summary>
     NoManifest,
     /// <summary>The published version is not newer than the running one.</summary>
     UpToDate,
@@ -68,6 +69,8 @@ public sealed class AgentUpdaterOptions
     public HttpMessageHandler? Handler { get; init; }
     /// <summary>The service's own folder; the tray agent's files are installed next to it (<c>..\Tray</c>).</summary>
     public string ServiceDirectory { get; init; } = AppContext.BaseDirectory;
+    /// <summary>How long the package download may stay silent before the update fails; the scan lock is held meanwhile.</summary>
+    public TimeSpan DownloadIdleTimeout { get; init; } = BodyReader.DefaultIdleTimeout;
 }
 
 /// <summary>
@@ -206,11 +209,17 @@ public sealed class AgentUpdater : IAgentSelfUpdate
     /// <summary>
     /// Pure policy: does <paramref name="manifest"/> apply to a device running <paramref name="currentVersion"/>?
     /// Channel must match, <paramref name="targetVersion"/> (AgentTargetVersion) is never exceeded, and being below
-    /// <see cref="ReleaseManifest.MinimumSupportedVersion"/> is a warning, not a blocker.
+    /// <see cref="ReleaseManifest.MinimumSupportedVersion"/> is a warning, not a blocker. A manifest whose package is not
+    /// fetched over https is refused here, wherever the manifest came from (feed or cloud API).
     /// </summary>
     public static AgentUpdateOutcome Decide(ReleaseManifest? manifest, string currentVersion, string? targetVersion, string? channel, ILogger? logger = null)
     {
         if (manifest is null) return new AgentUpdateOutcome(AgentUpdateAction.NoManifest, "No release manifest could be resolved");
+        if (!ReleaseFeed.IsHttps(manifest.PackageUrl))
+        {
+            logger?.LogWarning("Agent update: the manifest of {Version} is refused because its packageUrl '{Package}' is not https", manifest.Version, manifest.PackageUrl);
+            return new AgentUpdateOutcome(AgentUpdateAction.NoManifest, $"The release manifest of {manifest.Version} is refused: its packageUrl must be https");
+        }
 
         var wanted = string.IsNullOrWhiteSpace(channel) ? "stable" : channel.Trim();
         var published = string.IsNullOrWhiteSpace(manifest.Channel) ? "stable" : manifest.Channel.Trim();
@@ -514,7 +523,7 @@ public sealed class AgentUpdater : IAgentSelfUpdate
     private async Task DownloadAsync(ReleaseManifest manifest, string zipPath, CancellationToken ct)
     {
         var origin = new Uri(manifest.PackageUrl, UriKind.Absolute).GetLeftPart(UriPartial.Authority);
-        using var client = new CloudClient(_loggerFactory.CreateLogger<CloudClient>(), origin, _settings.Current.ProxyUrl, _options.Handler);
+        using var client = new CloudClient(_loggerFactory.CreateLogger<CloudClient>(), origin, _settings.Current.ProxyUrl, _options.Handler) { DownloadIdleTimeout = _options.DownloadIdleTimeout };
         var progress = new Progress<string>(line => _logger.LogDebug("Agent update: {Line}", line));
         _logger.LogInformation("Agent update: downloading {Package} to {Path}", manifest.PackageUrl, zipPath);
         await client.DownloadAsync(manifest.PackageUrl, zipPath, progress, ct).ConfigureAwait(false);

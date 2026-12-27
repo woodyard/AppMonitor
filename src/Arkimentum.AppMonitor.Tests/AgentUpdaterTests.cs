@@ -42,6 +42,9 @@ public class AgentUpdaterTests
     [InlineData("https://github.com/acme/appmonitor/releases/latest", FeedKind.Unsupported)]
     [InlineData("not a url", FeedKind.Unsupported)]
     [InlineData("ftp://example.invalid/manifest.json", FeedKind.Unsupported)]
+    [InlineData("http://example.invalid/appmonitor/manifest.json", FeedKind.Unsupported)]
+    [InlineData("http://localhost/manifest.json", FeedKind.Unsupported)]
+    [InlineData("http://api.github.com/repos/acme/appmonitor/releases/latest", FeedKind.Unsupported)]
     public void Classify_recognises_the_supported_feed_forms(string url, FeedKind expected) =>
         Assert.Equal(expected, ReleaseFeed.Classify(url));
 
@@ -189,7 +192,80 @@ public class AgentUpdaterTests
         Assert.Empty(handler.Requests);
     }
 
+    [Fact]
+    public async Task A_feed_that_is_not_https_is_never_fetched_and_the_reason_says_so()
+    {
+        var handler = new FakeUpdateHandler(_ => FakeUpdateHandler.Json(ManifestJson("9.9.9")));
+        using var feed = new ReleaseFeed(NullLogger.Instance, handler);
+
+        Assert.Null(await feed.ResolveAsync("http://example.invalid/manifest.json", default));
+
+        Assert.Contains("must be https", feed.LastProblem);
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
+    public async Task A_release_whose_manifest_asset_is_not_https_is_not_read()
+    {
+        var handler = new FakeUpdateHandler(_ => FakeUpdateHandler.Json("""{"tag_name":"v2.0.0","assets":[{"name":"manifest.json","browser_download_url":"http://example.invalid/manifest.json"}]}"""));
+        using var feed = new ReleaseFeed(NullLogger.Instance, handler);
+
+        Assert.Null(await feed.ResolveAsync(GitHubLatest, default));
+
+        Assert.Contains("not https", feed.LastProblem);
+        Assert.Single(handler.Requests);
+    }
+
+    /// <summary>With the handlers the agent really uses; only the test server's certificate is let through.</summary>
+    [Fact]
+    public async Task A_redirect_from_https_to_http_is_not_followed()
+    {
+        using var plain = new LoopbackServer(async (_, stream, ct) =>
+        {
+            var body = System.Text.Encoding.UTF8.GetBytes(ManifestJson("9.9.9"));
+            await LoopbackServer.HeadersAsync(stream, "200 OK", body.Length, ct);
+            await stream.WriteAsync(body, ct);
+        });
+        using var secure = new LoopbackServer((path, stream, ct) => LoopbackServer.HeadersAsync(stream, "302 Found", 0, ct, $"Location: {plain.Url}{path}\r\n"), https: true);
+
+        var feedHandler = ReleaseFeed.CreateHandler(NullLogger.Instance, null);
+        feedHandler.ServerCertificateCustomValidationCallback = (_, _, _, _) => true;
+        using var feed = new ReleaseFeed(NullLogger.Instance, feedHandler);
+        Assert.Null(await feed.ResolveAsync(secure.Url + "/manifest.json", default));
+        Assert.Contains("302", feed.LastProblem);
+        Assert.Contains("not https", feed.LastProblem);
+
+        var packageHandler = CloudClient.CreateHandler(NullLogger.Instance, null);
+        packageHandler.SslOptions.RemoteCertificateValidationCallback = (_, _, _, _) => true;
+        using var client = new CloudClient(NullLogger<CloudClient>.Instance, secure.Url, null, packageHandler);
+        var target = Path.Combine(Path.GetTempPath(), "AppMonitorTests", Guid.NewGuid().ToString("N") + ".zip");
+        var refused = await Assert.ThrowsAsync<HttpRequestException>(() => client.DownloadAsync(secure.Url + "/agent.zip", target, null, default));
+        Assert.Equal(HttpStatusCode.Found, refused.StatusCode);
+        Assert.False(File.Exists(target));
+
+        Assert.Equal(["/manifest.json", "/agent.zip"], secure.Requests);
+        Assert.Empty(plain.Requests);
+    }
+
     // ---------------------------------------------------------------------------------------------------- decisions
+
+    [Theory]
+    [InlineData("http://example.invalid/pkg.zip")]
+    [InlineData("http://localhost/pkg.zip")]
+    [InlineData("ftp://example.invalid/pkg.zip")]
+    [InlineData("file:///c:/pkg.zip")]
+    [InlineData("pkg.zip")]
+    [InlineData("")]
+    public void A_manifest_whose_package_is_not_https_is_refused(string package)
+    {
+        var manifest = Manifest("1.1.0");
+        manifest.PackageUrl = package;
+
+        var outcome = AgentUpdater.Decide(manifest, "1.0.8", "", "stable");
+
+        Assert.Equal(AgentUpdateAction.NoManifest, outcome.Action);
+        Assert.Contains("packageUrl must be https", outcome.Reason);
+    }
 
     private static ReleaseManifest Manifest(string version, string channel = "stable", string? minimum = null) => new()
     {

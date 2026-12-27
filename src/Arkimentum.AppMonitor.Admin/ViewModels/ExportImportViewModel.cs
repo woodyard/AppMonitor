@@ -187,7 +187,7 @@ public sealed class ExportImportViewModel : ObservableObject
         if (path is null) return;
         try
         {
-            File.WriteAllText(path, Preview);
+            File.WriteAllText(path, Preview, SettingsExporter.FileEncoding(_format));
             _log.LogInformation("Exported the preference layer to {Path} ({Format}).", path, _format);
             ExportNotice = Strings.ExportedNotice(path);
         }

@@ -59,6 +59,18 @@ public sealed class ProvisioningSnippetsTests
         Assert.Contains("it''s-a-key", script);
     }
 
+    /// <summary>PowerShell reads these as single quotes too: one that is not doubled ends the string.</summary>
+    [Theory]
+    [InlineData('\u2018')]
+    [InlineData('\u2019')]
+    [InlineData('\u201A')]
+    [InlineData('\u201B')]
+    public void Typographic_quotes_are_doubled_as_well(char quote)
+    {
+        Assert.Contains($"it{quote}{quote}s-a-key", ProvisioningSnippets.PowerShell(ServerUrl, Organization, $"it{quote}s-a-key"));
+        Assert.Contains($"it{quote}{quote}s-a-key", ProvisioningSnippets.InstallerCommandLine(ServerUrl, Organization, $"it{quote}s-a-key"));
+    }
+
     [Fact]
     public void The_Intune_detection_rule_names_the_organization_id()
     {

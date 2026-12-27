@@ -81,10 +81,29 @@ public sealed class ReportTransactionTests : IDisposable
     }
 
     [Fact]
+    public async Task A_retried_deletion_erases_once_and_a_failed_one_erases_nothing()
+    {
+        await SeedAsync();
+        await _devices.ReportAsync(_identity, Report("App", "one"), "{}", default);
+        var admin = new AdminService(_db, new ServerOptions { OperatorTenantId = TestHarness.OperatorTenant }, _archive, NullLogger<AdminService>.Instance);
+
+        _failure.Failures = int.MaxValue;
+        await Assert.ThrowsAnyAsync<Exception>(() => admin.DeleteDeviceAsync(TestHarness.GlobalAdmin, _identity.OrganizationId, _identity.DeviceId, default));
+        Assert.False((await _db.Devices.AsNoTracking().SingleAsync()).IsDeleted);
+        Assert.Equal(1, await _db.DeviceEvents.CountAsync());
+
+        _failure.Failures = 2;
+        Assert.Equal(204, (await admin.DeleteDeviceAsync(TestHarness.GlobalAdmin, _identity.OrganizationId, _identity.DeviceId, default)).Status);
+        Assert.True((await _db.Devices.AsNoTracking().SingleAsync()).IsDeleted);
+        Assert.Equal(0, await _db.DeviceEvents.CountAsync());
+        Assert.Equal(1, await _db.AuditLog.CountAsync(a => a.Action == "device.deleted"));
+    }
+
+    [Fact]
     public async Task A_retried_publish_writes_one_version_and_one_history_row()
     {
         await SeedAsync();
-        var admin = new AdminService(_db, new ServerOptions { OperatorTenantId = TestHarness.OperatorTenant }, NullLogger<AdminService>.Instance);
+        var admin = new AdminService(_db, new ServerOptions { OperatorTenantId = TestHarness.OperatorTenant }, _archive, NullLogger<AdminService>.Instance);
         _failure.Failures = 2;
         var settings = new SettingsDocument();
         settings.Global["ScanIntervalMinutes"] = SettingValue.From(120);
@@ -99,7 +118,7 @@ public sealed class ReportTransactionTests : IDisposable
     private async Task SeedAsync()
     {
         var organization = new Organization { Id = Guid.NewGuid(), Name = "Contoso", EnrollmentKeyHash = new byte[32], IsActive = true };
-        var device = new Device { Id = Guid.NewGuid(), OrganizationId = organization.Id, MachineGuid = "guid", DeviceName = "PC", DeviceKeyHash = new byte[32] };
+        var device = new Device { Id = Guid.NewGuid(), OrganizationId = organization.Id, MachineGuid = "guid", DeviceName = "PC", DeviceKeyHash = Secrets.Hash("key") };
         _db.AddRange(organization, device);
         await _db.SaveChangesAsync();
         _identity = new DeviceIdentity(device.Id, organization.Id, organization.Name, device.DeviceName);

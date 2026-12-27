@@ -3,7 +3,9 @@ using Arkimentum.AppMonitor.Configuration;
 using Arkimentum.AppMonitor.Install;
 using Arkimentum.AppMonitor.Inventory;
 using Arkimentum.AppMonitor.Models;
+using Arkimentum.AppMonitor.Networking;
 using Arkimentum.AppMonitor.Providers;
+using Arkimentum.AppMonitor.Service.Policy;
 using Arkimentum.AppMonitor.Service.Update;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -377,7 +379,7 @@ public sealed class CloudSyncService : BackgroundService
         _client?.Dispose();
         _client = new CloudClient(_loggerFactory.CreateLogger<CloudClient>(), url, settings.ProxyUrl);
         _clientUrl = url;
-        _logger.LogInformation("Cloud API client targeting {Url}{Proxy}", url, string.IsNullOrWhiteSpace(settings.ProxyUrl) ? "" : $" through proxy {settings.ProxyUrl}");
+        _logger.LogInformation("Cloud API client targeting {Url}{Proxy}", url, ProxyAddress.Parse(settings.ProxyUrl) is null ? "" : $" through proxy {ProxyAddress.Describe(settings.ProxyUrl)}");
     }
 
     private static bool SameUrl(string? a, string? b) =>
@@ -583,7 +585,8 @@ public sealed class CloudSyncService : BackgroundService
             {
                 AppId = u.AppId,
                 DisplayName = u.DisplayName,
-                InstalledVersion = u.InstalledVersion,
+                // Removed by the take-over and not installed again yet: no version, and the error says so.
+                InstalledVersion = u.ReinstallOwed is not null && u.State != UpdateState.Installing ? null : u.InstalledVersion,
                 AvailableVersion = u.AvailableVersion,
                 State = u.State,
                 Context = u.Context,
@@ -593,7 +596,7 @@ public sealed class CloudSyncService : BackgroundService
                 DeferralCount = u.DeferralCount,
                 FirstDetectedUtc = u.FirstDetectedUtc,
                 InstalledAtUtc = u.InstalledAtUtc,
-                LastError = u.LastError,
+                LastError = OwedReinstalls.ReportedError(u),
             }).ToList(),
             Events = _pendingEvents.Next(),
             AcknowledgedCommands = _pendingAcks.Next(),

@@ -131,8 +131,8 @@ public sealed class IpcClientService : IHostedService
     /// or in another user's session), which it can because it runs as LocalSystem. <paramref name="prioritize"/> = the
     /// user picked this one update (its card's Update button, a toast): it goes before the other queued installs.
     /// </summary>
-    public Task<bool> InstallNowAsync(string updateKey, bool closeBlockingProcesses = false, bool prioritize = false) =>
-        SendAsync(new InstallNowMessage { UpdateKey = updateKey, CloseBlockingProcesses = closeBlockingProcesses, Prioritize = prioritize });
+    public Task<bool> InstallNowAsync(string updateKey, bool closeBlockingProcesses = false, bool prioritize = false, DateTimeOffset? closeRequestedUtc = null) =>
+        SendAsync(new InstallNowMessage { UpdateKey = updateKey, CloseBlockingProcesses = closeBlockingProcesses, Prioritize = prioritize, CloseRequestedUtc = closeRequestedUtc });
 
     /// <summary>
     /// Queues several updates at once ("Update all"): one install request per key, in order. The service marks each

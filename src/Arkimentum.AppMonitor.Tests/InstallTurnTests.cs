@@ -15,6 +15,9 @@ public class InstallTurnTests
 {
     private static readonly DateTimeOffset Now = new(2026, 9, 24, 19, 34, 0, TimeSpan.Zero);
 
+    /// <summary>What blocks the update: running since long before any click in these tests.</summary>
+    private static readonly BlockingProcessInfo[] Running = [new() { ProcessName = "app", ProcessId = 100, SessionId = 1, StartedUtc = Now.AddDays(-9) }];
+
     private static PendingUpdate Update(Action<PendingUpdate>? configure = null)
     {
         var u = new PendingUpdate
@@ -50,21 +53,21 @@ public class InstallTurnTests
     [Fact]
     public void Nothing_in_the_way_installs_whatever_else_is_queued()
     {
-        Assert.Equal(TurnAction.Install, PolicyEngine.DecideAtTurn(Update(), Now, blockingProcessesRunning: false, anotherInstallReady: false));
-        Assert.Equal(TurnAction.Install, PolicyEngine.DecideAtTurn(Update(), Now, blockingProcessesRunning: false, anotherInstallReady: true));
+        Assert.Equal(TurnAction.Install, PolicyEngine.DecideAtTurn(Update(), Now, [], anotherInstallReady: false));
+        Assert.Equal(TurnAction.Install, PolicyEngine.DecideAtTurn(Update(), Now, [], anotherInstallReady: true));
     }
 
     [Fact]
     public void A_blocked_update_asks_only_when_nothing_else_would_install_first()
     {
-        Assert.Equal(TurnAction.PromptClose, PolicyEngine.DecideAtTurn(Update(), Now, blockingProcessesRunning: true, anotherInstallReady: false));
+        Assert.Equal(TurnAction.PromptClose, PolicyEngine.DecideAtTurn(Update(), Now, Running, anotherInstallReady: false));
     }
 
     [Fact]
     public void A_blocked_update_behind_ready_installs_gives_up_its_turn_instead_of_asking()
     {
         // "Update all" with Firefox open: the others install first, the prompt comes when Firefox is next for real.
-        Assert.Equal(TurnAction.Yield, PolicyEngine.DecideAtTurn(Update(), Now, blockingProcessesRunning: true, anotherInstallReady: true));
+        Assert.Equal(TurnAction.Yield, PolicyEngine.DecideAtTurn(Update(), Now, Running, anotherInstallReady: true));
     }
 
     [Fact]
@@ -73,19 +76,19 @@ public class InstallTurnTests
         // The user has already been asked and has already agreed; this update holds the turn, so it goes now.
         var u = Update(x => PolicyEngine.RequestForcedClose(x, Now.AddSeconds(-20)));
 
-        Assert.Equal(TurnAction.CloseAndInstall, PolicyEngine.DecideAtTurn(u, Now, blockingProcessesRunning: true, anotherInstallReady: false));
-        Assert.Equal(TurnAction.CloseAndInstall, PolicyEngine.DecideAtTurn(u, Now, blockingProcessesRunning: true, anotherInstallReady: true));
+        Assert.Equal(TurnAction.CloseAndInstall, PolicyEngine.DecideAtTurn(u, Now, Running, anotherInstallReady: false));
+        Assert.Equal(TurnAction.CloseAndInstall, PolicyEngine.DecideAtTurn(u, Now, Running, anotherInstallReady: true));
     }
 
     [Fact]
     public void Deadline_enforcement_closes_only_at_the_turn_and_only_after_the_grace_period()
     {
         var running = PastDeadline(x => x.ForceCloseAtUtc = Now.AddMinutes(5));
-        Assert.Equal(TurnAction.PromptClose, PolicyEngine.DecideAtTurn(running, Now, blockingProcessesRunning: true, anotherInstallReady: false));
-        Assert.Equal(TurnAction.Yield, PolicyEngine.DecideAtTurn(running, Now, blockingProcessesRunning: true, anotherInstallReady: true));
+        Assert.Equal(TurnAction.PromptClose, PolicyEngine.DecideAtTurn(running, Now, Running, anotherInstallReady: false));
+        Assert.Equal(TurnAction.Yield, PolicyEngine.DecideAtTurn(running, Now, Running, anotherInstallReady: true));
 
         var elapsed = PastDeadline(x => x.ForceCloseAtUtc = Now.AddMinutes(-1));
-        Assert.Equal(TurnAction.CloseAndInstall, PolicyEngine.DecideAtTurn(elapsed, Now, blockingProcessesRunning: true, anotherInstallReady: true));
+        Assert.Equal(TurnAction.CloseAndInstall, PolicyEngine.DecideAtTurn(elapsed, Now, Running, anotherInstallReady: true));
     }
 
     [Fact]
@@ -97,8 +100,8 @@ public class InstallTurnTests
         var u = Update(x => { x.State = UpdateState.Available; x.InstallRequested = false; x.AutoInstall = true; });
 
         Assert.Equal(PolicyActionKind.PromptClose, PolicyEngine.Decide(u, Now, TimeSpan.FromHours(4), blockingProcessesRunning: true).Kind);
-        Assert.False(PolicyEngine.MayServiceForceClose(u, Now));
-        Assert.Equal(TurnAction.PromptClose, PolicyEngine.DecideAtTurn(u, Now, blockingProcessesRunning: true, anotherInstallReady: false));
+        Assert.False(PolicyEngine.MayServiceForceClose(u, Now, Running));
+        Assert.Equal(TurnAction.PromptClose, PolicyEngine.DecideAtTurn(u, Now, Running, anotherInstallReady: false));
     }
 
     // ---------------------------------------------------------------- who counts as ahead
@@ -106,13 +109,13 @@ public class InstallTurnTests
     [Fact]
     public void Only_an_install_that_would_really_start_counts_as_ahead()
     {
-        Assert.True(PolicyEngine.IsReadyToInstall(Update(), Now, blockingProcessesRunning: false));
-        Assert.True(PolicyEngine.IsReadyToInstall(Update(x => x.State = UpdateState.Installing), Now, blockingProcessesRunning: true));
-        Assert.True(PolicyEngine.IsReadyToInstall(Update(x => PolicyEngine.RequestForcedClose(x, Now)), Now, blockingProcessesRunning: true));
-        Assert.True(PolicyEngine.IsReadyToInstall(PastDeadline(x => x.ForceCloseAtUtc = Now.AddMinutes(-1)), Now, blockingProcessesRunning: true));
+        Assert.True(PolicyEngine.IsReadyToInstall(Update(), Now, []));
+        Assert.True(PolicyEngine.IsReadyToInstall(Update(x => x.State = UpdateState.Installing), Now, Running));
+        Assert.True(PolicyEngine.IsReadyToInstall(Update(x => PolicyEngine.RequestForcedClose(x, Now)), Now, Running));
+        Assert.True(PolicyEngine.IsReadyToInstall(PastDeadline(x => x.ForceCloseAtUtc = Now.AddMinutes(-1)), Now, Running));
 
         // Blocked and waiting for its user: it would only ask, so it holds no one up.
-        Assert.False(PolicyEngine.IsReadyToInstall(Update(), Now, blockingProcessesRunning: true));
+        Assert.False(PolicyEngine.IsReadyToInstall(Update(), Now, Running));
     }
 
     [Fact]
@@ -121,8 +124,8 @@ public class InstallTurnTests
         var chrome = Update(x => { x.AppId = "chrome"; x.ProcessNames = ["chrome"]; });
         var firefox = Update();
 
-        var chromeReady = PolicyEngine.IsReadyToInstall(chrome, Now, blockingProcessesRunning: true);
-        Assert.Equal(TurnAction.PromptClose, PolicyEngine.DecideAtTurn(firefox, Now, blockingProcessesRunning: true, anotherInstallReady: chromeReady));
+        var chromeReady = PolicyEngine.IsReadyToInstall(chrome, Now, Running);
+        Assert.Equal(TurnAction.PromptClose, PolicyEngine.DecideAtTurn(firefox, Now, Running, anotherInstallReady: chromeReady));
     }
 
     // ---------------------------------------------------------------- the policy tick
@@ -165,7 +168,7 @@ public class InstallTurnTests
         Assert.Equal("156.0.1", u.AvailableVersion);
         Assert.Null(u.ForceCloseRequestedUtc);
         Assert.Null(u.ForceCloseAtUtc);
-        Assert.False(PolicyEngine.MayServiceForceClose(u, Now));
+        Assert.False(PolicyEngine.MayServiceForceClose(u, Now, Running));
     }
 
     [Fact]
@@ -184,7 +187,7 @@ public class InstallTurnTests
 
         Assert.Equal(UpdateState.Available, u.State);
         Assert.Null(u.ForceCloseRequestedUtc);
-        Assert.False(PolicyEngine.MayServiceForceClose(u, Now));
+        Assert.False(PolicyEngine.MayServiceForceClose(u, Now, Running));
     }
 
     [Fact]
@@ -200,8 +203,8 @@ public class InstallTurnTests
         });
 
         Assert.False(PolicyEngine.HasForceCloseRequest(u, Now));
-        Assert.False(PolicyEngine.MayServiceForceClose(u, Now));
-        Assert.Equal(TurnAction.PromptClose, PolicyEngine.DecideAtTurn(u, Now, blockingProcessesRunning: true, anotherInstallReady: false));
+        Assert.False(PolicyEngine.MayServiceForceClose(u, Now, Running));
+        Assert.Equal(TurnAction.PromptClose, PolicyEngine.DecideAtTurn(u, Now, Running, anotherInstallReady: false));
 
         Assert.True(PolicyEngine.ClearStaleForceClose(u));
         Assert.Null(u.ForceCloseRequestedUtc);

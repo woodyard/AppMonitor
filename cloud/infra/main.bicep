@@ -101,6 +101,11 @@ param instanceMemoryMB int = 2048
 @maxValue(730)
 param logRetentionDays int = 90
 
+@description('Days an archived device report is kept in the report container before the storage account deletes it.')
+@minValue(7)
+@maxValue(730)
+param reportRetentionDays int = 90
+
 @description('Deploy the browser-based admin console as an Azure Static Web App (Blazor WebAssembly).')
 param deployWebAdmin bool = true
 
@@ -219,6 +224,46 @@ resource reportContainer 'Microsoft.Storage/storageAccounts/blobServices/contain
   properties: {
     publicAccess: 'None'
   }
+}
+
+// Archived reports name devices and their users, so they are not kept forever. The prefix ends with the slash after the
+// container name: nothing outside the report container matches, neither the deployment packages nor the containers of the
+// Functions host. A deleted blob stays recoverable for the soft-delete days above. An account has exactly one such policy:
+// rules added by hand in the portal are replaced by this one at the next deployment, so add further rules here.
+resource storageLifecycle 'Microsoft.Storage/storageAccounts/managementPolicies@2023-05-01' = {
+  parent: storage
+  name: 'default'
+  properties: {
+    policy: {
+      rules: [
+        {
+          name: 'delete-old-device-reports'
+          enabled: true
+          type: 'Lifecycle'
+          definition: {
+            filters: {
+              blobTypes: [
+                'blockBlob'
+              ]
+              prefixMatch: [
+                '${reportContainerName}/'
+              ]
+            }
+            actions: {
+              baseBlob: {
+                delete: {
+                  daysAfterModificationGreaterThan: reportRetentionDays
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+  dependsOn: [
+    blobService
+  ]
 }
 
 resource deploymentContainer 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = if (useFlexConsumption) {

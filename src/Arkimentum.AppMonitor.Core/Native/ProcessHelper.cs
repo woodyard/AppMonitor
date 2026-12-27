@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Security.Principal;
 using Arkimentum.AppMonitor.Models;
 
@@ -50,11 +51,14 @@ public static class ProcessHelper
     /// overload above), and it matches <paramref name="wanted"/> - by name, or for an entry that is a full executable path
     /// (see <see cref="ProcessSelector"/>) by its image path, read only when the name already fits.
     /// </summary>
-    internal static bool IsBlocking(Process p, ProcessSelector wanted, int? sessionId)
+    internal static bool IsBlocking(Process p, ProcessSelector wanted, int? sessionId) => MatchedEntry(p, wanted, sessionId) is not null;
+
+    /// <summary>The entry of <paramref name="wanted"/> a blocking process matches (see the overload above), or null when it does not block.</summary>
+    private static string? MatchedEntry(Process p, ProcessSelector wanted, int? sessionId)
     {
         var session = p.SessionId;
-        if (sessionId is { } s ? session != s : session == 0) return false;
-        return wanted.Matches(p.ProcessName, () => QueryImagePath(p.Id)) is not null;
+        if (sessionId is { } s ? session != s : session == 0) return null;
+        return wanted.Matches(p.ProcessName, () => QueryImagePath(p.Id));
     }
 
     /// <summary>
@@ -82,7 +86,7 @@ public static class ProcessHelper
     }
 
     /// <summary>
-    /// Like <see cref="GetRunning"/>, but one entry per running instance with pid, session, owner and elevation.
+    /// Like <see cref="GetRunning"/>, but one entry per running instance with pid, session, start time, owner and elevation.
     /// The owner and the elevation flag are only readable when the caller may open the process token - SYSTEM can
     /// read every process, a medium-integrity tray agent cannot read an elevated one - so both are optional.
     /// </summary>
@@ -108,17 +112,27 @@ public static class ProcessHelper
 
     /// <summary>
     /// Asks the processes to close (WM_CLOSE to the main window), waits, then kills what is left when <paramref name="force"/>.
-    /// Returns the names that are still running afterwards.
+    /// Both steps act on the instances found at the start and on nothing else, however long the wait takes.
+    /// Returns what is still running afterwards as the entries of <paramref name="processNames"/> that matched, like
+    /// <see cref="GetRunning"/>: a path entry stays a path. It used to return bare process names, and a caller that passed
+    /// them back to force the close ended every process of that name (another product's bash for Git's).
     /// </summary>
-    public static async Task<IReadOnlyList<string>> CloseAsync(IEnumerable<string> processNames, int? sessionId, TimeSpan gracefulWait, bool force, CancellationToken ct)
+    /// <param name="startedBy">
+    /// The time of the user's "Close apps and update", when that is why the processes are closed: only those it covers
+    /// (<see cref="CloseRequestScope"/>) are touched, and only they are reported. Null for every matching process.
+    /// </param>
+    /// <param name="forcing">Told which entries ignored the request, right before they are killed (for the log).</param>
+    public static async Task<IReadOnlyList<string>> CloseAsync(IEnumerable<string> processNames, int? sessionId, TimeSpan gracefulWait, bool force, CancellationToken ct,
+        DateTimeOffset? startedBy = null, Action<IReadOnlyList<string>>? forcing = null)
     {
-        var targets = Collect(new ProcessSelector(processNames), sessionId);
+        var found = Collect(new ProcessSelector(processNames), sessionId);
 
         try
         {
-            foreach (var p in targets)
+            var targets = Covered(found, startedBy);
+            foreach (var t in targets)
             {
-                try { p.CloseMainWindow(); } catch { }
+                try { t.Process.CloseMainWindow(); } catch { }
             }
 
             var deadline = DateTime.UtcNow + gracefulWait;
@@ -127,19 +141,22 @@ public static class ProcessHelper
                 await Task.Delay(500, ct).ConfigureAwait(false);
             }
 
-            if (force)
+            if (force && StillRunning() is { Count: > 0 } ignored)
             {
-                foreach (var p in targets.Where(IsRunning))
+                forcing?.Invoke(ignored);
+                foreach (var t in targets.Where(IsRunning))
                 {
-                    try { p.Kill(entireProcessTree: true); } catch { }
+                    try { t.Process.Kill(entireProcessTree: true); } catch { }
                 }
                 await Task.Delay(1000, ct).ConfigureAwait(false);
             }
-            return targets.Where(IsRunning).Select(p => p.ProcessName).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            return StillRunning();
+
+            IReadOnlyList<string> StillRunning() => targets.Where(IsRunning).Select(t => t.Entry).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         }
         finally
         {
-            foreach (var p in targets) p.Dispose();
+            foreach (var t in found) t.Process.Dispose();
         }
     }
 
@@ -149,7 +166,13 @@ public static class ProcessHelper
     /// died and what survived. Only ever called from the service, which runs as SYSTEM and can therefore reach
     /// elevated processes and other users' sessions.
     /// </summary>
-    public static async Task<KillOutcome> KillAsync(IEnumerable<string> processNames, int? sessionId, TimeSpan settleWait, CancellationToken ct)
+    /// <param name="startedBy">
+    /// The time of the user's "Close apps and update", when that is the licence to kill: a process it does not cover
+    /// (<see cref="CloseRequestScope"/>) is left alone and reported as <see cref="KillOutcome.Restarted"/>, so the install
+    /// does not run beside it. Null (deadline enforcement) for every matching process.
+    /// </param>
+    public static async Task<KillOutcome> KillAsync(IEnumerable<string> processNames, int? sessionId, TimeSpan settleWait, CancellationToken ct,
+        DateTimeOffset? startedBy = null)
     {
         var wanted = new ProcessSelector(processNames);
         var killed = new List<BlockingProcessInfo>();
@@ -157,15 +180,14 @@ public static class ProcessHelper
         var restarted = new List<BlockingProcessInfo>();
         if (wanted.IsEmpty) return new KillOutcome(killed, survivors, restarted);
 
-        var targets = Collect(wanted, sessionId);
+        var found = Collect(wanted, sessionId);
         // Every pid we saw before the kill; anything outside this set afterwards is a NEW instance, not a survivor.
         var seenPids = new HashSet<int>();
         try
         {
             var attempted = new List<(Process Process, BlockingProcessInfo Info)>();
-            foreach (var p in targets)
+            foreach (var (p, info, _) in Covered(found, startedBy))
             {
-                var info = Inspect(p);
                 seenPids.Add(info.ProcessId);
                 try
                 {
@@ -199,7 +221,7 @@ public static class ProcessHelper
         }
         finally
         {
-            foreach (var p in targets) p.Dispose();
+            foreach (var t in found) t.Process.Dispose();
         }
 
         // A process a supervisor restarts comes back under a new pid, and the old pid really is gone - so the kill
@@ -230,21 +252,34 @@ public static class ProcessHelper
             : $"{string.Join("; ", parts)}; {displayName} was not updated.";
     }
 
+    /// <summary>One live process to close: what was read about it when it was found, and the selector entry it matches.</summary>
+    private sealed record Target(Process Process, BlockingProcessInfo Info, string Entry);
+
     /// <summary>Opens every live process whose name matches, optionally narrowed to one session. The caller disposes them.</summary>
-    private static List<Process> Collect(ProcessSelector wanted, int? sessionId)
+    private static List<Target> Collect(ProcessSelector wanted, int? sessionId)
     {
-        var targets = new List<Process>();
+        var targets = new List<Target>();
         if (wanted.IsEmpty) return targets;
         foreach (var p in Process.GetProcesses())
         {
             try
             {
-                if (IsBlocking(p, wanted, sessionId)) targets.Add(p);
+                // Inspect opens the process and the Process object keeps that handle, so the start time, the wait and the kill
+                // are about this very instance even when its pid is used again meanwhile.
+                if (MatchedEntry(p, wanted, sessionId) is { } entry) targets.Add(new Target(p, Inspect(p), entry));
                 else p.Dispose();
             }
             catch { p.Dispose(); }
         }
         return targets;
+    }
+
+    /// <summary>The targets a request made at <paramref name="startedBy"/> covers; all of them without one.</summary>
+    private static List<Target> Covered(List<Target> targets, DateTimeOffset? startedBy)
+    {
+        if (startedBy is not { } requested) return targets;
+        var left = CloseRequestScope.NotCovered(targets.Select(t => t.Info), requested);
+        return targets.Where(t => !left.Contains(t.Info)).ToList();
     }
 
     /// <summary>Reads what we are allowed to read about a process; anything the token refuses stays null.</summary>
@@ -267,8 +302,24 @@ public static class ProcessHelper
             }
         }
         catch { /* not readable from this context - leave UserName/Elevated unset */ }
+        try
+        {
+            var basic = new NativeMethods.PROCESS_BASIC_INFORMATION();
+            if (NativeMethods.NtQueryInformationProcess(p.Handle, NativeMethods.ProcessBasicInformation, ref basic, Marshal.SizeOf(basic), out _) == 0)
+                info.ParentProcessId = (int)basic.InheritedFromUniqueProcessId;
+        }
+        catch { /* as above: without a parent the process stands for itself */ }
+        info.StartedUtc = StartedUtcOf(p);
         return info;
     }
+
+    private static DateTimeOffset? StartedUtcOf(Process p)
+    {
+        try { return new DateTimeOffset(p.StartTime.ToUniversalTime()); } catch { return null; }
+    }
+
+    /// <summary>Whether the instance that was found still runs; another process under its pid (one we could not hold a handle to) is not it.</summary>
+    private static bool IsRunning(Target t) => IsRunning(t.Process) && StartedUtcOf(t.Process) == t.Info.StartedUtc;
 
     private static bool IsRunning(Process p)
     {

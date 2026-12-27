@@ -28,7 +28,10 @@ Registry values under `HKLM\SOFTWARE\Policies\Arkimentum\AppMonitor` (or the pre
 | A `manifest.json` URL | `https://downloads.example.com/appmonitor/manifest.json` | The URL is fetched and parsed as a release manifest. |
 | A GitHub releases API URL | `https://api.github.com/repos/<owner>/<repo>/releases/latest`<br>`https://api.github.com/repos/<owner>/<repo>/releases/tags/v1.2.0` | The release is fetched with `Accept: application/vnd.github+json`, its `manifest.json` asset is downloaded, and the manifest's `packageUrl` (the zip asset's `browser_download_url`) is used. |
 | Empty, with the cloud connection configured | - | `GET /api/v1/device/release?channel=<channel>` on the cloud API returns the same manifest shape. |
-| Anything else | `https://github.com/<owner>/<repo>/releases/latest` (the HTML page) | Logged as unsupported; nothing happens. |
+| Anything else | `https://github.com/<owner>/<repo>/releases/latest` (the HTML page), any `http://` address | Logged as unsupported; nothing happens. |
+
+The feed must be `https`: the manifest names the package and its hash, and the package runs as SYSTEM. A redirect from
+`https` to `http` is not followed.
 
 Only **public** repositories are supported: no token is ever sent. For a private repository, mirror the release
 through the cloud API (or any authenticated-free URL of your own) and point `AgentUpdateFeedUrl` there. Token support
@@ -53,6 +56,7 @@ zip. `.github/workflows/release.yml` writes it on every `v*` tag:
 ```
 
 - `version`, `packageUrl` and `sha256` are required; a manifest without them is rejected.
+- `packageUrl` must be `https`; a manifest with any other address is refused (`NoManifest`), also one from the cloud API.
 - `sha256` is the lower-case hex SHA-256 of the zip. A mismatch is an error: the download is deleted and the update
   is abandoned.
 - `channel` must match `AgentUpdateChannel` (an empty value means `stable` on both sides).

@@ -7,6 +7,7 @@ using System.Text.RegularExpressions;
 using Arkimentum.AppMonitor.Install;
 using Arkimentum.AppMonitor.Inventory;
 using Arkimentum.AppMonitor.Models;
+using Arkimentum.AppMonitor.Networking;
 using Arkimentum.AppMonitor.Versioning;
 using Microsoft.Extensions.Logging;
 
@@ -35,12 +36,15 @@ public sealed class WebProvider : IUpdateProvider, IDisposable
     internal TimeSpan VersionChangeWait { get; init; } = TimeSpan.FromMinutes(1);
     internal TimeSpan VersionChangePoll { get; init; } = TimeSpan.FromSeconds(5);
 
+    /// <summary>How long a download may stay silent before it fails, instead of holding the install turn until the install timeout.</summary>
+    internal TimeSpan DownloadIdleTimeout { get; init; } = BodyReader.DefaultIdleTimeout;
+
     public WebProvider(ILogger<WebProvider> logger, ProviderOptions options, HttpMessageHandler? handler = null)
     {
         _logger = logger;
         _options = options;
         _ownsHandler = handler is null;
-        _http = new HttpClient(handler ?? CreateHandler(options), disposeHandler: _ownsHandler)
+        _http = new HttpClient(handler ?? CreateHandler(options, logger), disposeHandler: _ownsHandler)
         {
             // Per-request timeouts are applied with linked CancellationTokenSources; this is the ceiling.
             Timeout = Timeout.InfiniteTimeSpan,
@@ -52,7 +56,7 @@ public sealed class WebProvider : IUpdateProvider, IDisposable
 
     public UpdateSource Source => UpdateSource.Web;
 
-    private static HttpMessageHandler CreateHandler(ProviderOptions options)
+    private static HttpMessageHandler CreateHandler(ProviderOptions options, ILogger logger)
     {
         var handler = new SocketsHttpHandler
         {
@@ -63,9 +67,9 @@ public sealed class WebProvider : IUpdateProvider, IDisposable
             PooledConnectionLifetime = TimeSpan.FromMinutes(5),
             UseCookies = false,
         };
-        if (!string.IsNullOrWhiteSpace(options.ProxyUrl))
+        if (ProxyAddress.Create(options.ProxyUrl, logger, useDefaultCredentials: true) is { } proxy)
         {
-            handler.Proxy = new WebProxy(options.ProxyUrl) { UseDefaultCredentials = true };
+            handler.Proxy = proxy;
             handler.UseProxy = true;
         }
         return handler;
@@ -415,7 +419,7 @@ public sealed class WebProvider : IUpdateProvider, IDisposable
             var buffer = new byte[128 * 1024];
             var lastReported = -1;
             int read;
-            while ((read = await source.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+            while ((read = await BodyReader.ReadAsync(source, buffer, DownloadIdleTimeout, ct).ConfigureAwait(false)) > 0)
             {
                 await destination.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
                 sha256.AppendData(buffer, 0, read);
@@ -443,49 +447,61 @@ public sealed class WebProvider : IUpdateProvider, IDisposable
         return (path, sha256.GetHashAndReset());
     }
 
-    /// <summary>Derives a safe local file name from Content-Disposition, then the final URL, then a generated fallback.</summary>
+    /// <summary>
+    /// The local name of a download: the server's (Content-Disposition, then the final URL) as far as
+    /// <see cref="SafeInstallerName"/> accepts it, otherwise one made from the AppId.
+    /// </summary>
     public static string ResolveFileName(HttpResponseMessage response, string requestUrl, string appId, InstallerType type)
     {
-        string? name = null;
-
         var cd = response.Content.Headers.ContentDisposition;
-        if (cd is not null)
-            name = Sanitize(cd.FileNameStar ?? cd.FileName);
-
-        if (name is null)
-        {
-            var finalUri = response.RequestMessage?.RequestUri ?? new Uri(requestUrl);
-            name = Sanitize(Uri.UnescapeDataString(Path.GetFileName(finalUri.AbsolutePath)));
-        }
-
-        if (name is null || !Path.HasExtension(name))
-        {
-            var ext = type switch
-            {
-                InstallerType.Msi => ".msi",
-                InstallerType.Msix => ".msix",
-                _ => ".exe",
-            };
-            name = Sanitize(appId) is { } safeId && safeId.Length > 0
-                ? safeId + "-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture) + ext
-                : "arkimentum-update-" + Guid.NewGuid().ToString("N") + ext;
-        }
-
-        return name;
+        var finalUri = response.RequestMessage?.RequestUri ?? new Uri(requestUrl);
+        return SafeInstallerName(cd?.FileNameStar ?? cd?.FileName, type)
+               ?? SafeInstallerName(Uri.UnescapeDataString(Path.GetFileName(finalUri.AbsolutePath)), type)
+               ?? (SafeName(appId) is { } safeId
+                   ? safeId + "-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture)
+                   : "arkimentum-update-" + Guid.NewGuid().ToString("N")) + ExtensionsOf(type)[0];
     }
 
-    private static string? Sanitize(string? name)
+    /// <summary>The extensions an installer of each type can have; the first is the one the agent gives it.</summary>
+    private static string[] ExtensionsOf(InstallerType type) => type switch
+    {
+        InstallerType.Msi => [".msi"],
+        InstallerType.Msix => [".msix", ".msixbundle", ".appx", ".appxbundle"],
+        _ => [".exe"],
+    };
+
+    private const int MaxFileNameLength = 120;
+
+    /// <summary>
+    /// <paramref name="name"/> as a file name for an installer of <paramref name="type"/>, or null when it is not one: no
+    /// extension of that type, nothing recognizable left, or a device name. The name comes from the server and ends up in the
+    /// command line of the install, which runs as SYSTEM, so only ASCII letters, digits, ".", "_" and "-" are kept; the
+    /// rest becomes "_". Pure.
+    /// </summary>
+    internal static string? SafeInstallerName(string? name, InstallerType type) =>
+        SafeName(name) is { } safe
+        && ExtensionsOf(type).Contains(Path.GetExtension(safe), StringComparer.OrdinalIgnoreCase)
+        && Path.GetFileNameWithoutExtension(safe).Any(char.IsAsciiLetterOrDigit)
+            ? safe : null;
+
+    private static string? SafeName(string? name)
     {
         if (string.IsNullOrWhiteSpace(name)) return null;
-        var trimmed = name.Trim().Trim('"');
-        // Defend against path traversal in a hostile Content-Disposition header.
-        trimmed = Path.GetFileName(trimmed);
-        foreach (var c in Path.GetInvalidFileNameChars()) trimmed = trimmed.Replace(c, '_');
-        trimmed = trimmed.Trim();
-        if (trimmed.Length == 0 || trimmed is "." or "..") return null;
-        return trimmed.Length > 120 ? trimmed[^120..] : trimmed;
+        // The last part only: a hostile name may bring a path.
+        var last = Path.GetFileName(name.Trim().Trim('"')).Trim();
+        var safe = string.Concat(last.Select(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-' ? c : '_'));
+        if (safe.Length > MaxFileNameLength) safe = safe[^MaxFileNameLength..];   // the end has the version and the extension
+        safe = safe.Trim('.');
+        return safe.Any(char.IsAsciiLetterOrDigit) && !IsDeviceName(safe) ? safe : null;
     }
 
+    /// <summary>Whether Windows reads the name as a device ("con", "nul.exe", "com1.setup.exe"): the part before the first dot counts.</summary>
+    private static bool IsDeviceName(string name)
+    {
+        var stem = name.Split('.')[0].ToUpperInvariant();
+        return stem is "CON" or "PRN" or "AUX" or "NUL"
+               || (stem.Length == 4 && (stem.StartsWith("COM", StringComparison.Ordinal) || stem.StartsWith("LPT", StringComparison.Ordinal)) && char.IsAsciiDigit(stem[3]));
+    }
 
     public void Dispose() => _http.Dispose();
 }

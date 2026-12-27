@@ -315,7 +315,10 @@ scheduled install` in the service log).
 Web sources use the agent's own HTTP client as LocalSystem, which does **not** pick up a user's
 Internet Options proxy.
 
-- Set `ProxyUrl` (for example `http://proxy.contoso.com:8080`) for the agent's own downloads.
+- Set `ProxyUrl` (for example `http://proxy.contoso.com:8080`) for the agent's own downloads. One address only: a list
+  (`proxy1:8080;proxy2:8080`) or the `http=proxy:8080` form cannot be used. The agent then uses the system proxy and logs
+  *The setting ProxyUrl (…) is not a usable proxy address*; a publish that contains such a value is refused with a
+  message naming `ProxyUrl`.
 - `ProxyUrl` does not configure winget. Configure winget's proxy separately (for example
   `winget settings` / `--proxy`, or a machine-wide `WinHTTP` proxy set with
   `netsh winhttp set proxy`), and remember that it must apply to the SYSTEM account.
@@ -360,7 +363,8 @@ Internet Options proxy.
 Windows Installer runs one installation at a time; while Windows Update, Intune or a setup someone started
 installs, every MSI-based installer is refused with 1618 (winget: 0x8A150102, *Another installation is
 already in progress*). From the release after 1.1.48 the service looks before each install, at the update's turn and before
-it asks anyone to close an application: while the `Global\_MSIExecute` mutex exists it keeps the turn,
+it asks anyone to close an application: while the `Global\_MSIExecute` mutex exists (since the release after
+1.1.60 only together with a running Windows Installer service, an `msiexec.exe` in session 0) it keeps the turn,
 looks again every 10 seconds for up to 15 minutes, and the tray's card says *Waiting for another
 installation to finish*. The service log names who holds Windows Installer when the wait begins
 (*Windows Installer is in use by msiexec.exe pid … started by …*, every msiexec except the service
@@ -372,6 +376,13 @@ failure)*, Warning). That is no failure: no retry used up, no "failed" toast, no
 user's deferrals untouched; *Install now* tries at once. A take-over (`WingetReplaceOnMismatch`) whose
 install is refused after the old version was removed is the exception: that is reported as a failure,
 because the application is missing then.
+
+Since the release after 1.1.60 this does not go on unseen: when Windows Installer has been busy at every attempt
+for a day (at least six of them), the next one is reported as a failure, with toast, history entry and
+InstallFailed event: *Windows Installer was in use by another installation at each of the last 58 attempts, over
+25 hours, so X was not updated. In use by msiexec.exe (pid …, session …, started by …).* No installation takes
+that long, so look for a hung one: the pid and its parent say whose it is, the service log has its command line,
+and a restart ends it.
 
 ### "winget's 1.142.0 package installs 1.141.2; waiting for a corrected package"
 
@@ -744,9 +755,24 @@ deleted key is logged at Warning with its path, display name, version, product c
 Installer state that justified it; when nothing qualifies, the failure says *no stale Windows Installer
 registration found for it*.
 
-As LocalSystem the take-over first asks `winget show --id <id> --exact --scope machine` which installer the
-install would select. *No applicable installer*: nothing is uninstalled, the current install is left in
-place. An **MSIX** installer (PowerShell 7.7: the manifest has nothing else and declares no scope): the
+Nothing is uninstalled before the replacement is known to be there:
+
+1. `winget show`, with the filter the install will use (`--scope machine` as LocalSystem; `--scope user`,
+   then `--installer-type msix` in a user's session), must succeed and name an installer. *No applicable
+   installer*, any other failure, a timeout: the current install is left in place. (Agents up to 1.1.60 went
+   ahead as LocalSystem when winget gave no answer.)
+2. The new installer is downloaded with `winget download` into the folder where winget's install looks for it,
+   unless it already is there; the log says *is ready in ...*. When the download fails or its SHA-256 is not the
+   manifest's, the current install is left in place.
+3. What cannot be downloaded ahead - winget streams an MSIX package, a manifest may prohibit the download, an old
+   winget has no `download` - is only asked for: one byte of the installer's URL, through the configured proxy.
+   *404*/*410*: the current install is left in place. No connection: the same. Any other answer proves
+   nothing about winget's own download, and the take-over goes on.
+
+When the reason is the network, the update is held and tried again like any other
+(*The network was unavailable*), not counted as a failure.
+
+As LocalSystem an **MSIX** installer (PowerShell 7.7: the manifest has nothing else and declares no scope): the
 install runs `winget install ... --scope machine --installer-type msix`, which stages the package and
 provisions it for all users (as SYSTEM, registration is deferred to each user); `--custom`/`--override`
 from `WingetExtraArgs` are left off that install (an MSIX package takes no installer switches - drop
@@ -764,9 +790,16 @@ For PowerShell this means `C:\Program Files\PowerShell\7` goes away with the MSI
 in each user's package registration, so scheduled tasks and scripts that run `pwsh` as SYSTEM lose it.
 
 Caveat: it is off by default because the uninstall comes first. Between the two steps the application
-is not installed, and if the install then fails the device is left without it until the next scan
-repairs it; the error says so explicitly (*The previous install was removed; installing ... failed
-... The application may now be missing on this device.*). The uninstall never passes `--purge`, so
+is not installed. If the install then fails, the error says so (*The previous install was removed;
+installing ... failed ... The application may now be missing on this device; it will be installed
+again.*), and the agent keeps that on record (`ReinstallOwed` in `state.json`, written before the
+uninstall, so a restart in the middle does not lose it). The card reads *Removed for its update and not
+installed right now*, scans that find nothing keep the update, and the agent runs a plain `winget install`
+in the same scope: after 45 minutes at the earliest, up to three failures in a row, then only when the user
+picks *Install* on the card. The record ends when the application is installed again, by whomever, when it
+leaves the configuration, or 7 days after the removal, so an application the user has decided to do without
+does not come back for ever; until then, removing it by hand does not stop the agent (disable the
+application instead). The uninstall never passes `--purge`, so
 winget leaves the user's data alone, but a product that keeps its settings inside its install
 directory can still lose them.
 
@@ -807,8 +840,9 @@ Machine-wide installs are the service's job (LocalSystem, session 0, never a pro
 - **Never a machine-wide installer per user.** The fallbacks' `winget install` runs with
   `--scope user`, then with `--installer-type msix` (MSIX installs are per user and never elevate),
   never without a filter. When winget has neither (`0x8A150010`), the update fails without running
-  anything. The take-over checks this with `winget show` before it uninstalls, so it never removes
-  an application it could not put back.
+  anything. The take-over checks this with `winget show` before it uninstalls, so it does not remove
+  an application winget has no such installer for; an install that has to be made up for later
+  (*Removed for its update*) uses the same two filters.
 - **Never a portable copy instead of an update.** Before the `--scope user` attempt the agent asks
   `winget show --scope user` which installer that selects. When it is a portable package (Notepad++
   and VLC only offer a portable zip in user scope) the attempt is skipped and only the MSIX attempt
@@ -920,6 +954,11 @@ If the prompt still reappears straight after **Close apps and update**:
 - The service only closes processes for a user request that is less than an hour old, or when
   `ForceCloseAtDeadline = 1` and the grace period has run out. Anything else keeps asking the user,
   by design.
+- Since the release after 1.1.60 the request covers only what was running at the click. An application opened
+  again while the update waited for its turn is asked about once more (service log: *chrome (pid …) started after
+  the user chose Close apps and update; not closing it for that, asking again*). When the same happens after the
+  second click, the update fails with `… started again` and nothing is closed: something relaunches the
+  application by itself, or the user went on working in it. The update's button tries again.
 
 ## An update is stuck on "Waiting for you to close"
 
@@ -1211,9 +1250,15 @@ The decision is printed as one of `UpToDate`, `ChannelMismatch`, `PinnedByTarget
 - The feed host is unreachable from the SYSTEM account. With `AgentUpdateFeedUrl` pointing at GitHub
   that means `api.github.com`, `github.com` and `objects.githubusercontent.com`; leave the value empty
   to use the cloud API's mirror instead on locked-down networks.
+- The feed URL, or the `packageUrl` in the manifest, is not `https`; the reason says so.
 - The feed URL is a GitHub **HTML page** (`github.com/<owner>/<repo>/releases/latest`) rather than the
   API URL (`api.github.com/repos/<owner>/<repo>/releases/latest`), or the repository is private - no
   token is ever sent, so private repositories must be mirrored.
+
+### The download stalls
+
+A package download on which nothing arrives for two minutes is given up (`Failed`, *The download stalled*) and tried again
+after 30 minutes. A slow download that still moves is not cut off.
 
 ### It downloads but fails verification
 

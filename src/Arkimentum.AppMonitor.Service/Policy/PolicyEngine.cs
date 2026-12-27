@@ -1,4 +1,5 @@
 using Arkimentum.AppMonitor.Models;
+using Arkimentum.AppMonitor.Native;
 using Arkimentum.AppMonitor.Versioning;
 
 namespace Arkimentum.AppMonitor.Service.Policy;
@@ -30,6 +31,11 @@ public enum TurnAction
     PromptClose,
     /// <summary>Blocked, but another queued install can start now: let it go first and stay queued.</summary>
     Yield,
+    /// <summary>
+    /// Processes started after the user's second "Close apps and update" in a row are in the way again: end the attempt as
+    /// failed, naming them, instead of asking forever (<see cref="PolicyEngine.IsCloseRequestOvertakenAgain"/>).
+    /// </summary>
+    StartedAgain,
 }
 
 public readonly record struct PolicyAction(PolicyActionKind Kind, NotificationKind Notification = NotificationKind.Info)
@@ -57,7 +63,7 @@ public sealed record MergeSummary(int Added, int Updated, int Resolved, int Remo
 /// </summary>
 public static class PolicyEngine
 {
-    public const int MaxAutomaticRetries = 3;
+    public const int MaxAutomaticRetries = PendingUpdate.MaxAutomaticRetries;
     /// <summary>
     /// The least time between a failed install and the automatic retry of the same version (see <see cref="Merge"/>).
     /// Every scan used to retry, and scans come seconds apart when the tray asks for them (sign-in, "Check now", after
@@ -86,6 +92,14 @@ public static class PolicyEngine
     /// something outside AppMonitor installed, and each one used up a retry and raised a "failed" toast.
     /// </summary>
     public static readonly TimeSpan InstallerBusyRetryDelay = TimeSpan.FromMinutes(10);
+    /// <summary>
+    /// A Windows Installer that never becomes free is reported after all, like a network that stays away
+    /// (<see cref="MaxNetworkHolds"/>): once at least <see cref="MaxInstallerBusyHolds"/> attempts in a row found it busy and
+    /// the first of them is <see cref="InstallerBusyLimit"/> old, the next one is a failure (history, event, toast, retry
+    /// count). A hung installation, or a program that merely pretends one is running, must not hold every update back unseen.
+    /// </summary>
+    public const int MaxInstallerBusyHolds = 6;
+    public static readonly TimeSpan InstallerBusyLimit = TimeSpan.FromHours(24);
     /// <summary>
     /// How long an update whose winget package turned out mislabeled at its install turn (<see cref="MarkMislabeled"/>)
     /// waits before the next automatic turn checks the package again. Upstream fixes take days (VS Code 1.142.0: over a
@@ -163,7 +177,8 @@ public static class PolicyEngine
     /// policy names one (a changed <see cref="AppPolicy.Context"/>); with the context on Auto, once the inventory shows the
     /// application somewhere, those where it does not show it - for users only the connected ones
     /// (<paramref name="connectedSids"/>), the others' registry is not loaded. An Auto application the inventory shows
-    /// nowhere is checked in every context instead and rules nothing out. Pure.
+    /// nowhere is checked in every context instead and rules nothing out. On Auto an application the take-over removed
+    /// (<see cref="PendingUpdate.ReinstallOwed"/>) is not ruled out for being missing where it is still to be installed. Pure.
     /// </summary>
     public static IReadOnlyList<string> RuledOutKeys(IEnumerable<PendingUpdate> tracked, AppPolicy app, bool foundMachineWide,
         IReadOnlyCollection<string> foundForSids, IReadOnlyCollection<string> connectedSids) =>
@@ -171,7 +186,7 @@ public static class PolicyEngine
         {
             InstallContext.System => u.Context == InstallContext.User,
             InstallContext.User => u.Context == InstallContext.System,
-            _ when !foundMachineWide && foundForSids.Count == 0 => false,
+            _ when u.ReinstallOwed is not null || (!foundMachineWide && foundForSids.Count == 0) => false,
             _ => u.Context == InstallContext.System
                 ? !foundMachineWide
                 : u.UserSid is { } sid && connectedSids.Contains(sid, StringComparer.OrdinalIgnoreCase) && !foundForSids.Contains(sid, StringComparer.OrdinalIgnoreCase),
@@ -206,7 +221,7 @@ public static class PolicyEngine
             if (VersionComparer.Compare(system.Result.AvailableVersion, o.Result.AvailableVersion) < 0) continue;
             if (tracked.TryGetValue(system.Key, out var machineWide) && !CanStillDeliver(machineWide, system.Result.AvailableVersion, scanStarted)) continue;
             if (tracked.TryGetValue(o.Key, out var own)
-                && (own.InstallRequested || own.State is UpdateState.Installing or UpdateState.WaitingForClose
+                && (own.InstallRequested || own.ReinstallOwed is not null || own.State is UpdateState.Installing or UpdateState.WaitingForClose
                     // Installed at this very version: Merge knows why the scan still offers it (a restart pending, nothing to install).
                     || (own.State == UpdateState.Installed && SameVersionText(own.AvailableVersion, o.Result.AvailableVersion)))) continue;
             covered.Add(o);
@@ -256,9 +271,23 @@ public static class PolicyEngine
 
             state.TryGetValue(key, out var existing);
 
+            // Removed by the take-over and still to be installed again (OwedReinstalls): a scan from before the removal says
+            // nothing, a later one that finds the application ends the record.
+            if (existing is { ReinstallOwed: not null, State: not UpdateState.Installing } && r.IsInstalled)
+            {
+                if (OwedReinstalls.ScanPredates(existing, now)) { seen.Add(key); continue; }
+                OwedReinstalls.EndInstalled(existing);
+            }
+
             if (!r.IsInstalled)
             {
-                if (existing is not null && existing.State != UpdateState.Installing)
+                if (existing is { State: not UpdateState.Installing } && OwedReinstalls.KeepMissing(existing, now))
+                {
+                    ApplyPolicy(existing, o.Policy, OwedReinstalls.KeepPackage(existing, r), now);
+                    existing.LastSeenUtc = now;
+                    updated++;
+                }
+                else if (existing is not null && existing.State != UpdateState.Installing)
                 {
                     if (existing.AppRestartPending) restartsEnded.Add(key);
                     state.Remove(key);
@@ -423,6 +452,16 @@ public static class PolicyEngine
             var u = state[key];
             if (u.State == UpdateState.Installing) continue;
             if (u.AppRestartPending) restartsEnded.Add(key);
+            state.Remove(key);
+            removed++;
+        }
+
+        // Applications to be installed again that this scan did not answer for (their user signed out, another copy in the
+        // other context, winget failed): retried like the ones it did, and forgotten after the same time.
+        foreach (var key in state.Keys.ToList())
+        {
+            var u = state[key];
+            if (u.ReinstallOwed is null || u.State == UpdateState.Installing || answered.Contains(key) || OwedReinstalls.KeepMissing(u, now)) continue;
             state.Remove(key);
             removed++;
         }
@@ -604,10 +643,12 @@ public static class PolicyEngine
 
         if (u.IsDeferred(now)) return PolicyAction.None;
 
-        if ((u.AutoInstall || u.InstallRequested) && !blockingProcessesRunning) return new PolicyAction(PolicyActionKind.Install);
+        // An application the take-over removed is installed again whatever its policy says: the user is without it.
+        var automatic = u.AutoInstall || u.InstallRequested || u.ReinstallOwed is not null;
+        if (automatic && !blockingProcessesRunning) return new PolicyAction(PolicyActionKind.Install);
 
         // Both of these need the user to act, so Quiet mode keeps them at the normal cadence.
-        if (blockingProcessesRunning && (u.AutoInstall || u.Mandatory || u.InstallRequested || u.State == UpdateState.WaitingForClose))
+        if (blockingProcessesRunning && (automatic || u.Mandatory || u.State == UpdateState.WaitingForClose))
             return notificationDue ? new PolicyAction(PolicyActionKind.PromptClose, NotificationKind.CloseApplications) : PolicyAction.None;
 
         if (u.Mandatory && u.DeadlineUtc is { } dl && dl - now <= DeadlineWarningWindow)
@@ -633,41 +674,71 @@ public static class PolicyEngine
     /// dialog warns that unsaved work may be lost, and the tray has already closed everything it could reach in its
     /// own session - or deadline enforcement is on and its grace period has run out. Without this the service keeps
     /// re-prompting for processes no tray agent can ever close (elevated, or in another session) and the dialog
-    /// reappears forever.
+    /// reappears forever. The user's click covers only what ran when it was given (<see cref="CloseRequestCovers"/>);
+    /// deadline enforcement, announced with its time, covers all of <paramref name="blocking"/>.
     /// </summary>
-    public static bool MayServiceForceClose(PendingUpdate u, DateTimeOffset now)
+    public static bool MayServiceForceClose(PendingUpdate u, DateTimeOffset now, IReadOnlyCollection<BlockingProcessInfo> blocking)
     {
         if (u.State is UpdateState.Installing or UpdateState.Installed) return false;
-        if (HasForceCloseRequest(u, now)) return true;
+        if (CloseRequestCovers(u, now, blocking)) return true;
         // Both licences must belong to this update cycle: a timestamp from before it was detected (a state file written
         // by an older agent that carried it over to a newer version) was given for something else.
         return u.ForceCloseAtDeadline && u.IsPastDeadline(now) && u.ForceCloseAtUtc is { } at && at >= u.FirstDetectedUtc && now >= at;
     }
 
-    /// <summary>True while a "Close apps and update" from this update cycle is less than <see cref="ForceCloseRequestWindow"/> old.</summary>
+    /// <summary>
+    /// True while a "Close apps and update" from this update cycle is less than <see cref="ForceCloseRequestWindow"/> old.
+    /// One from the future does not count: the clock was set back since, and process start times say nothing about which
+    /// came first any more.
+    /// </summary>
     public static bool HasForceCloseRequest(PendingUpdate u, DateTimeOffset now) =>
-        u.ForceCloseRequestedUtc is { } requested && requested >= u.FirstDetectedUtc && now - requested <= ForceCloseRequestWindow;
+        u.ForceCloseRequestedUtc is { } requested && requested >= u.FirstDetectedUtc && requested <= now && now - requested <= ForceCloseRequestWindow;
+
+    /// <summary>
+    /// Whether the user's "Close apps and update" is in force and covers every one of <paramref name="blocking"/>
+    /// (<see cref="CloseRequestScope"/>). An application the user opened again after the click, while other installs or a
+    /// busy Windows Installer held this one up, is not covered: closing it would lose work nobody agreed to lose.
+    /// </summary>
+    public static bool CloseRequestCovers(PendingUpdate u, DateTimeOffset now, IReadOnlyCollection<BlockingProcessInfo> blocking) =>
+        u.ForceCloseRequestedUtc is { } requested && HasForceCloseRequest(u, now) && CloseRequestScope.NotCovered(blocking, requested).Count == 0;
+
+    /// <summary>
+    /// Whether the "Close apps and update" in force already is the user's answer to being asked again
+    /// (<see cref="PendingUpdate.CloseAskedAgainUtc"/>). When it too is overtaken by newer processes, something starts them
+    /// again by itself (or the user keeps using the application): asking once more would go on forever. The earlier
+    /// question counts only within this update cycle, after its last failure and for <see cref="ForceCloseRequestWindow"/>.
+    /// Never for an update whose deadline enforces the close: its countdown ends the asking.
+    /// </summary>
+    public static bool IsCloseRequestOvertakenAgain(PendingUpdate u, DateTimeOffset now) =>
+        HasForceCloseRequest(u, now)
+        && u.CloseAskedAgainUtc is { } asked && asked <= u.ForceCloseRequestedUtc
+        && asked >= u.FirstDetectedUtc && (u.FailedAtUtc is not { } failed || asked > failed) && now - asked <= ForceCloseRequestWindow
+        && !(u.ForceCloseAtDeadline && u.IsPastDeadline(now));
 
     /// <summary>
     /// Forgets a forced-close time or a "Close apps and update" that predates the current update cycle, the way
     /// <see cref="Merge"/> clears both when a cycle starts. Older agents did not clear them when a newer version
-    /// superseded a pending one, so a state file can still carry them. Returns true when something was cleared.
+    /// superseded a pending one, so a state file can still carry them. With <paramref name="now"/> also a "Close apps and
+    /// update" from the future (<see cref="HasForceCloseRequest"/>): once the clock that was set back has caught up with it,
+    /// an application opened in between would look as if it had been running at the click. Returns true when something was
+    /// cleared.
     /// </summary>
-    public static bool ClearStaleForceClose(PendingUpdate u)
+    public static bool ClearStaleForceClose(PendingUpdate u, DateTimeOffset? now = null)
     {
         var cleared = false;
         if (u.ForceCloseAtUtc is { } at && at < u.FirstDetectedUtc) { u.ForceCloseAtUtc = null; cleared = true; }
-        if (u.ForceCloseRequestedUtc is { } requested && requested < u.FirstDetectedUtc) { u.ForceCloseRequestedUtc = null; cleared = true; }
+        if (u.ForceCloseRequestedUtc is { } requested && (requested < u.FirstDetectedUtc || requested > now)) { u.ForceCloseRequestedUtc = null; cleared = true; }
         return cleared;
     }
 
     /// <summary>
     /// Whether an update would really start installing at its turn: it is installing already, nothing of it is
-    /// running, or the service may close what is (see <see cref="MayServiceForceClose"/>). An update that would only
-    /// ask the user to close something is not ready, and does not hold anyone else up.
+    /// running (<paramref name="blocking"/> is empty), or the service may close what is (see
+    /// <see cref="MayServiceForceClose"/>). An update that would only ask the user to close something is not ready, and
+    /// does not hold anyone else up.
     /// </summary>
-    public static bool IsReadyToInstall(PendingUpdate u, DateTimeOffset now, bool blockingProcessesRunning) =>
-        u.State == UpdateState.Installing || !blockingProcessesRunning || MayServiceForceClose(u, now);
+    public static bool IsReadyToInstall(PendingUpdate u, DateTimeOffset now, IReadOnlyCollection<BlockingProcessInfo> blocking) =>
+        u.State == UpdateState.Installing || blocking.Count == 0 || MayServiceForceClose(u, now, blocking);
 
     /// <summary>
     /// What an update does when its turn comes: it holds the install lock, so nothing else is installing, and this
@@ -675,12 +746,15 @@ public static class PolicyEngine
     /// application and the only place anything is closed for them, so a closed application is never left waiting
     /// behind other installs. <paramref name="anotherInstallReady"/> is whether another queued install would start
     /// as soon as this one lets go; a blocked update then gives up its turn instead of asking - it stays queued, and
-    /// the prompt comes once nothing is left ahead of it.
+    /// the prompt comes once nothing is left ahead of it. <paramref name="blocking"/> is what runs right now: a "Close
+    /// apps and update" that does not cover all of it closes nothing, and the user is asked again - once
+    /// (<see cref="IsCloseRequestOvertakenAgain"/>).
     /// </summary>
-    public static TurnAction DecideAtTurn(PendingUpdate u, DateTimeOffset now, bool blockingProcessesRunning, bool anotherInstallReady)
+    public static TurnAction DecideAtTurn(PendingUpdate u, DateTimeOffset now, IReadOnlyCollection<BlockingProcessInfo> blocking, bool anotherInstallReady)
     {
-        if (!blockingProcessesRunning) return TurnAction.Install;
-        if (MayServiceForceClose(u, now)) return TurnAction.CloseAndInstall;
+        if (blocking.Count == 0) return TurnAction.Install;
+        if (MayServiceForceClose(u, now, blocking)) return TurnAction.CloseAndInstall;
+        if (IsCloseRequestOvertakenAgain(u, now)) return TurnAction.StartedAgain;
         return anotherInstallReady ? TurnAction.Yield : TurnAction.PromptClose;
     }
 
@@ -748,6 +822,7 @@ public static class PolicyEngine
     /// </summary>
     public static bool MayPrefetch(PendingUpdate u) =>
         u.Source == UpdateSource.Winget
+        && u.ReinstallOwed is null
         && Providers.WingetPrefetch.IsNameableVersion(u.AvailableVersion)
         && !string.Equals(u.PrefetchSkippedVersion, u.AvailableVersion, StringComparison.OrdinalIgnoreCase);
 
@@ -777,7 +852,7 @@ public static class PolicyEngine
     /// install it, exactly as the tick would not have. Pure.
     /// </summary>
     public static bool InstallsWhenUnblocked(PendingUpdate u, DateTimeOffset now) =>
-        u.State == UpdateState.Scheduled || u.IsPastDeadline(now) || (!u.IsDeferred(now) && (u.AutoInstall || u.InstallRequested));
+        u.State == UpdateState.Scheduled || u.IsPastDeadline(now) || (!u.IsDeferred(now) && (u.AutoInstall || u.InstallRequested || u.ReinstallOwed is not null));
 
     /// <summary>The installer of the offered version is on disk at <paramref name="path"/>.</summary>
     public static void MarkPrefetched(PendingUpdate u, string version, string path, DateTimeOffset now)
@@ -832,11 +907,15 @@ public static class PolicyEngine
     public static PolicyAction HoldPromptForTurn(PolicyAction action, bool installAhead) =>
         action.Kind == PolicyActionKind.PromptClose && installAhead ? PolicyAction.None : action;
 
-    /// <summary>Records that a user pressed "Close apps and update" for this update.</summary>
-    public static void RequestForcedClose(PendingUpdate u, DateTimeOffset now)
+    /// <summary>
+    /// Records that a user pressed "Close apps and update" for this update: at <paramref name="clickedUtc"/> as the tray
+    /// agent reports it, or at <paramref name="now"/> when it does not say. A reported time can only narrow what the click
+    /// covers, never extend it: one later than now counts as now.
+    /// </summary>
+    public static void RequestForcedClose(PendingUpdate u, DateTimeOffset now, DateTimeOffset? clickedUtc = null)
     {
         if (u.State is UpdateState.Installed) return;
-        u.ForceCloseRequestedUtc = now;
+        u.ForceCloseRequestedUtc = clickedUtc is { } clicked && clicked < now ? clicked : now;
     }
 
     /// <summary>Applies a user deferral. Returns false (and leaves the update untouched) when the request is not allowed.</summary>
@@ -958,6 +1037,7 @@ public static class PolicyEngine
         u.State = UpdateState.Installed;
         u.InstalledAtUtc = now;
         u.LastError = null;
+        u.ReinstallOwed = null;
         // The failures before it are over; the next version starts with all its automatic retries.
         u.FailureCount = 0;
         u.FailedAtUtc = null;
@@ -1007,6 +1087,7 @@ public static class PolicyEngine
         u.RebootPending = false;
         u.AppRestartPending = false;
         u.LastError = null;
+        u.ReinstallOwed = null;
         u.ForceCloseAtUtc = null;
         u.ForceCloseRequestedUtc = null;
         u.InstallRequested = false;
@@ -1101,8 +1182,9 @@ public static class PolicyEngine
     /// The attempt found Windows Installer busy with another installation - the wait at the install turn ran out, or the
     /// installer was refused with MSI 1618 (<see cref="InstallResult.InstallerBusy"/>) - so nothing was installed. Not a
     /// failure: no <see cref="PendingUpdate.FailureCount"/>, no error, the user's deferrals, "Install now" and a "Close
-    /// apps and update" untouched. An announced forced close ends with the attempt: the user may well have reopened the
-    /// application by the next one, and is then asked, and given the grace period, again. The update goes back to
+    /// apps and update" untouched (it covers nothing the user opened since, see <see cref="CloseRequestCovers"/>). An
+    /// announced forced close ends with the attempt: the user may well have reopened the application by the next one, and
+    /// is then asked, and given the grace period, again. The update goes back to
     /// Available (a queued or running attempt) and is not tried again automatically before
     /// <see cref="InstallerBusyRetryDelay"/> has passed (see <see cref="Decide"/>); with
     /// <see cref="PendingUpdate.InstallRequested"/>, auto-install or a passed deadline it then installs as before.
@@ -1111,9 +1193,19 @@ public static class PolicyEngine
     {
         if (u.State is UpdateState.Installing or UpdateState.Scheduled) u.State = UpdateState.Available;
         u.InstallerBusyUntilUtc = now + InstallerBusyRetryDelay;
+        u.InstallerBusySinceUtc ??= now;
+        u.InstallerBusyRefusals++;
         u.ForceCloseAtUtc = null;
         ClearInstallProgress(u);
     }
+
+    /// <summary>
+    /// Whether an attempt that found Windows Installer busy is to be held (<see cref="MarkInstallerBusy"/>) or, Windows
+    /// Installer having been busy for too long, counted as a failure after all: at least <see cref="MaxInstallerBusyHolds"/>
+    /// such attempts in a row before this one and the first of them at least <see cref="InstallerBusyLimit"/> ago. Pure.
+    /// </summary>
+    public static bool HoldsForInstaller(PendingUpdate u, DateTimeOffset now) =>
+        u.InstallerBusyRefusals < MaxInstallerBusyHolds || u.InstallerBusySinceUtc is not { } since || now - since < InstallerBusyLimit;
 
     /// <summary>
     /// Whether an attempt the network refused (<see cref="InstallResult.NetworkUnavailable"/>) is to be held
@@ -1142,8 +1234,14 @@ public static class PolicyEngine
         ClearInstallProgress(u);
     }
 
+    /// <summary>
+    /// Ends the runs of attempts the network or a busy Windows Installer refused: an install, a failure and a newer version
+    /// end both alike. (<see cref="PendingUpdate.InstallerBusyUntilUtc"/> is cleared by the callers.)
+    /// </summary>
     private static void ClearNetworkHold(PendingUpdate u)
     {
+        u.InstallerBusySinceUtc = null;
+        u.InstallerBusyRefusals = 0;
         // The hold's reason goes with it, unless a failure has written its own since.
         if (u.NetworkRefusals > 0 && u.State != UpdateState.Failed) u.LastError = null;
         u.NetworkRetryUtc = null;
@@ -1220,10 +1318,14 @@ public static class PolicyEngine
     /// <summary>
     /// Parks the update until the blocking processes are gone. <paramref name="details"/> is what the service (SYSTEM)
     /// could read about each instance, so the tray dialog can say which of them it is not able to close itself.
+    /// The user is asked now, so an earlier "Close apps and update" ends here and only the new answer counts; when it was
+    /// overtaken by processes started since, that is remembered (<see cref="PendingUpdate.CloseAskedAgainUtc"/>).
     /// </summary>
     public static void MarkWaitingForClose(PendingUpdate u, IReadOnlyList<string> blocking, DateTimeOffset now, bool scheduleForcedClose,
         IReadOnlyList<BlockingProcessInfo>? details = null)
     {
+        if (HasForceCloseRequest(u, now) && details is not null && !CloseRequestCovers(u, now, details)) u.CloseAskedAgainUtc = now;
+        if (u.ForceCloseRequestedUtc <= now) u.ForceCloseRequestedUtc = null; // not a click that came in since the turn looked
         u.State = UpdateState.WaitingForClose;
         u.BlockingProcesses = [.. blocking];
         if (details is not null) u.BlockingDetails = [.. details];

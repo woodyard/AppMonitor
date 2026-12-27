@@ -57,6 +57,14 @@ public sealed class ProviderOptions
     public Func<SystemInstallHandOverRequest, CancellationToken, Task<SystemInstallHandOverReply?>>? SystemInstallHandOver { get; set; }
 
     /// <summary>
+    /// Told by the take-over right before it removes the installed copy (with what has to be installed again), and with
+    /// null when that copy turned out to be still there. The service records it, so that a stop or a crash between the
+    /// removal and the install does not leave the device without the application; the tray agent passes it on. Null: nobody
+    /// is told, and only the result says what is owed (<see cref="InstallResult.ReinstallOwed"/>).
+    /// </summary>
+    public Func<OwedReinstall?, Task>? ReinstallOwedChanged { get; set; }
+
+    /// <summary>
     /// The folder winget writes installer logs to (<c>--log &lt;file&gt;</c> on every run that installs or uninstalls, see
     /// <see cref="Install.InstallerLogs"/>; pruned before each install). Null: no <c>--log</c>, as in scripted tests. The
     /// service uses <c>&lt;LogDirectory&gt;\Installers</c>, the tray its own log folder's <c>Installers</c>.

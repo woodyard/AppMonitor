@@ -3,6 +3,7 @@ using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text.RegularExpressions;
 using Arkimentum.AppMonitor.Models;
+using Arkimentum.AppMonitor.Networking;
 using Arkimentum.AppMonitor.Providers;
 using Microsoft.Extensions.Logging;
 
@@ -650,9 +651,9 @@ public sealed class InstallProgressTracker : IProgress<string>, IDisposable
             ConnectTimeout = ContentLengthTimeout,
             UseCookies = false,
         };
-        if (!string.IsNullOrWhiteSpace(proxyUrl))
+        if (ProxyAddress.Create(proxyUrl, useDefaultCredentials: true) is { } proxy)
         {
-            handler.Proxy = new WebProxy(proxyUrl) { UseDefaultCredentials = true };
+            handler.Proxy = proxy;
             handler.UseProxy = true;
         }
         return handler;

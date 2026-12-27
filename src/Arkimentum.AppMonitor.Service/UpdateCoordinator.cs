@@ -388,8 +388,9 @@ public sealed class UpdateCoordinator : IAsyncDisposable
                     {
                         var policy = systemApps.First(a => a.AppId.Equals(r.AppId, StringComparison.OrdinalIgnoreCase));
                         outcomes.Add(new ScanOutcome(r, policy, InstallContext.System, null));
+                        // Only what was answered: a check that ended without a result says nothing about its application.
+                        checkedKeys.Add(PendingUpdate.MakeKey(policy.AppId, InstallContext.System, null));
                     }
-                    foreach (var a in systemApps) checkedKeys.Add(PendingUpdate.MakeKey(a.AppId, InstallContext.System, null));
                 }
             };
 
@@ -701,8 +702,9 @@ public sealed class UpdateCoordinator : IAsyncDisposable
 
             foreach (var u in _state.Updates.Values.Where(u => u.IsActive).ToList())
             {
+                // Also for an update that waits for its install turn: a clock set back has to be noticed before it catches up.
+                if (PolicyEngine.ClearStaleForceClose(u, now)) changed = true;
                 lock (_installsInFlight) { if (_installsInFlight.Contains(u.Key)) continue; }
-                if (PolicyEngine.ClearStaleForceClose(u)) changed = true;
                 // A per-user update whose user has no tray agent (signed out, or the agent restarting) can neither be asked
                 // about nor installed, and has no session to look for its processes in: it waits, tracked, for the agent.
                 if (!TryGetProcessScope(u, out var sessionId))
@@ -723,7 +725,7 @@ public sealed class UpdateCoordinator : IAsyncDisposable
 
                 // Detailed, because only the service (SYSTEM) can read the session and the elevation of a process the
                 // tray agent cannot even open; the tray needs both to explain the list in the close-apps prompt.
-                var details = ProcessHelper.GetRunningDetails(u.ProcessNames, sessionId);
+                var details = ProcessHelper.GetRunningDetails(u.ProcessesToClose(), sessionId);
                 var blocking = details.Select(d => d.ProcessName).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
                 if (!blocking.SequenceEqual(u.BlockingProcesses, StringComparer.OrdinalIgnoreCase)) { u.BlockingProcesses = [.. blocking]; changed = true; }
                 if (!SameDetails(u.BlockingDetails, details)) { u.BlockingDetails = [.. details]; changed = true; }
@@ -751,7 +753,7 @@ public sealed class UpdateCoordinator : IAsyncDisposable
                         // A forced close is queued like any install: the processes are closed when its turn comes,
                         // right before the installer starts, never while other installs are still ahead of it.
                         toInstall.Add(u);
-                        if (PolicyEngine.IsReadyToInstall(u, now, blocking.Count > 0)) readyInstallQueued = true;
+                        if (PolicyEngine.IsReadyToInstall(u, now, details)) readyInstallQueued = true;
                         break;
                     case PolicyActionKind.PromptClose:
                         // The installer is not on disk yet: the install turn downloads it first, while the application keeps
@@ -833,6 +835,9 @@ public sealed class UpdateCoordinator : IAsyncDisposable
     private InstallTurnPriority TurnPriorityOf(PendingUpdate u, DateTimeOffset now) =>
         InstallTurnPriority.For(u, InstallHistory.ExpectedSeconds(_state.InstallHistory, u), now);
 
+    /// <summary>Whether any update is queued for, or in, its install turn. An update's own state shows the result a little earlier.</summary>
+    public bool InstallTurnsPending { get { lock (_installsInFlight) return _installsInFlight.Count > 0; } }
+
     /// <param name="admitted">Runs synchronously once <paramref name="key"/> is admitted (not already in flight), before the work starts.</param>
     private Task RunGuardedAsync(Func<Task> work, string key, CancellationToken ct, Action? admitted = null)
     {
@@ -877,7 +882,7 @@ public sealed class UpdateCoordinator : IAsyncDisposable
             if (Get(k) is not { } other) continue;
             if (other.State == UpdateState.Installing) return true;
             if (!TryGetProcessScope(other, out var sessionId)) continue;
-            if (PolicyEngine.IsReadyToInstall(other, now, ProcessHelper.GetRunning(other.ProcessNames, sessionId).Count > 0)) return true;
+            if (PolicyEngine.IsReadyToInstall(other, now, ProcessHelper.GetRunningDetails(other.ProcessesToClose(), sessionId))) return true;
         }
         return false;
     }
@@ -889,12 +894,13 @@ public sealed class UpdateCoordinator : IAsyncDisposable
     /// <summary>
     /// Closes what blocks <paramref name="u"/> when its turn has come and <see cref="PolicyEngine.MayServiceForceClose"/>
     /// allows it. After "Close apps and update" the tray has already closed everything in its own session, so what is
-    /// left is terminated straight away; deadline enforcement first asks the tray agents to close the windows
-    /// gracefully. Returns false when something survived (the update has then been failed; see TerminateBlockingAsync).
+    /// left is terminated straight away, as far as it ran when the user chose that; deadline enforcement first asks the
+    /// tray agents to close the windows gracefully. Returns false when something survived (the update has then been
+    /// failed; see TerminateBlockingAsync).
     /// </summary>
     private async Task<bool> CloseBlockingAtTurnAsync(PendingUpdate u, int? sessionId, IReadOnlyList<BlockingProcessInfo> details, DateTimeOffset now, CancellationToken ct)
     {
-        var userChose = PolicyEngine.HasForceCloseRequest(u, now);
+        var userChose = PolicyEngine.CloseRequestCovers(u, now, details);
         _logger.LogWarning("{App}: closing {Processes} before the install ({Reason})", u.DisplayName, BlockingProcessInfo.Describe(details),
             userChose ? "the user chose Close apps and update" : "deadline enforcement");
         if (!userChose)
@@ -906,7 +912,7 @@ public sealed class UpdateCoordinator : IAsyncDisposable
             var closeTasks = targets.Select(async c =>
             {
                 // Path entries (executables an installer named) stay qualified, so the tray closes only those very files.
-                var msg = new CloseProcessesMessage { UpdateKey = u.Key, ProcessNames = [.. ProcessSelector.Qualify(still, u.ProcessNames)], Force = true, GracefulWaitSeconds = 30 };
+                var msg = new CloseProcessesMessage { UpdateKey = u.Key, ProcessNames = [.. ProcessSelector.Qualify(still, u.ProcessesToClose())], Force = true, GracefulWaitSeconds = 30 };
                 var tcs = new TaskCompletionSource<ProcessesClosedMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
                 _pendingCloses[msg.MessageId] = (tcs, c.ConnectionId);
                 try
@@ -922,7 +928,7 @@ public sealed class UpdateCoordinator : IAsyncDisposable
 
         // Whatever the agents reported back, anything still alive is out of their reach (elevated, or in a session
         // they do not own). The service runs as SYSTEM, so it can end it - and must, or we prompt again forever.
-        return await TerminateBlockingAsync(u, sessionId, ct).ConfigureAwait(false);
+        return await TerminateBlockingAsync(u, sessionId, userChose ? u.ForceCloseRequestedUtc : null, ct).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -932,18 +938,19 @@ public sealed class UpdateCoordinator : IAsyncDisposable
     /// not be ended or came straight back, because prompting the user again for a process no one in their session can
     /// close is the loop this exists to break.
     /// </summary>
-    private async Task<bool> TerminateBlockingAsync(PendingUpdate u, int? sessionId, CancellationToken ct)
+    /// <param name="requestedUtc">When the user chose "Close apps and update", if that is the licence: nothing started since is touched. Null for deadline enforcement.</param>
+    private async Task<bool> TerminateBlockingAsync(PendingUpdate u, int? sessionId, DateTimeOffset? requestedUtc, CancellationToken ct)
     {
         // "Access is denied" from SYSTEM on a plain process means this thread is not SYSTEM right now.
         ImpersonationGuard.RevertIfImpersonating(_logger, $"forced close for {u.DisplayName}");
-        IReadOnlyList<string> closable = u.ProcessNames;
+        IReadOnlyList<string> closable = u.ProcessesToClose();
         if (u.Context == InstallContext.User && u.InUseProcessPaths.Count > 0)
         {
             // What the user's own installer named was the user's then; it has to be so now, too (a path can be started by anyone).
             var configured = _settings.Current.Apps.FirstOrDefault(a => a.AppId.Equals(u.AppId, StringComparison.OrdinalIgnoreCase))?.ProcessNames ?? [];
             closable = UserProcessPaths.Closable(u, configured, OwnProcessPaths(u, u.InUseProcessPaths));
         }
-        var outcome = await ProcessHelper.KillAsync(closable, sessionId, TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+        var outcome = await ProcessHelper.KillAsync(closable, sessionId, TimeSpan.FromSeconds(5), ct, requestedUtc).ConfigureAwait(false);
         if (outcome.Killed.Count == 0 && outcome.Cleared) return true;
 
         foreach (var p in outcome.Killed)
@@ -961,15 +968,27 @@ public sealed class UpdateCoordinator : IAsyncDisposable
         foreach (var p in outcome.Restarted)
             _logger.LogError("{Process} started again while {App} was being installed", p.Describe(), u.DisplayName);
 
-        var message = ProcessHelper.DescribeFailure(outcome, u.DisplayName);
+        await FailAtTurnAsync(u, ProcessHelper.DescribeFailure(outcome, u.DisplayName), ct).ConfigureAwait(false);
+        return false;
+    }
+
+    /// <summary>
+    /// Fails <paramref name="u"/> at its turn, before any installer ran: the retry count, a history entry, a cloud event and
+    /// the "failed" toast, as for an install that failed.
+    /// </summary>
+    private async Task FailAtTurnAsync(PendingUpdate u, string message, CancellationToken ct)
+    {
         _logger.LogError("{App}: {Message}", u.DisplayName, message);
         var at = DateTimeOffset.UtcNow;
         await FinishAsync(u.Key, u, x => PolicyEngine.MarkFailed(x, message, at), x => InstallHistory.Failed(x, message, at), ct).ConfigureAwait(false);
         RecordEvent(ReportedEventKind.InstallFailed, u.AppId, message, u.InstalledVersion, u.AvailableVersion);
         if (_settings.Current.NotificationsEnabled && Get(u.Key) is { } failed)
-            await SendNotificationAsync(failed, NotificationKind.Failed, ct).ConfigureAwait(false);
+        {
+            // Told now; without the time the next policy tick would tell the user the same again.
+            if (await SendNotificationAsync(failed, NotificationKind.Failed, ct).ConfigureAwait(false))
+                await MutateAsync(u.Key, x => x.LastNotifiedUtc = DateTimeOffset.UtcNow, ct).ConfigureAwait(false);
+        }
         RaiseInstallCompleted(Get(u.Key) ?? u, false);
-        return false;
     }
 
     /// <summary>
@@ -1050,6 +1069,7 @@ public sealed class UpdateCoordinator : IAsyncDisposable
         var turn = await turnWait.ConfigureAwait(false);
         InstallResult result;
         DateTimeOffset? startedUtc = null;
+        var reinstalling = false; // the application was missing before this attempt (PendingUpdate.ReinstallOwed)
         try
         {
             var u = Get(key);
@@ -1109,10 +1129,10 @@ public sealed class UpdateCoordinator : IAsyncDisposable
             // close to the install as possible. The install then finds the file in winget's download folder and does not
             // download again. A turn that yields to the installs ahead downloads nothing yet; it does so when it would ask.
             if (await PostponeWithoutAgentAsync(u, ct).ConfigureAwait(false) || !TryGetProcessScope(u, out var sessionId)) return;
-            var runningNow = ProcessHelper.GetRunningDetails(u.ProcessNames, sessionId);
+            var runningNow = ProcessHelper.GetRunningDetails(u.ProcessesToClose(), sessionId);
             if (runningNow.Count > 0)
             {
-                var wouldDo = PolicyEngine.DecideAtTurn(u, now, true, AnotherInstallReady(key, now));
+                var wouldDo = PolicyEngine.DecideAtTurn(u, now, runningNow, AnotherInstallReady(key, now));
                 if (PolicyEngine.ShouldPrefetchAtTurn(u, wouldDo, true, PrefetchReady(u, now)) && CanPrefetchFor(u))
                 {
                     if (!await PrefetchAtTurnAsync(u, policy, settings, runningNow, ct).ConfigureAwait(false)) return;
@@ -1153,9 +1173,13 @@ public sealed class UpdateCoordinator : IAsyncDisposable
             // another user used to land here again and again: no tray agent can close either, so the prompt came
             // straight back. For a per-user update it is the user's own session, never null. Session 0 never counts
             // (ProcessHelper.IsBlocking).
-            var details = ProcessHelper.GetRunningDetails(u.ProcessNames, sessionId);
+            // Decided and carried out on a copy, as of now: a "Close apps and update" that comes in, or is withdrawn, in
+            // between must not turn a close limited to what ran at the click into one of everything.
+            u = u.Clone();
+            now = DateTimeOffset.UtcNow;
+            var details = ProcessHelper.GetRunningDetails(u.ProcessesToClose(), sessionId);
             var blocking = details.Select(d => d.ProcessName).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-            var turnAction = PolicyEngine.DecideAtTurn(u, now, blocking.Count > 0, blocking.Count > 0 && AnotherInstallReady(key, now));
+            var turnAction = PolicyEngine.DecideAtTurn(u, now, details, details.Count > 0 && AnotherInstallReady(key, now));
             // A close prompt the tick sent here to download first (PolicyEngine.RoutesPromptToTurn) for an update that does not
             // install by itself: its application was closed meanwhile, and the tick decides what follows, as it always has.
             if (turnAction == TurnAction.Install && !PolicyEngine.InstallsWhenUnblocked(u, now))
@@ -1172,8 +1196,17 @@ public sealed class UpdateCoordinator : IAsyncDisposable
                         u.DisplayName, BlockingProcessInfo.Describe(details));
                     return;
 
+                case TurnAction.StartedAgain:
+                    // Asked again already, and what is in the way started after that answer as well: something restarts it.
+                    var newer = CloseRequestScope.NotCovered(details, u.ForceCloseRequestedUtc ?? now);
+                    await FailAtTurnAsync(u, ProcessHelper.DescribeFailure(new ProcessHelper.KillOutcome([], [], newer), u.DisplayName), ct).ConfigureAwait(false);
+                    return;
+
                 case TurnAction.PromptClose:
                     var enforce = u.IsPastDeadline(now) && u.ForceCloseAtDeadline;
+                    if (PolicyEngine.HasForceCloseRequest(u, now))
+                        _logger.LogInformation("{App}: {Processes} started after the user chose Close apps and update; not closing it for that, asking again",
+                            u.DisplayName, BlockingProcessInfo.Describe(CloseRequestScope.NotCovered(details, u.ForceCloseRequestedUtc!.Value)));
                     _logger.LogInformation("{App}: waiting for the user to close {Processes}{Enforce}", u.DisplayName, BlockingProcessInfo.Describe(details),
                         enforce ? $" (forced close in {u.CloseGracePeriodMinutes} min)" : "");
                     await MutateAsync(key, x => PolicyEngine.MarkWaitingForClose(x, blocking, now, scheduleForcedClose: true, details), ct).ConfigureAwait(false);
@@ -1190,6 +1223,7 @@ public sealed class UpdateCoordinator : IAsyncDisposable
             // The clock starts here, after any wait for the user to close applications: that wait is not the install's.
             var started = DateTimeOffset.UtcNow;
             startedUtc = started;
+            reinstalling = u.ReinstallOwed is not null;
             var expected = InstallHistory.ExpectedSeconds(_state.InstallHistory, u);
             _progress.Begin(key);
             await MutateAsync(key, x => { PolicyEngine.MarkInstalling(x, started, expected); x.BlockingProcesses = []; x.BlockingDetails = []; }, ct).ConfigureAwait(false);
@@ -1211,6 +1245,7 @@ public sealed class UpdateCoordinator : IAsyncDisposable
                 if (u.Source == UpdateSource.Winget && _wingetDownloader is not null)
                     await _wingetDownloader.EnsureAppliedAsync(settings, ct).ConfigureAwait(false);
                 var options = ProviderOptions.From(settings);
+                options.ReinstallOwedChanged = owed => RecordReinstallOwedAsync(key, owed, ct);
                 var providers = ProviderFactory.Create(_loggerFactory, options);
                 var checker = new UpdateChecker(_loggerFactory.CreateLogger<UpdateChecker>(), providers);
                 using var tracker = CreateProgressTracker(key, u, options);
@@ -1262,9 +1297,12 @@ public sealed class UpdateCoordinator : IAsyncDisposable
         await ReleasePrefetchAfterInstallAsync(key, result, ct).ConfigureAwait(false);
 
         // A partial upgrade (above the version before, below the target) is a success for the version it reached; the update
-        // for the target stays pending. Only when the versions bear the provider's word out.
+        // for the target stays pending. Only when the versions bear the provider's word out. An application that was missing
+        // has no version before: any version below the target counts.
         var partial = result.Success && result.PartialUpgrade
-                      && InstallResult.IsPartialUpgrade(snapshot.InstalledVersion, result.InstalledVersion, snapshot.AvailableVersion);
+                      && (InstallResult.IsPartialUpgrade(snapshot.InstalledVersion, result.InstalledVersion, snapshot.AvailableVersion)
+                          || (reinstalling && !string.IsNullOrWhiteSpace(result.InstalledVersion) && !Versioning.VersionComparer.IsUnknown(result.InstalledVersion)
+                              && Versioning.VersionComparer.Compare(result.InstalledVersion, snapshot.AvailableVersion) < 0));
 
         // Defence in depth: never record "installed" when the provider itself tells us the version did not move - unless
         // it says why the old version is still registered: a reboot, or an application restart (a running MSIX package).
@@ -1278,7 +1316,23 @@ public sealed class UpdateCoordinator : IAsyncDisposable
         var doneAt = DateTimeOffset.UtcNow;
         TimeSpan? took = startedUtc is { } began && doneAt >= began ? doneAt - began : null;
         var tookText = took is { } t ? $" in {InstallHistory.FormatDuration(t)}" : "";
-        if (!result.Success && result.InstallerBusy)
+        // Before the holds and the failure below, all of which keep it: the take-over left the application missing.
+        if (!result.Success && (result.ReinstallOwed is not null || Get(key)?.ReinstallOwed is not null))
+        {
+            await MutateAsync(key, x => OwedReinstalls.RecordFailure(x, result, doneAt), ct).ConfigureAwait(false);
+            _logger.LogWarning("{App} is not installed: it was removed for its update and is still to be installed again", snapshot.DisplayName);
+        }
+        else if (!result.Success && reinstalling)
+        {
+            // It is there after all, and the provider did nothing: no failure count, history entry, cloud event or toast.
+            _logger.LogInformation("{App}: {Message}", snapshot.DisplayName, result.Message);
+            await MutateAsync(key, x => OwedReinstalls.MarkFoundInstalled(x, result.InstalledVersion), ct).ConfigureAwait(false);
+            return;
+        }
+        // A Windows Installer that has been busy at every attempt for a day is reported after all, through the failure below.
+        if (!result.Success && result.InstallerBusy && Get(key) is { } refusedLong && !PolicyEngine.HoldsForInstaller(refusedLong, doneAt))
+            result = result with { Message = LongBusyMessage(refusedLong, doneAt, LogWindowsInstallerHolders(refusedLong.DisplayName, ct)) };
+        else if (!result.Success && result.InstallerBusy)
         {
             // Another installation held Windows Installer (MSI 1618) after all - one that started after the turn's look,
             // or a bootstrapper that only starts msiexec later. Nothing was installed and nothing is wrong with the update,
@@ -1348,7 +1402,7 @@ public sealed class UpdateCoordinator : IAsyncDisposable
             RecordEvent(ReportedEventKind.InstallSucceeded, snapshot.AppId,
                 InstallSucceededEventText(snapshot.DisplayName, result, took, snapshot.AvailableVersion), entry.FromVersion, reached);
             if (settings.NotificationsEnabled && settings.ShowInstalledNotifications && Get(key) is { } done)
-                await SendNotificationAsync(done, NotificationKind.Installed, ct, InstalledNotificationNote(done, result)).ConfigureAwait(false);
+                await SendNotificationAsync(done, NotificationKind.Installed, ct, InstalledNotificationNote(done, result, reinstalling)).ConfigureAwait(false);
             RaiseInstallCompleted(Get(key) ?? snapshot, true);
             return;
         }
@@ -1373,7 +1427,7 @@ public sealed class UpdateCoordinator : IAsyncDisposable
             RecordEvent(ReportedEventKind.InstallSucceeded, snapshot.AppId,
                 InstallSucceededEventText(snapshot.DisplayName, result, took, snapshot.AvailableVersion), entry.FromVersion, installedVersion);
             if (settings.NotificationsEnabled && settings.ShowInstalledNotifications && Get(key) is { } done)
-                await SendNotificationAsync(done, NotificationKind.Installed, ct, InstalledNotificationNote(done, result)).ConfigureAwait(false);
+                await SendNotificationAsync(done, NotificationKind.Installed, ct, InstalledNotificationNote(done, result, reinstalling)).ConfigureAwait(false);
             // The take-over provisioned an MSIX package for all users: the signed-in users get it now, not at their next sign-in.
             if (snapshot.Context == InstallContext.System && result.ProvisionedPackageFamilyName is { } family)
                 await RequestPackageRegistrationAsync(snapshot, family, installedVersion, ct).ConfigureAwait(false);
@@ -1402,6 +1456,19 @@ public sealed class UpdateCoordinator : IAsyncDisposable
 
         RaiseInstallCompleted(Get(key) ?? snapshot, result.Success);
     }
+
+    /// <summary>
+    /// The take-over's word on a running install (<see cref="ProviderOptions.ReinstallOwedChanged"/>, or a tray agent's
+    /// <see cref="UserInstallProgressMessage.RemovingInstall"/>): it is about to remove the application, or - with null -
+    /// the application is still there. Written before the removal, so a service stopped in the middle installs it again.
+    /// </summary>
+    private Task RecordReinstallOwedAsync(string key, OwedReinstall? owed, CancellationToken ct) =>
+        MutateAsync(key, x =>
+        {
+            if (x.State != UpdateState.Installing) return;
+            if (owed is null) x.ReinstallOwed = null;
+            else OwedReinstalls.Mark(x, owed, DateTimeOffset.UtcNow);
+        }, ct);
 
     /// <summary>
     /// Asks the tray agent of every signed-in user to register <paramref name="family"/> for its user
@@ -1440,7 +1507,8 @@ public sealed class UpdateCoordinator : IAsyncDisposable
     /// </summary>
     private async Task<bool> HoldMislabeledPackageAsync(PendingUpdate u, AppPolicy policy, AgentSettings settings, CancellationToken ct)
     {
-        if (u.Source != UpdateSource.Winget || u.WingetUncorrelated) return false;
+        // Nothing is installed that the package could turn out to reinstall: any version is better than none.
+        if (u.Source != UpdateSource.Winget || u.WingetUncorrelated || u.ReinstallOwed is not null) return false;
         // An id kept by a state file from before reported ids were checked: nothing is looked up with it.
         if (WingetProvider.SplitIds(u.WingetId).Any(id => !string.IsNullOrWhiteSpace(id) && WingetIdentity.KeepReported(id, policy.WingetId) is null)) return false;
         InstallerVersionCheck? check;
@@ -1473,7 +1541,8 @@ public sealed class UpdateCoordinator : IAsyncDisposable
     /// (<see cref="PendingUpdate.WaitingForInstallerSinceUtc"/>), and the log says who holds Windows Installer. No
     /// "Installing" toast and no install clock: the install has not started. When Windows Installer is still busy after
     /// <see cref="WindowsInstallerWait.MaxWait"/> the turn is handed on and the update is put back for a later attempt
-    /// (<see cref="PolicyEngine.MarkInstallerBusy"/>) - not a failure, and the user's deferrals are untouched.
+    /// (<see cref="PolicyEngine.MarkInstallerBusy"/>) - not a failure, and the user's deferrals are untouched. Only when that
+    /// has been going on for a day is it one (<see cref="PolicyEngine.HoldsForInstaller"/>).
     /// </summary>
     private async Task<WindowsInstallerWaitResult> WaitForWindowsInstallerAsync(PendingUpdate u, CancellationToken ct)
     {
@@ -1484,7 +1553,7 @@ public sealed class UpdateCoordinator : IAsyncDisposable
                 u.DisplayName, (int)WindowsInstallerWait.MaxWait.TotalMinutes);
             LogWindowsInstallerHolders(u.DisplayName, ct);
             await MutateAsync(key, x => x.WaitingForInstallerSinceUtc = DateTimeOffset.UtcNow, ct).ConfigureAwait(false);
-        }, ct).ConfigureAwait(false);
+        }, ct, delay: WindowsInstallerDelay).ConfigureAwait(false);
         if (!wait.WasBusy) return wait;
 
         if (wait.Free)
@@ -1494,20 +1563,30 @@ public sealed class UpdateCoordinator : IAsyncDisposable
             return wait;
         }
 
+        var holders = LogWindowsInstallerHolders(u.DisplayName, ct);
+        var at = DateTimeOffset.UtcNow;
+        if (Get(key) is { } latest && !PolicyEngine.HoldsForInstaller(latest, at))
+        {
+            await FailAtTurnAsync(latest, LongBusyMessage(latest, at, holders), ct).ConfigureAwait(false);
+            return wait;
+        }
         _logger.LogWarning("{App}: Windows Installer is still busy after {Duration}; handing the install turn on and trying again in about {Retry} min (not counted as a failure)",
             u.DisplayName, InstallHistory.FormatDuration(wait.Waited), (int)PolicyEngine.InstallerBusyRetryDelay.TotalMinutes);
-        LogWindowsInstallerHolders(u.DisplayName, ct);
-        var at = DateTimeOffset.UtcNow;
         await MutateAsync(key, x => PolicyEngine.MarkInstallerBusy(x, at), ct).ConfigureAwait(false);
         return wait;
     }
+
+    /// <summary>The failure message for an update that <see cref="PolicyEngine.HoldsForInstaller"/> no longer holds; the attempt that just ended counts too.</summary>
+    private static string LongBusyMessage(PendingUpdate u, DateTimeOffset at, IReadOnlyList<WindowsInstallerProcess> holders) =>
+        WindowsInstallerActivity.DescribeLongBusy(u.DisplayName, at - (u.InstallerBusySinceUtc ?? at), u.InstallerBusyRefusals + 1, holders);
 
     /// <summary>
     /// Logs the msiexec.exe processes other than the Windows Installer service (<c>msiexec.exe /V</c>) with pid, session,
     /// command line and parent: one of them holds Windows Installer. When there is none, the installing process calls
     /// Windows Installer itself (Windows Update, the Intune agent, a setup.exe). Best effort: a WMI failure is a debug line.
+    /// Returns what it found.
     /// </summary>
-    private void LogWindowsInstallerHolders(string displayName, CancellationToken ct)
+    private IReadOnlyList<WindowsInstallerProcess> LogWindowsInstallerHolders(string displayName, CancellationToken ct)
     {
         try
         {
@@ -1516,10 +1595,12 @@ public sealed class UpdateCoordinator : IAsyncDisposable
                 _logger.LogInformation("{App}: no msiexec.exe besides the Windows Installer service is running; the installing process uses Windows Installer directly", displayName);
             foreach (var p in installers)
                 _logger.LogInformation("{App}: Windows Installer is in use by {Installer}", displayName, p.Describe());
+            return installers;
         }
         catch (Exception ex)
         {
             _logger.LogDebug(ex, "{App}: could not list the msiexec.exe processes", displayName);
+            return [];
         }
     }
 
@@ -1904,6 +1985,7 @@ public sealed class UpdateCoordinator : IAsyncDisposable
                 (u.ForceCloseAtUtc is { } f ? $" It will be closed automatically at {f.ToLocalTime():t}." : "")),
             NotificationKind.Installing => ($"Installing {u.DisplayName}", $"{u.DisplayName}{version} is being installed."),
             NotificationKind.Installed => ($"{u.DisplayName} updated", $"{u.DisplayName} {(u.RebootPending || u.AppRestartPending ? u.AvailableVersion : u.InstalledVersion ?? u.AvailableVersion)} was installed successfully."),
+            NotificationKind.Failed when u.ReinstallOwed is not null => OwedReinstalls.FailedNotification(u),
             NotificationKind.Failed => ($"Update failed: {u.DisplayName}", $"{u.DisplayName}{version} could not be installed. {u.LastError}".Trim()),
             _ => (AgentSettings.ProductName, u.DisplayName),
         };
@@ -2005,7 +2087,7 @@ public sealed class UpdateCoordinator : IAsyncDisposable
                     if (!picked && u.NeedsManualUninstall())
                         return $"{u.DisplayName} is not part of \"Update all\": the uninstaller of the installed {u.InstalledVersion} fails. Use its own Update button after repairing or uninstalling it.";
                     PolicyEngine.RequestInstall(u, picked ? DateTimeOffset.UtcNow : null);
-                    if (m.CloseBlockingProcesses) PolicyEngine.RequestForcedClose(u, DateTimeOffset.UtcNow);
+                    if (m.CloseBlockingProcesses) PolicyEngine.RequestForcedClose(u, DateTimeOffset.UtcNow, m.CloseRequestedUtc);
                     return null;
                 }, ct).ConfigureAwait(false);
                 await EvaluatePoliciesAsync(ct).ConfigureAwait(false);
@@ -2036,6 +2118,8 @@ public sealed class UpdateCoordinator : IAsyncDisposable
                     && Get(m.UpdateKey) is { } target)
                     PublishProgress(m.UpdateKey, target.DisplayName, new InstallProgress(phase,
                         m.DownloadedBytes is >= 0 ? m.DownloadedBytes : null, m.DownloadTotalBytes is > 0 ? m.DownloadTotalBytes : null));
+                if (m.RemovingInstall is { } removing && _pendingUserInstalls.TryGetValue(m.UpdateKey, out var takingOver) && takingOver.ConnectionId == conn.ConnectionId)
+                    await RecordReinstallOwedAsync(m.UpdateKey, removing ? m.ReinstallOwed ?? new OwedReinstall() : null, ct).ConfigureAwait(false);
                 break;
 
             case RequestSystemInstallMessage m:
@@ -2353,9 +2437,11 @@ public sealed class UpdateCoordinator : IAsyncDisposable
     /// The sentence the "installed" toast adds after "X 1.2 was installed successfully.": what is still to happen before the
     /// new version runs, or null when nothing is. Pure, so the wording is testable.
     /// </summary>
-    public static string? InstalledNotificationNote(PendingUpdate u, InstallResult result) =>
+    /// <param name="reinstalled">The application was missing before this install (<see cref="PendingUpdate.ReinstallOwed"/>).</param>
+    public static string? InstalledNotificationNote(PendingUpdate u, InstallResult result, bool reinstalled = false) =>
         result.RebootRequired ? "A restart is required to finish the update."
         : result.AppRestartPending ? $"Restart {(string.IsNullOrWhiteSpace(u.DisplayName) ? u.AppId : u.DisplayName)} to finish the update."
+        : result.PartialUpgrade && reinstalled && !string.IsNullOrWhiteSpace(u.AvailableVersion) ? $"{u.AvailableVersion} stays pending."
         : result.PartialUpgrade && !string.IsNullOrWhiteSpace(u.AvailableVersion) ? $"{u.AvailableVersion} is not available with this install's installer type yet; it stays pending."
         : null;
 
@@ -2544,6 +2630,9 @@ public sealed class UpdateCoordinator : IAsyncDisposable
     /// real <c>Global\_MSIExecute</c> mutex.
     /// </summary>
     public Func<bool> WindowsInstallerBusy { get; set; } = WindowsInstallerActivity.IsInstallInProgress;
+
+    /// <summary>The pause between two looks at Windows Installer. Settable so the wait can be driven without its fifteen minutes.</summary>
+    public Func<TimeSpan, CancellationToken, Task> WindowsInstallerDelay { get; set; } = Task.Delay;
 
     // =====================================================================================================================
     // Agent self-update on request (tray "Check for updates"/"Update now", admin console "Update agent")

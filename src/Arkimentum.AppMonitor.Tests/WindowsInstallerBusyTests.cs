@@ -18,6 +18,9 @@ namespace Arkimentum.AppMonitor.Tests;
 /// </summary>
 public class WindowsInstallerBusyTests
 {
+    /// <summary>Where a take-over that downloads its installer first works here, instead of the machine's own winget folders.</summary>
+    private static readonly string TestWingetFolders = Path.Combine(Path.GetTempPath(), "AppMonitorTests", "winget");
+
     private const int InstallInProgress = unchecked((int)0x8A150102);
 
     /// <summary>winget's output on the device (exit 0x8A150102).</summary>
@@ -126,7 +129,12 @@ public class WindowsInstallerBusyTests
                 return Task.FromResult(new ProcessRunResult(0, Table("Microsoft ASP.NET Core 8.0", AspNetId, "8.0.20"), string.Empty));
             if (args.StartsWith("install ", StringComparison.Ordinal))
                 return Task.FromResult(new ProcessRunResult(0, "Successfully installed", string.Empty));
-            // show (dependencies), other lookups: nothing to say.
+            // The machine-scope installer, which a take-over wants to know before it removes anything; it downloads.
+            if (args.StartsWith("show --id ", StringComparison.Ordinal))
+                return Task.FromResult(new ProcessRunResult(0, "Version: 8.0.21\r\nInstaller:\r\n  Installer Type: burn\r\n", string.Empty));
+            if (args.StartsWith("download ", StringComparison.Ordinal))
+                return Task.FromResult(new ProcessRunResult(0, string.Empty, string.Empty));
+            // Other lookups: nothing to say.
             return Task.FromResult(new ProcessRunResult(1, string.Empty, string.Empty));
         }
 
@@ -141,7 +149,7 @@ public class WindowsInstallerBusyTests
     }
 
     private static WingetProvider Provider(FakeWinget winget) =>
-        new(NullLogger<WingetProvider>.Instance, new ProviderOptions()) { LookupRunner = winget.Run, InstallRunner = winget.Run };
+        new(NullLogger<WingetProvider>.Instance, new ProviderOptions()) { LookupRunner = winget.Run, InstallRunner = winget.Run, WingetTempRoots = [TestWingetFolders], PrefetchStagingRoot = TestWingetFolders };
 
     [Fact]
     public async Task A_busy_upgrade_is_final_no_other_id_and_no_fallback_is_tried()
@@ -166,6 +174,7 @@ public class WindowsInstallerBusyTests
 
         Assert.False(result.Success);
         Assert.True(result.InstallerBusy, result.Message);
+        Assert.Null(result.ReinstallOwed);
         Assert.Contains("left in place", result.Message);
         Assert.Single(winget.Calls, c => c.StartsWith("uninstall ", StringComparison.Ordinal));
         Assert.DoesNotContain(winget.Calls, c => c.StartsWith("install ", StringComparison.Ordinal));
@@ -373,6 +382,76 @@ public class WindowsInstallerBusyTests
         Assert.Null(u.WaitingForInstallerSinceUtc);
     }
 
+    [Fact]
+    public void A_windows_installer_that_stays_busy_for_a_day_is_no_longer_held()
+    {
+        var (_, u) = Tracked();
+        for (var i = 0; i < PolicyEngine.MaxInstallerBusyHolds; i++)
+        {
+            Assert.True(PolicyEngine.HoldsForInstaller(u, T0.AddHours(i)));
+            PolicyEngine.MarkInstallerBusy(u, T0.AddHours(i));
+            PolicyEngine.RequestInstall(u); // "Install now" tries at once; it does not start the count over
+        }
+
+        Assert.Equal(T0, u.InstallerBusySinceUtc);
+        Assert.Equal(PolicyEngine.MaxInstallerBusyHolds, u.InstallerBusyRefusals);
+        Assert.True(PolicyEngine.HoldsForInstaller(u, T0.AddHours(23)));
+        Assert.False(PolicyEngine.HoldsForInstaller(u, T0 + PolicyEngine.InstallerBusyLimit));
+    }
+
+    [Fact]
+    public void A_device_that_slept_is_not_failed_by_its_next_busy_attempt()
+    {
+        var (_, u) = Tracked();
+        PolicyEngine.MarkInstallerBusy(u, T0);
+        Assert.True(PolicyEngine.HoldsForInstaller(u, T0.AddDays(5)));
+    }
+
+    [Theory]
+    [InlineData("installed")]
+    [InlineData("failed")]
+    [InlineData("newer version")]
+    public void The_count_of_busy_attempts_ends_with(string end)
+    {
+        var (state, u) = Tracked();
+        PolicyEngine.MarkInstallerBusy(u, T0.AddMinutes(2));
+        switch (end)
+        {
+            case "installed": PolicyEngine.MarkInstalled(u, InstallResult.Ok("ok", 0) with { InstalledVersion = "8.0.21" }, T0.AddMinutes(20)); break;
+            case "failed": PolicyEngine.MarkFailed(u, "x", T0.AddMinutes(20)); break;
+            default: Rescan(state, T0.AddMinutes(20), available: "8.0.22"); break;
+        }
+
+        Assert.Null(u.InstallerBusySinceUtc);
+        Assert.Equal(0, u.InstallerBusyRefusals);
+    }
+
+    // ---------------------------------------------------------------- whether the mutex means anything
+
+    private const string System32 = @"C:\WINDOWS\system32";
+
+    [Fact]
+    public void The_mutex_counts_only_while_the_windows_installer_service_runs()
+    {
+        Assert.True(WindowsInstallerActivity.IsBusy(true, [(1, @"C:\Windows\System32\msiexec.exe"), (0, @"C:\Windows\System32\msiexec.exe")], System32));
+
+        // Anyone can create the mutex, start an msiexec in their own session, or name a program msiexec.
+        Assert.False(WindowsInstallerActivity.IsBusy(true, [], System32));
+        Assert.False(WindowsInstallerActivity.IsBusy(true, [(1, @"C:\Windows\System32\msiexec.exe")], System32));
+        Assert.False(WindowsInstallerActivity.IsBusy(true, [(2, null)], System32));
+        Assert.False(WindowsInstallerActivity.IsBusy(true, [(0, @"C:\Users\Public\msiexec.exe")], System32));
+
+        // The service stays for some minutes after an installation; without the mutex it is idle.
+        Assert.False(WindowsInstallerActivity.IsBusy(false, [(0, @"C:\Windows\System32\msiexec.exe")], System32));
+    }
+
+    [Fact]
+    public void What_cannot_be_read_counts_as_busy()
+    {
+        Assert.True(WindowsInstallerActivity.IsBusy(true, null, System32));
+        Assert.True(WindowsInstallerActivity.IsBusy(true, [(0, null)], System32));
+    }
+
     // ---------------------------------------------------------------- the wait at the install turn
 
     private sealed class Probe(params bool[] answers)
@@ -469,6 +548,23 @@ public class WindowsInstallerBusyTests
     public void The_windows_installer_service_itself_is_not_listed(string? commandLine, bool isService)
     {
         Assert.Equal(isService, WindowsInstallerActivity.IsInstallerService(commandLine));
+    }
+
+    [Fact]
+    public void The_failure_names_who_holds_windows_installer_without_its_command_line()
+    {
+        var setup = new WindowsInstallerProcess(41, 1, @"msiexec /i x.msi SECRET=1", 40, "setup.exe");
+        var customAction = new WindowsInstallerProcess(42, 0, "-Embedding", 7, "msiexec.exe");
+
+        var message = WindowsInstallerActivity.DescribeLongBusy("App", TimeSpan.FromHours(25.5), 58, [customAction, setup]);
+
+        Assert.Contains("App was not updated", message);
+        Assert.Contains("58 attempts, over 25 hours", message);
+        Assert.Contains("In use by msiexec.exe (pid 41, session 1, started by setup.exe).", message);
+        Assert.DoesNotContain("SECRET", message);
+        Assert.DoesNotContain("42", message);
+        Assert.Contains("(pid 42", WindowsInstallerActivity.DescribeLongBusy("App", TimeSpan.FromHours(25), 7, [customAction]));
+        Assert.Contains("could not be identified", WindowsInstallerActivity.DescribeLongBusy("App", TimeSpan.FromHours(25), 7, []));
     }
 
     [Fact]

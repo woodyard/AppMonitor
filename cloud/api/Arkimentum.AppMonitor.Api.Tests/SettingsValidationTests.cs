@@ -34,6 +34,30 @@ public sealed class SettingsValidationTests
         { "global", "CloudSyncIntervalMinutes",  0,                 false },
         { "global", "WingetMinimumVersion",      "1.6.0",           true },
         { "global", "NoSuchSetting",             1,                 false },
+        { "global", "ProxyUrl",                  "",                true },
+        { "global", "ProxyUrl",                  "  ",              true },
+        { "global", "ProxyUrl",                  "proxy1:8080",     true },
+        { "global", "ProxyUrl",                  " http://proxy.contoso.com:8080 ", true },
+        { "global", "ProxyUrl",                  "https://proxy1:8443", true },
+        { "global", "ProxyUrl",                  "socks4://proxy1:1080", true },
+        { "global", "ProxyUrl",                  "SOCKS5://proxy1:1080", true },
+        { "global", "ProxyUrl",                  "http://user:pw@proxy1:8080", true },
+        { "global", "ProxyUrl",                  "[::1]:3128",      true },
+        { "global", "ProxyUrl",                  "proxy1:8080;proxy2:8080", false },
+        { "global", "ProxyUrl",                  "http=proxy1:8080", false },
+        { "global", "ProxyUrl",                  "http://",         false },
+        { "global", "ProxyUrl",                  "proxy1, proxy2",  false },
+        { "global", "ProxyUrl",                  "proxy1:0",        false },
+        { "global", "ProxyUrl",                  "proxy1:99999",    false },
+        { "global", "ProxyUrl",                  "socks5://proxy1", false },
+        { "global", "ProxyUrl",                  "ftp://proxy1:21", false },
+        { "global", "ProxyUrl",                  "file:///c:/proxy.pac", false },
+        { "global", "AgentUpdateFeedUrl",        "",                true },
+        { "global", "AgentUpdateFeedUrl",        "Cloud",           true },
+        { "global", "AgentUpdateFeedUrl",        " https://downloads.contoso.com/appmonitor/manifest.json ", true },
+        { "global", "AgentUpdateFeedUrl",        "http://downloads.contoso.com/appmonitor/manifest.json", false },
+        { "global", "AgentUpdateFeedUrl",        "http://localhost/manifest.json", false },
+        { "global", "AgentUpdateFeedUrl",        "downloads.contoso.com/manifest.json", false },
 
         { "app",    "Source",                    "winget",          true },
         { "app",    "Source",                    "web",             true },
@@ -76,6 +100,23 @@ public sealed class SettingsValidationTests
 
         Assert.Equal(core.Validate(), api.Validate());
         Assert.Contains(api.Validate(), p => p.Contains("Invalid AppId"));
+    }
+
+    /// <summary>A stored value nobody checked when it was entered stands in the way of the next publish, whatever that changes: the message has to name it.</summary>
+    [Fact]
+    public void AnUnusableAddress_IsNamedWithoutRepeatingAPassword()
+    {
+        var document = new ApiWire.SettingsDocument();
+        document.Global["ProxyUrl"] = ApiWire.SettingValue.From("http://user:Passw0rd@proxy1:8080;proxy2:8080");
+        document.Global["AgentUpdateFeedUrl"] = ApiWire.SettingValue.From("http://downloads.contoso.com/manifest.json");
+        document.Global["ScanIntervalMinutes"] = ApiWire.SettingValue.From(120);
+
+        var problems = document.Validate();
+
+        Assert.Equal(2, problems.Count);
+        Assert.StartsWith("'AgentUpdateFeedUrl' must be an https address", problems[0]);
+        Assert.StartsWith("'ProxyUrl' is not a usable proxy address", problems[1]);
+        Assert.DoesNotContain("Passw0rd", problems[1]);
     }
 
     [Fact]

@@ -19,11 +19,9 @@ public sealed class DeviceFunctions(DeviceService devices, IDeviceAuthenticator 
         [HttpTrigger(AuthorizationLevel.Anonymous, "post", Route = "v1/device/enroll")] HttpRequest request,
         CancellationToken ct)
     {
-        var raw = await request.ReadBodyAsync(ct);
-        if (!HttpHelpers.TryDeserialize<EnrollRequest>(raw, out var body, out var problem))
-            return request.BadRequest(problem!);
-
-        var outcome = await devices.EnrollAsync(body, request.ClientIp(), ct);
+        // Anyone can call this, so the service counts the attempt before it has the body read.
+        var outcome = await devices.EnrollAsync(request.ClientIp(),
+            async token => (await request.ReadJsonAsync<EnrollRequest>(HttpHelpers.MaxEnrollBytes, token)).Body, ct);
         return outcome.ToResult(request);
     }
 
@@ -47,11 +45,10 @@ public sealed class DeviceFunctions(DeviceService devices, IDeviceAuthenticator 
         var identity = await authenticator.AuthenticateAsync(request.Authorization(), ct);
         if (identity is null) return DeviceUnauthorized(request);
 
-        var raw = await request.ReadBodyAsync(ct);
-        if (!HttpHelpers.TryDeserialize<DeviceReport>(raw, out var body, out var problem))
-            return request.BadRequest(problem!);
+        var (body, raw) = await request.ReadJsonAsync<DeviceReport>(HttpHelpers.MaxReportBytes, ct);
+        if (!body.IsSuccess) return body.ToResult(request);
 
-        var outcome = await devices.ReportAsync(identity, body, raw, ct);
+        var outcome = await devices.ReportAsync(identity, body.Value, raw, ct);
         return outcome.ToResult(request);
     }
 

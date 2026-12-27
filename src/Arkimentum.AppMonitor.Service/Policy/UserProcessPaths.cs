@@ -34,11 +34,11 @@ public static class UserProcessPaths
     }
 
     /// <summary>
-    /// What the service may close for a per-user update: its process names without the executables an installer named
+    /// What the service may close for a per-user update: what is in its way (<see cref="PendingUpdate.ProcessesToClose"/>) without the executables an installer named
     /// (<see cref="PendingUpdate.InUseProcessPaths"/>) that are no longer the user's own (<paramref name="own"/>). The
     /// configured names stay as they are.
     /// </summary>
     public static IReadOnlyList<string> Closable(PendingUpdate u, IReadOnlyList<string> configured, IReadOnlyList<string> own) =>
-        u.ProcessNames.Where(n => !u.InUseProcessPaths.Contains(n, StringComparer.OrdinalIgnoreCase)
+        u.ProcessesToClose().Where(n => !u.InUseProcessPaths.Contains(n, StringComparer.OrdinalIgnoreCase)
                                   || own.Contains(n, StringComparer.OrdinalIgnoreCase) || configured.Contains(n, StringComparer.OrdinalIgnoreCase)).ToList();
 }

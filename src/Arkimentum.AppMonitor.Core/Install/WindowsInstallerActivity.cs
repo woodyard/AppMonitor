@@ -14,6 +14,10 @@ public sealed record WindowsInstallerProcess(int ProcessId, int SessionId, strin
 {
     public string Describe() =>
         $"msiexec.exe pid {ProcessId} (session {SessionId}, started by {ParentName ?? "an exited process"} pid {ParentProcessId}): {CommandLine ?? "command line unknown"}";
+
+    /// <summary>Without the command line, for a message that leaves the device: it may carry properties an administrator would not want in a report.</summary>
+    public string DescribeBriefly() =>
+        $"msiexec.exe (pid {ProcessId}, session {SessionId}, started by {ParentName ?? "a process that has exited"})";
 }
 
 /// <summary>
@@ -23,6 +27,10 @@ public sealed record WindowsInstallerProcess(int ProcessId, int SessionId, strin
 /// documents testing for it as the way to tell whether an installation is in progress. A second installation started
 /// meanwhile is refused with 1618 (ERROR_INSTALL_ALREADY_RUNNING; winget 0x8A150102). On H-SURFACELAP5 (2026-10-19) five
 /// MSI-based updates in a row failed that way within six minutes while something outside AppMonitor installed.
+/// </para>
+/// <para>
+/// The name alone proves nothing: any program, without any rights, can create a mutex of that name and would hold back
+/// every update. So it counts only while the Windows Installer service runs (<see cref="IsBusy"/>).
 /// </para>
 /// </summary>
 public static class WindowsInstallerActivity
@@ -34,12 +42,51 @@ public static class WindowsInstallerActivity
     public static readonly TimeSpan QueryTimeout = TimeSpan.FromSeconds(10);
 
     /// <summary>
-    /// True while <see cref="ExecuteMutexName"/> exists. Only opened for <see cref="MutexRights.Synchronize"/> and disposed
-    /// at once: never waited on and never owned, which would block Windows Installer itself. A mutex that exists but may
-    /// not be opened (access denied; SYSTEM should never see that) counts as busy. Never throws: any other error is "not
-    /// busy", so a broken probe can never keep installs from running.
+    /// True while <see cref="ExecuteMutexName"/> exists and the Windows Installer service is there to hold it (see
+    /// <see cref="IsBusy"/>). Asked every ten seconds while an update waits, so the processes are listed only when the mutex
+    /// exists, and without WMI. Never throws.
     /// </summary>
-    public static bool IsInstallInProgress()
+    public static bool IsInstallInProgress() => MutexExists() && IsBusy(mutexExists: true, InstallerProcesses(), Environment.SystemDirectory);
+
+    /// <summary>
+    /// The rule: the mutex counts only when an msiexec.exe of the Windows system folder runs in session 0, where the Windows
+    /// Installer service carries out every installation's transaction and where no signed-in user can start a program. What
+    /// cannot be read decides for "busy", as before the check: no process list at all (<paramref name="installers"/> null),
+    /// or a session 0 msiexec whose image path is unknown (an agent that does not run as SYSTEM). Wrongly "free" does no
+    /// harm: an installer that is refused after all (1618) is still handled as busy. Pure.
+    /// </summary>
+    internal static bool IsBusy(bool mutexExists, IReadOnlyList<(int SessionId, string? ImagePath)>? installers, string systemDirectory)
+    {
+        if (!mutexExists) return false;
+        if (installers is null) return true;
+        var image = Path.Combine(systemDirectory, "msiexec.exe");
+        return installers.Any(p => p.SessionId == 0
+            && (string.IsNullOrWhiteSpace(p.ImagePath) || string.Equals(p.ImagePath, image, StringComparison.OrdinalIgnoreCase)));
+    }
+
+    /// <summary>The session and image path of every msiexec.exe, or null when the processes cannot be listed.</summary>
+    private static List<(int SessionId, string? ImagePath)>? InstallerProcesses()
+    {
+        Process[] processes;
+        try { processes = Process.GetProcessesByName("msiexec"); }
+        catch { return null; }
+        var found = new List<(int, string?)>();
+        foreach (var p in processes)
+        {
+            try { found.Add((p.SessionId, Native.ProcessHelper.QueryImagePath(p.Id))); }
+            catch { /* it has just exited */ }
+            finally { p.Dispose(); }
+        }
+        return found;
+    }
+
+    /// <summary>
+    /// Whether <see cref="ExecuteMutexName"/> exists. Only opened for <see cref="MutexRights.Synchronize"/> and disposed
+    /// at once: never waited on and never owned, which would block Windows Installer itself. A mutex that exists but may
+    /// not be opened (access denied; SYSTEM should never see that) exists. Any other error is "no", so a broken probe can
+    /// never keep installs from running.
+    /// </summary>
+    private static bool MutexExists()
     {
         try
         {
@@ -49,6 +96,22 @@ public static class WindowsInstallerActivity
         }
         catch (UnauthorizedAccessException) { return true; }
         catch { return false; }
+    }
+
+    /// <summary>
+    /// The failure message for an update that found Windows Installer busy at every attempt for so long that it is reported:
+    /// how long, how often, and who holds it as far as <paramref name="installers"/> (<see cref="FindInstallers"/>) tells.
+    /// An msiexec started by another msiexec only runs that one's custom actions, so it is named only when nothing else is.
+    /// Pure.
+    /// </summary>
+    public static string DescribeLongBusy(string displayName, TimeSpan busyFor, int attempts, IReadOnlyList<WindowsInstallerProcess> installers)
+    {
+        var own = installers.Where(p => !string.Equals(p.ParentName, "msiexec.exe", StringComparison.OrdinalIgnoreCase)).ToList();
+        var named = own.Count > 0 ? own : installers;
+        var holder = named.Count == 0
+            ? "The program that is using it could not be identified."
+            : $"In use by {string.Join("; ", named.Take(3).Select(p => p.DescribeBriefly()))}.";
+        return $"Windows Installer was in use by another installation at each of the last {attempts} attempts, over {(int)busyFor.TotalHours} hours, so {displayName} was not updated. {holder} Restarting the device usually ends a hung installation.";
     }
 
     /// <summary>

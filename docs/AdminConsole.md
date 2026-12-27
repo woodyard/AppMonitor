@@ -125,8 +125,9 @@ within one `CloudSyncIntervalMinutes` (15 by default), and never at all while th
 The console shows a command as pending until the device acknowledges it in a report. Nothing here
 opens a connection to the machine.
 
-Deleting a device removes its records from the organization. It does not touch the machine - if the
-agent is still installed and still provisioned, it enrols again on its next sync.
+Deleting a device deletes what it has reported, including its events and archived reports; the audit log
+keeps its name (see [Retention](Cloud.md#retention)). It does not touch the machine - if the agent is still
+installed and still provisioned, it enrols again on its next sync, with an empty history.
 
 ### Inventory
 

@@ -1,6 +1,7 @@
 using System.Text.RegularExpressions;
 using Arkimentum.AppMonitor.Install;
 using Arkimentum.AppMonitor.Models;
+using Arkimentum.AppMonitor.Networking;
 using Arkimentum.AppMonitor.Providers;
 using Arkimentum.AppMonitor.Versioning;
 using Microsoft.Extensions.Logging;
@@ -131,6 +132,8 @@ public sealed partial class PrerequisiteManager
         RunFolder.RemoveLeftovers(parent, _ => true);   // the folder holds nothing else; earlier versions wrote straight into it
         using var folder = RunFolder.Create(parent);
         using var script = await folder.WriteFileAsync("Repair-Winget.ps1", RepairScript, ct).ConfigureAwait(false);
+        if (!string.IsNullOrWhiteSpace(settings.ProxyUrl) && ScriptProxy(settings.ProxyUrl) is null)
+            _logger.LogWarning("The setting ProxyUrl ({Value}) is not an http proxy Windows PowerShell can use; the prerequisite repair uses the system proxy", ProxyAddress.Describe(settings.ProxyUrl));
 
         var run = await ProcessRunner.RunAsync(_logger, PowerShellPath, RepairArguments(script.Name, folder.FullPath, settings.ProxyUrl), TimeSpan.FromMinutes(20),
             onOutputLine: line => _logger.LogInformation("[prerequisites] {Line}", line), ct: ct).ConfigureAwait(false);
@@ -140,7 +143,15 @@ public sealed partial class PrerequisiteManager
     /// <summary>The powershell.exe arguments of the repair. With -File only double quotes delimit an argument; a single quote would be part of the value. Pure.</summary>
     internal static string RepairArguments(string scriptPath, string workDirectory, string? proxyUrl) =>
         $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -File {CommandLineArgument.Quote(scriptPath)} -WorkDir {CommandLineArgument.Quote(workDirectory)}" +
-        (string.IsNullOrWhiteSpace(proxyUrl) ? "" : $" -ProxyUrl {CommandLineArgument.Quote(proxyUrl.Trim())}");
+        (ScriptProxy(proxyUrl) is { } proxy ? $" -ProxyUrl {CommandLineArgument.Quote(proxy)}" : "");
+
+    /// <summary>
+    /// The proxy as the script's web requests take it, or null to leave it out, because with one they cannot use every
+    /// request fails: Windows PowerShell reads "proxy1:8080" as a URI of the scheme "proxy1", and knows only http proxies.
+    /// Without a user name and password in it, which it would not use and the log would show. Pure.
+    /// </summary>
+    private static string? ScriptProxy(string? proxyUrl) =>
+        ProxyAddress.Parse(proxyUrl) is { } proxy && proxy.Scheme == Uri.UriSchemeHttp ? proxy.GetComponents(UriComponents.HttpRequestUrl, UriFormat.UriEscaped) : null;
 
     /// <summary>What the repair script did, from its exit code and its <c>METHOD=</c>/<c>FAILED=</c> lines. Pure.</summary>
     internal static (string Description, string? Error) InterpretRepair(ProcessRunResult run)

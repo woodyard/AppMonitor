@@ -41,11 +41,10 @@ public sealed class AdminFunctions(AdminService admin, IAdminTokenValidator toke
         var (principal, failure) = await AuthenticateAsync(request, ct);
         if (failure is not null) return failure;
 
-        var raw = await request.ReadBodyAsync(ct);
-        if (!HttpHelpers.TryDeserialize<CreateOrganizationRequest>(raw, out var body, out var problem))
-            return request.BadRequest(problem!);
+        var (body, _) = await request.ReadJsonAsync<CreateOrganizationRequest>(HttpHelpers.MaxAdminBytes, ct);
+        if (!body.IsSuccess) return body.ToResult(request);
 
-        return (await admin.CreateOrganizationAsync(principal!, body, ct)).ToResult(request);
+        return (await admin.CreateOrganizationAsync(principal!, body.Value, ct)).ToResult(request);
     }
 
     [Function("AdminListDevices")]
@@ -89,11 +88,10 @@ public sealed class AdminFunctions(AdminService admin, IAdminTokenValidator toke
         var (principal, failure) = await AuthenticateAsync(request, ct);
         if (failure is not null) return failure;
 
-        var raw = await request.ReadBodyAsync(ct);
-        if (!HttpHelpers.TryDeserialize<DeviceCommandRequest>(raw, out var body, out var problem))
-            return request.BadRequest(problem!);
+        var (body, _) = await request.ReadJsonAsync<DeviceCommandRequest>(HttpHelpers.MaxAdminBytes, ct);
+        if (!body.IsSuccess) return body.ToResult(request);
 
-        return (await admin.CreateCommandAsync(principal!, organizationId, deviceId, body, ct)).ToResult(request);
+        return (await admin.CreateCommandAsync(principal!, organizationId, deviceId, body.Value, ct)).ToResult(request);
     }
 
     [Function("AdminInventory")]
@@ -127,11 +125,10 @@ public sealed class AdminFunctions(AdminService admin, IAdminTokenValidator toke
         var (principal, failure) = await AuthenticateAsync(request, ct);
         if (failure is not null) return failure;
 
-        var raw = await request.ReadBodyAsync(ct);
-        if (!HttpHelpers.TryDeserialize<OrganizationConfigUpdateRequest>(raw, out var body, out var problem))
-            return request.BadRequest(problem!);
+        var (body, _) = await request.ReadJsonAsync<OrganizationConfigUpdateRequest>(HttpHelpers.MaxAdminBytes, ct);
+        if (!body.IsSuccess) return body.ToResult(request);
 
-        return (await admin.PutConfigAsync(principal!, organizationId, body, request.IfMatch(), ct)).ToResult(request);
+        return (await admin.PutConfigAsync(principal!, organizationId, body.Value, request.IfMatch(), ct)).ToResult(request);
     }
 
     [Function("AdminConfigHistory")]
@@ -195,11 +192,10 @@ public sealed class AdminFunctions(AdminService admin, IAdminTokenValidator toke
         var (principal, failure) = await AuthenticateAsync(request, ct);
         if (failure is not null) return failure;
 
-        var raw = await request.ReadBodyAsync(ct);
-        if (!HttpHelpers.TryDeserialize<ReleaseManifest>(raw, out var body, out var problem))
-            return request.BadRequest(problem!);
+        var (body, _) = await request.ReadJsonAsync<ReleaseManifest>(HttpHelpers.MaxAdminBytes, ct);
+        if (!body.IsSuccess) return body.ToResult(request);
 
-        return (await admin.PutReleaseAsync(principal!, organizationId, request.Query("channel"), body, ct)).ToResult(request);
+        return (await admin.PutReleaseAsync(principal!, organizationId, request.Query("channel"), body.Value, ct)).ToResult(request);
     }
 
     [Function("AdminEvents")]

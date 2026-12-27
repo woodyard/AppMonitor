@@ -130,7 +130,7 @@ to change the behaviour:
 | `CloudConfigEnabled` | DWORD | 1 | Apply the organization configuration. 0 = enrol and report, configure locally. |
 | `CloudReportingEnabled` | DWORD | 1 | Send inventory and update state. 0 = fetch configuration only. |
 | `AgentAutoUpdate` | DWORD | 1 | Let the agent replace itself with a newer release. |
-| `AgentUpdateFeedUrl` | SZ | `https://github.com/woodyard/AppMonitor/releases/latest/download/manifest.json` | A direct `manifest.json` URL (default: the latest release's manifest download link) or a GitHub releases API URL (`.../releases/latest` or `.../releases/tags/v1.2.0`) or a direct `manifest.json` URL. Empty = the cloud API's mirror. Public repositories only - no token is ever sent. |
+| `AgentUpdateFeedUrl` | SZ | `https://github.com/woodyard/AppMonitor/releases/latest/download/manifest.json` | A direct `manifest.json` URL (default: the latest release's manifest download link) or a GitHub releases API URL (`.../releases/latest` or `.../releases/tags/v1.2.0`) or a direct `manifest.json` URL. `https` only, also for the manifest's `packageUrl`. Empty = the cloud API's mirror. Public repositories only - no token is ever sent. |
 | `AgentUpdateChannel` | SZ | `stable` | `stable` or `preview`. |
 | `AgentUpdateCheckIntervalHours` | DWORD | 12 (1-720) | Hours between release checks. |
 | `AgentTargetVersion` | SZ | *(empty)* | Ceiling: a published version newer than this is skipped. Empty = newest in the channel. |
@@ -320,8 +320,9 @@ credential and tries again later.
   device key exists only in the enrolment response and in `device.credential` - which is why the
   console can rotate an enrollment key but never show an existing one again
   (`EnrollmentInfoResponse.EnrollmentKey` is populated only immediately after creation or rotation).
-- **Enrolment is rate-limited** per client address, counted before the key is checked, so the enrolment
-  endpoint cannot be used to grind at a key; and per organization, counted once the key has been
+- **Enrolment is rate-limited** per client address, counted before the request body is even read, so the
+  enrolment endpoint cannot be used to grind at a key and a malformed or oversized request counts like a
+  wrong key; and per organization, counted once the key has been
   verified, so failed attempts from elsewhere do not use up the organization's own budget. The agent
   honours the `Retry-After` it is given.
 - **Release packages.** Every downloaded package is hashed with SHA-256 and compared with the
@@ -397,19 +398,32 @@ What the design keeps, and for how long:
 
 | Data | Kept |
 | --- | --- |
-| Device record and its latest snapshot (inventory, tracked updates, prerequisites) | While the device exists in the organization. The snapshot is **replaced** by each report, not accumulated. |
-| Events (install outcomes, deferrals, forced closes, agent updates) | Appended per report; pruned on the operator's schedule |
-| Configuration versions (for rollback and "who changed what") | Retained so a publish can be traced and rolled back |
+| Device record and its latest snapshot (inventory, tracked updates, prerequisites) | Until the device is deleted. The snapshot is **replaced** by each report, not accumulated. A device that stops reporting is not removed by itself. |
+| Events (install outcomes, deferrals, forced closes, agent updates) | The newest 500 per device (`MaxEventsPerDevice`), whatever their age; deleted with the device |
+| Raw reports, as the device sent them (Blob Storage; they name the device and its last user) | 90 days (`reportRetentionDays`); deleted with the device |
+| What is left of a deleted device: its id, organization, `MachineGuid` and first enrolment date | Not removed. It is how a machine that enrols again gets the same device id |
+| Configuration versions, with who published them, when and the comment | Not removed, so a publish can be traced and rolled back |
+| Audit log: every change an administrator makes, every enrolment | Not removed. Entries hold the administrator's account name; for an enrolment or a deletion also the device's name and id, and for an enrolment its `MachineGuid` and the address it came from |
 | Enrollment key | Until rotated, and only as a hash |
 | Device key | Until the device re-enrols or is deleted, and only as a hash |
 
-Deleting a device on the Devices page removes its rows; it does not reach the machine. Uninstall or
-un-provision the agent there as well, or it simply enrols again on its next sync. Removing an
-organization removes everything under it.
+**Deleting a device** on the Devices page deletes its inventory, tracked updates, events, commands and
+archived reports, and blanks its name, user, Entra ids, versions and times. What remains is the row in the
+table above and the audit entries, which keep the device's name: they are the record of who deleted what.
+If the archived reports cannot all be deleted, the console says so and the device stays in the list,
+without a working key; delete it again to finish. Deletion does not reach the machine: uninstall or
+un-provision the agent there as well, or it simply enrols again on its next sync, with an empty history.
 
-The concrete pruning intervals are an **operator setting** on the backend rather than something the
-device controls - see [`cloud/README.md`](../cloud/README.md) for the values in force in your
-deployment, and set them to match your own retention policy before you enrol a fleet.
+Copies outlive a deletion for a while: a deleted report can be recovered from Blob Storage for 7 days, and
+the database can be restored to any point in the last 7 days (`sqlBackupRetentionDays`). The API's own logs
+(Log Analytics, 90 days in production) hold device ids and, for some enrolments, the address they came from.
+
+There is no function that deletes an **organization**. It can be deactivated, which stops its devices and
+keeps its data; to remove the data, delete its devices and have the operator remove the rest from the database.
+
+The intervals are **operator settings** on the backend rather than something the device controls - see
+[`cloud/README.md`](../cloud/README.md), section 12, and set them to match your own retention policy before
+you enrol a fleet.
 
 ### Code signing
 
@@ -536,7 +550,8 @@ Outbound HTTPS (443) from the **SYSTEM** account to:
 | `api.github.com`, `github.com`, `objects.githubusercontent.com` | The release manifest and package, when `AgentUpdateFeedUrl` points at GitHub. Public repositories only - the agent sends no token, so a private repository has to be mirrored through the cloud API or a URL of your own. |
 | `aka.ms`, `nuget.org`, `www.powershellgallery.com`, `psg-prod-eastus.azureedge.net` | The existing winget prerequisite repair (unchanged) |
 
-`ProxyUrl` applies to the cloud client as well as to web sources. On a device that must not reach
+`ProxyUrl` applies to the cloud client as well as to web sources; a value the agent cannot use is ignored with a
+warning, so the device still reaches the API through the system proxy and gets the corrected configuration. On a device that must not reach
 github.com, leave `AgentUpdateFeedUrl` empty and let the API mirror the release.
 
 ## Precedence

@@ -1,6 +1,7 @@
 using System.Net.Http.Headers;
 using System.Text.Json;
 using Arkimentum.AppMonitor.Cloud;
+using Arkimentum.AppMonitor.Networking;
 using Microsoft.Extensions.Logging;
 
 namespace Arkimentum.AppMonitor.Service.Update;
@@ -26,6 +27,7 @@ public enum FeedKind
 /// a network shared with many others (Cloudflare WARP's egress addresses) can use up before the agent asks, so a refused
 /// API request falls back to the release's download link, which is not counted. Public repositories only -
 /// authenticated/private feeds are a follow-up; use the cloud API's mirror for those.
+/// Only https is read: the manifest names the package and its hash, and the package runs as SYSTEM.
 /// </summary>
 public sealed class ReleaseFeed : IDisposable
 {
@@ -40,15 +42,20 @@ public sealed class ReleaseFeed : IDisposable
     public ReleaseFeed(ILogger logger, HttpMessageHandler? handler = null, string? proxyUrl = null)
     {
         _logger = logger;
-        handler ??= new HttpClientHandler
-        {
-            Proxy = string.IsNullOrWhiteSpace(proxyUrl) ? null : new System.Net.WebProxy(proxyUrl),
-            UseProxy = true,
-            AutomaticDecompression = System.Net.DecompressionMethods.All,
-        };
-        _http = new HttpClient(handler, disposeHandler: true) { Timeout = TimeSpan.FromSeconds(60) };
+        _http = new HttpClient(handler ?? CreateHandler(logger, proxyUrl), disposeHandler: true) { Timeout = TimeSpan.FromSeconds(60) };
         _http.DefaultRequestHeaders.UserAgent.ParseAdd(CloudClient.UserAgent);
     }
+
+    /// <summary>The handler of a feed that is given none. It follows redirects, but as .NET does it: never from https to http.</summary>
+    public static HttpClientHandler CreateHandler(ILogger logger, string? proxyUrl) => new()
+    {
+        Proxy = ProxyAddress.Create(proxyUrl, logger),
+        UseProxy = true,
+        AutomaticDecompression = System.Net.DecompressionMethods.All,
+    };
+
+    /// <summary>Whether <paramref name="url"/> is an absolute https URL, the only kind a manifest or a package is read from. Pure.</summary>
+    public static bool IsHttps(string? url) => Uri.TryCreate(url?.Trim(), UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps;
 
     /// <summary>Classifies a feed URL without contacting anything.</summary>
     public static FeedKind Classify(string? feedUrl)
@@ -56,7 +63,7 @@ public sealed class ReleaseFeed : IDisposable
         // Empty or the keyword "cloud": no direct feed, use the cloud API's release mirror when the cloud connection is configured.
         if (string.IsNullOrWhiteSpace(feedUrl) || feedUrl.Trim().Equals("cloud", StringComparison.OrdinalIgnoreCase)) return FeedKind.None;
         if (!Uri.TryCreate(feedUrl.Trim(), UriKind.Absolute, out var uri)) return FeedKind.Unsupported;
-        if (uri.Scheme != Uri.UriSchemeHttps && uri.Scheme != Uri.UriSchemeHttp) return FeedKind.Unsupported;
+        if (uri.Scheme != Uri.UriSchemeHttps) return FeedKind.Unsupported;
         if (uri.AbsolutePath.EndsWith("/" + ManifestAssetName, StringComparison.OrdinalIgnoreCase)
             || uri.AbsolutePath.Equals("/" + ManifestAssetName, StringComparison.OrdinalIgnoreCase)
             || uri.AbsolutePath.EndsWith(ManifestAssetName, StringComparison.OrdinalIgnoreCase))
@@ -81,6 +88,12 @@ public sealed class ReleaseFeed : IDisposable
             case FeedKind.None:
                 return null;
             default:
+                if (Uri.TryCreate(feedUrl!.Trim(), UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttp)
+                {
+                    _logger.LogWarning("Agent update: AgentUpdateFeedUrl '{Url}' is not https; ignoring it", feedUrl);
+                    LastProblem = $"the update feed '{feedUrl}' is not read because it must be https (setting AgentUpdateFeedUrl)";
+                    return null;
+                }
                 _logger.LogWarning("Agent update: AgentUpdateFeedUrl '{Url}' is neither a manifest.json URL nor a GitHub releases API URL; ignoring it", feedUrl);
                 LastProblem = $"the update feed '{feedUrl}' is neither a manifest.json URL nor a GitHub releases API URL";
                 return null;
@@ -89,11 +102,18 @@ public sealed class ReleaseFeed : IDisposable
 
     private async Task<ReleaseManifest?> GetManifestAsync(string url, CancellationToken ct)
     {
+        if (!IsHttps(url))   // a release's asset, as GitHub's API names it; the configured feed has been checked
+        {
+            _logger.LogWarning("Agent update: the manifest URL {Url} is not https; not reading it", url);
+            LastProblem = $"the manifest URL {url} is not https";
+            return null;
+        }
         using var response = await _http.GetAsync(url, ct).ConfigureAwait(false);
         _logger.LogInformation("Agent update: GET {Url} -> {Status}", url, (int)response.StatusCode);
         if (!response.IsSuccessStatusCode)
         {
-            LastProblem = $"{url} answered {(int)response.StatusCode} {response.ReasonPhrase}";
+            LastProblem = $"{url} answered {(int)response.StatusCode} {response.ReasonPhrase}"
+                          + (response.Headers.Location is { IsAbsoluteUri: true } target && target.Scheme == Uri.UriSchemeHttp ? " to an address that is not https, which is not followed" : "");
             return null;
         }
         var json = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);

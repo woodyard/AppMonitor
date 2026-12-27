@@ -319,9 +319,9 @@ public sealed class UserContextExecutor : IHostedService
         var token = _cts.Token;
 
         // The service should already have had the processes closed, but never install over a running application.
-        if (update.ProcessNames.Count > 0)
+        if (update.ProcessesToClose() is { Count: > 0 } processes)
         {
-            var running = ProcessHelper.GetRunning(update.ProcessNames, AppInfo.SessionId);
+            var running = ProcessHelper.GetRunning(processes, AppInfo.SessionId);
             if (running.Count > 0)
             {
                 _log.LogInformation("Closing {Processes} before installing {App}", string.Join(", ", running), update.DisplayName);
@@ -331,7 +331,8 @@ public sealed class UserContextExecutor : IHostedService
                     .ConfigureAwait(true);
                 if (stillRunning.Count > 0)
                 {
-                    var text = Strings.UserInstallProcessesStillRunning(string.Join(", ", stillRunning));
+                    // Entries, some of them full paths; the user is told the names.
+                    var text = Strings.UserInstallProcessesStillRunning(string.Join(", ", stillRunning.Select(ProcessSelector.DisplayName).Distinct(StringComparer.OrdinalIgnoreCase)));
                     _log.LogWarning("Not installing {App}: {Reason}", update.DisplayName, text);
                     return InstallResult.Fail(text);
                 }
@@ -349,6 +350,13 @@ public sealed class UserContextExecutor : IHostedService
             // The service installs it now and broadcasts its own progress; the tray's reading would only hide that.
             reporter.HandOver();
             return RequestSystemInstallAsync(request, message.TimeoutMinutes, ct);
+        };
+        // The take-over is about to remove the application: the service must know before it happens, because this agent ends
+        // with the session and would take the knowledge with it. A service that is away hears of it with the result, if ever.
+        options.ReinstallOwedChanged = async owed =>
+        {
+            if (!await _ipc.SendAsync(new UserInstallProgressMessage { UpdateKey = key, RemovingInstall = owed is not null, ReinstallOwed = owed }).ConfigureAwait(false))
+                _log.LogWarning("Could not tell the service that the current install of {App} {Change}", update.DisplayName, owed is not null ? "is about to be removed" : "is still there");
         };
         AppInfo.EnsureDirectories();
 

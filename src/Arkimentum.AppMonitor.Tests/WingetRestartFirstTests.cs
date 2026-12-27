@@ -13,6 +13,9 @@ namespace Arkimentum.AppMonitor.Tests;
 /// </summary>
 public class WingetRestartFirstTests
 {
+    /// <summary>Where a take-over that downloads its installer first works here, instead of the machine's own winget folders.</summary>
+    private static readonly string TestWingetFolders = Path.Combine(Path.GetTempPath(), "AppMonitorTests", "winget");
+
     private const int RestartFirst = WingetOutputParser.ExitRebootRequiredForInstall;
     private const int Mismatch = WingetOutputParser.ExitUpdateInstallTechnologyMismatch;
     private const string Id = "Vendor.App";
@@ -85,7 +88,7 @@ public class WingetRestartFirstTests
             AppId = "app", DisplayName = "App", InstalledVersion = "1.0", AvailableVersion = "2.0", Source = UpdateSource.Winget, Context = c.Context, WingetId = Id,
             WingetReplaceOnMismatch = replace,
         };
-        return new WingetProvider(NullLogger<WingetProvider>.Instance, new ProviderOptions()) { LookupRunner = winget.Run, InstallRunner = winget.Run }
+        return new WingetProvider(NullLogger<WingetProvider>.Instance, new ProviderOptions()) { LookupRunner = winget.Run, InstallRunner = winget.Run, WingetTempRoots = [TestWingetFolders], PrefetchStagingRoot = TestWingetFolders }
             .InstallAsync(app, update, c, null, CancellationToken.None);
     }
 
@@ -115,6 +118,7 @@ public class WingetRestartFirstTests
         Assert.False(result.Success);
         Assert.Contains("Restart the PC", result.Message);
         Assert.Contains("may now be missing", result.Message);
+        Assert.Equal(new OwedReinstall { WingetId = Id }, result.ReinstallOwed);
     }
 
     // ---------------------------------------------------------------- nothing is removed without a named installer
@@ -190,12 +194,13 @@ public class WingetRestartFirstTests
         Assert.Equal(expected, WingetProvider.NamesInstaller(output));
 
     [Fact]
-    public void The_plan_needs_a_named_installer_only_when_winget_says_it_succeeded()
+    public void The_plan_needs_an_answer_that_names_an_installer()
     {
         Assert.Equal((false, null), WingetProvider.PlanSystemTakeOver(true, 0, GermanNone));
         Assert.Equal((false, null), WingetProvider.PlanSystemTakeOver(true, 0, ""));
         Assert.Equal((true, "msix"), WingetProvider.PlanSystemTakeOver(true, 0, Shown("Installationsprogramm:", "Installertyp: msix")));
-        Assert.Equal((true, null), WingetProvider.PlanSystemTakeOver(true, 1, ""));
+        Assert.Equal((true, null), WingetProvider.PlanSystemTakeOver(true, 0, Shown("Installationsprogramm:", $"SHA256: {Hash}")));
+        Assert.Equal((false, null), WingetProvider.PlanSystemTakeOver(true, 1, ""));
     }
 
     [Fact]

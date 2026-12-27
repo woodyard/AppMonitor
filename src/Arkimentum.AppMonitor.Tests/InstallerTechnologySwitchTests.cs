@@ -24,6 +24,9 @@ namespace Arkimentum.AppMonitor.Tests;
 /// </summary>
 public class InstallerTechnologySwitchTests
 {
+    /// <summary>Where a take-over that downloads its installer first works here, instead of the machine's own winget folders.</summary>
+    private static readonly string TestWingetFolders = Path.Combine(Path.GetTempPath(), "AppMonitorTests", "winget");
+
     private const string Id = "Microsoft.PowerShell";
     private const string Family = "Microsoft.PowerShell_8wekyb3d8bbwe";
     private const int Mismatch = WingetOutputParser.ExitUpdateInstallTechnologyMismatch;
@@ -129,7 +132,7 @@ public class InstallerTechnologySwitchTests
     }
 
     private static WingetProvider Provider(FakeWinget winget, Func<string, bool, CancellationToken, Task<AppxProbeResult>>? probe = null) =>
-        new(NullLogger<WingetProvider>.Instance, new ProviderOptions()) { LookupRunner = winget.Run, InstallRunner = winget.Run, AppxProbeRunner = probe };
+        new(NullLogger<WingetProvider>.Instance, new ProviderOptions()) { LookupRunner = winget.Run, InstallRunner = winget.Run, WingetTempRoots = [TestWingetFolders], PrefetchStagingRoot = TestWingetFolders, AppxProbeRunner = probe };
 
     [Fact]
     public async Task An_upgrade_that_stops_at_the_last_msi_is_a_success_for_that_version()
@@ -443,6 +446,7 @@ public class InstallerTechnologySwitchTests
 
         Assert.False(result.Success);
         Assert.Contains("may now be missing", result.Message);
+        Assert.Equal(new OwedReinstall { WingetId = Id, InstallerType = "msix" }, result.ReinstallOwed);
         Assert.Null(result.ProvisionedPackageFamilyName);
     }
 
@@ -467,8 +471,10 @@ public class InstallerTechnologySwitchTests
     [InlineData(true, 0, "Installer:\r\n  Installer Type: wix\r\n", true, null)]
     [InlineData(true, WingetOutputParser.ExitNoApplicableInstaller, "No applicable installer found", false, null)]
     [InlineData(true, 0, "Installer:\r\n  No applicable installer found; see logs for more details.\r\n", false, null)]
-    [InlineData(true, 1, "", true, null)]   // winget could not say: as before
-    [InlineData(false, 0, "", true, null)]
+    [InlineData(true, 1, "", false, null)]   // winget could not say: nothing is removed
+    [InlineData(true, 1, "Installer:\r\n  Installer Type: wix\r\n", false, null)]
+    [InlineData(true, 0, "", false, null)]
+    [InlineData(false, 0, "", false, null)]
     public void The_machine_scope_show_plans_the_take_over(bool answered, int exitCode, string output, bool proceed, string? installerType)
     {
         Assert.Equal((proceed, installerType), WingetProvider.PlanSystemTakeOver(answered, exitCode, output));

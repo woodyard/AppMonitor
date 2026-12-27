@@ -19,6 +19,11 @@ namespace Arkimentum.AppMonitor.Web.Services;
 /// published as another's.
 /// </para>
 ///
+/// <para>
+/// Signing in again leaves the page. <see cref="PrepareForSignInAsync"/> stores the pending changes first, and the load
+/// after the sign-in brings them back.
+/// </para>
+///
 /// <para>Ported from <c>src/Arkimentum.AppMonitor.Admin/ViewModels/OrganizationConfigViewModel.cs</c>.</para>
 /// </summary>
 public sealed class ConfigWorkspace
@@ -29,6 +34,7 @@ public sealed class ConfigWorkspace
     private readonly AdminApiClient _api;
     private readonly OrganizationState _organizations;
     private readonly CatalogService _catalog;
+    private readonly DraftStore _drafts;
 
     /// <summary>The organization this workspace works on: the one being loaded, or the one that is loaded.</summary>
     private Guid? _organization;
@@ -36,12 +42,17 @@ public sealed class ConfigWorkspace
     private Guid? _loadedOrganization;
     private int _epoch;
     private Task? _loading;
+    /// <summary>What was stored for signing in again and is still in this workspace as well.</summary>
+    private (Guid Organization, string Account)? _stored;
+    /// <summary>The server's document when the changes that were brought back belong to an earlier one.</summary>
+    private ConfigFetch? _newer;
 
-    public ConfigWorkspace(AdminApiClient api, OrganizationState organizations, CatalogService catalog)
+    public ConfigWorkspace(AdminApiClient api, OrganizationState organizations, CatalogService catalog, DraftStore drafts)
     {
         _api = api;
         _organizations = organizations;
         _catalog = catalog;
+        _drafts = drafts;
         Editor = new ConfigDocumentEditor(_catalog.Find);
         Editor.Changed += () => Changed?.Invoke();
         _organizations.Changed += OnOrganizationChanged;
@@ -66,6 +77,11 @@ public sealed class ConfigWorkspace
 
     public string? Notice { get; private set; }
 
+    /// <summary>The heading over <see cref="Notice"/>; most of them report a publish.</summary>
+    public string NoticeTitle => _broughtBack ? "Changes kept" : "Published";
+
+    private bool _broughtBack;
+
     /// <summary>The version the pending document was restored from, or null when it was not restored.</summary>
     public string? RestoredFrom { get; private set; }
 
@@ -77,6 +93,12 @@ public sealed class ConfigWorkspace
     public bool HasConflict { get; private set; }
 
     public bool IsDirty => Editor.IsDirty;
+
+    /// <summary>The page is being left to sign in again, with the pending changes stored: no reason to hold it back.</summary>
+    public bool IsLeavingForSignIn { get; private set; }
+
+    /// <summary>Leaving the page would lose something.</summary>
+    public bool HoldsUnstoredChanges => IsDirty && !IsLeavingForSignIn;
 
     public bool CanPublish => Editor.CanPublish && HasDocument && !IsBusy;
 
@@ -121,10 +143,23 @@ public sealed class ConfigWorkspace
             if (IsStale(id, epoch)) return;
             var fetch = await _api.GetConfigAsync(id).ConfigureAwait(false);
             if (IsStale(id, epoch)) return;
+            // Only what an earlier visit to the page stored: a reload in this one gives the changes up.
+            var account = _organizations.Account ?? string.Empty;
+            var draft = _stored is null ? await _drafts.ReadAsync(id, account).ConfigureAwait(false) : null;
+            if (IsStale(id, epoch)) return;
             Accept(id, fetch);
             Editor.Load(fetch.Config.Settings);
             RestoredFrom = null;
             HasConflict = false;
+            if (draft is { } kept)
+            {
+                BringBack(kept.Draft, kept.Document, fetch);
+                await _drafts.RemoveAsync(id, account).ConfigureAwait(false);
+            }
+            else
+            {
+                await ForgetStoredAsync().ConfigureAwait(false);
+            }
             await LoadHistoryAsync(id, epoch).ConfigureAwait(false);
         }
         catch (Exception ex)
@@ -135,6 +170,30 @@ public sealed class ConfigWorkspace
         {
             End(epoch);
         }
+    }
+
+    /// <summary>
+    /// Puts the changes stored before signing in again back into the editor. When somebody published meanwhile this is the
+    /// same conflict as a publish that comes too late, with the same two answers; the workspace keeps saying which version
+    /// the changes were made on, so an ordinary Publish is refused as well.
+    /// </summary>
+    private void BringBack(PendingDraft draft, SettingsDocument document, ConfigFetch fetch)
+    {
+        Editor.LoadPending(document);
+        if (!Editor.IsDirty) return;   // that is what is published by now
+        RestoredFrom = draft.RestoredFrom;
+        if (draft.BaseVersion == ConfigVersion)
+        {
+            Notice = "Your unpublished changes from before you signed in again are back. They still have to be published.";
+            _broughtBack = true;
+            return;
+        }
+        _newer = fetch;
+        ConfigVersion = draft.BaseVersion;
+        UpdatedUtc = draft.UpdatedUtc;
+        UpdatedBy = draft.UpdatedBy;
+        HasConflict = true;
+        Error = "Your unpublished changes are back, but a newer version was published before you had signed in again.";
     }
 
     private async Task LoadHistoryAsync(Guid organizationId, int epoch)
@@ -207,6 +266,8 @@ public sealed class ConfigWorkspace
             if (!string.Equals(current.ToJson(), sentJson, StringComparison.Ordinal)) Editor.LoadPending(current);
             RestoredFrom = null;
             HasConflict = false;
+            await ForgetStoredAsync().ConfigureAwait(false);
+            if (IsStale(id, epoch)) return;
             Notice = overNewer
                 ? "Published over the newer version."
                 : "Published. Devices pick the new configuration up on their next sync.";
@@ -232,6 +293,9 @@ public sealed class ConfigWorkspace
 
     public void Discard()
     {
+        // The editor goes back to the newer document, so it is that version the next change is made on.
+        if (_newer is { } newer && _loadedOrganization is { } id) Accept(id, newer);
+        _ = ForgetStoredAsync();
         Editor.Discard();
         RestoredFrom = null;
         HasConflict = false;
@@ -240,21 +304,75 @@ public sealed class ConfigWorkspace
         Changed?.Invoke();
     }
 
+    // ---------------------------------------------------------------- signing in again
+
+    /// <summary>
+    /// Stores the pending changes, and which organization this tab shows, before the page is left to sign in again. False
+    /// when there are changes and the browser would not store them: leaving would lose them, so the administrator decides.
+    /// </summary>
+    public async Task<bool> PrepareForSignInAsync()
+    {
+        await _organizations.KeepSelectionForSignInAsync().ConfigureAwait(false);
+        if (IsDirty)
+        {
+            if (_loadedOrganization is not { } id || _organizations.Account is not { } account) return false;
+            var draft = new PendingDraft(ConfigVersion, UpdatedUtc, UpdatedBy, RestoredFrom, Editor.ToDocument().ToJson());
+            if (!await _drafts.SaveAsync(id, account, draft).ConfigureAwait(false)) return false;
+            _stored = (id, account);
+        }
+        IsLeavingForSignIn = true;
+        Changed?.Invoke();
+        return true;
+    }
+
+    /// <summary>
+    /// Loads the document when changes to it are waiting from before signing in again. The page that is on screen may not
+    /// need the document itself, and the changes must not look lost until one is opened that does.
+    /// </summary>
+    public async Task LoadStoredChangesAsync()
+    {
+        if (HasDocument || _organizations.OrganizationId is not { } id || _organizations.Account is not { } account) return;
+        if (await _drafts.ReadAsync(id, account).ConfigureAwait(false) is not null) await EnsureLoadedAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The console is on screen again without the page having been reloaded, so the sign-in did not happen. The changes
+    /// are still here, and the stored copy would only grow old.
+    /// </summary>
+    public Task ReturnedFromSignInAsync()
+    {
+        IsLeavingForSignIn = false;
+        return ForgetStoredAsync();
+    }
+
+    private Task ForgetStoredAsync()
+    {
+        if (_stored is not { } stored) return Task.CompletedTask;
+        _stored = null;
+        return _drafts.RemoveAsync(stored.Organization, stored.Account);
+    }
+
     // ---------------------------------------------------------------- history
 
     /// <summary>
     /// Loads one historical revision into the editor as a pending change. Nothing is written here: the administrator
     /// reviews the restored document and publishes it, and that publish carries the <em>current</em> version as its
     /// base - so a restore appends a new revision instead of rewinding the history.
+    /// <para>
+    /// It takes the place of everything in the editor. Returns false, with nothing changed, when that would throw
+    /// unpublished changes away and the administrator has not agreed to it (<paramref name="discardChanges"/>).
+    /// </para>
     /// </summary>
-    public async Task RestoreAsync(long historyId)
+    public async Task<bool> RestoreAsync(long historyId, bool discardChanges = false)
     {
-        if (IsBusy || !HasDocument || _loadedOrganization is not { } id || _organizations.OrganizationId != id) return;
+        if (IsDirty && !discardChanges) return false;
+        if (IsBusy || !HasDocument || _loadedOrganization is not { } id || _organizations.OrganizationId != id) return true;
         var epoch = Begin();
         try
         {
             var revision = await _api.GetConfigRevisionAsync(id, historyId).ConfigureAwait(false);
-            if (IsStale(id, epoch)) return;
+            if (IsStale(id, epoch)) return true;
+            if (IsDirty && !discardChanges) return false;   // an edit that got in meanwhile
             Editor.LoadPending(revision.Settings);
             RestoredFrom = revision.ConfigVersion;
             Notice = $"Loaded version {revision.ConfigVersion} into the editor. Publish it to make it the current version.";
@@ -267,6 +385,7 @@ public sealed class ConfigWorkspace
         {
             End(epoch);
         }
+        return true;
     }
 
     /// <summary>The settings of one revision, for the "view" pane of the history drawer.</summary>
@@ -310,6 +429,7 @@ public sealed class ConfigWorkspace
     private void Accept(Guid organizationId, ConfigFetch fetch)
     {
         _loadedOrganization = organizationId;
+        _newer = null;
         // The ETag is the version to send back as If-Match; the body repeats it for clients that cannot read headers.
         ConfigVersion = fetch.BaseVersion;
         UpdatedUtc = fetch.Config.UpdatedUtc;
@@ -324,6 +444,7 @@ public sealed class ConfigWorkspace
         IsBusy = true;
         Error = null;
         Notice = null;
+        _broughtBack = false;
         Changed?.Invoke();
         return epoch;
     }
@@ -346,6 +467,8 @@ public sealed class ConfigWorkspace
     {
         if (_organization == organizationId) return;
         _organization = organizationId;
+        _ = ForgetStoredAsync();
+        _newer = null;
         _epoch++;
         IsBusy = false;
         _loadedOrganization = null;

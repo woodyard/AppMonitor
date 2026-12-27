@@ -74,7 +74,7 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
 
     /// <summary>
     /// Replaces the HTTP reads of <see cref="CheckInstallerVersionAsync"/> (see <see cref="InstallerVersionProbe.RangeReader"/>).
-    /// Tests serve installer bytes through it; null (the default) downloads, and only then are readings cached.
+    /// Tests serve installer bytes through it; null (the default) downloads.
     /// </summary>
     internal InstallerVersionProbe.RangeReader? InstallerRangeReader { get; init; }
 
@@ -283,8 +283,8 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
         }
         else if (VersionComparer.IsUnknown(installedVersion))
         {
-            // winget prints "Unknown" for packages whose installed version it cannot determine. Acting on those is
-            // opt-in, because "upgrading" them can reinstall an unrelated build.
+            // winget prints "Unknown" (in every language) for packages whose installed version it cannot determine. Acting on
+            // those is opt-in, because "upgrading" them can reinstall an unrelated build.
             updateAvailable = _options.WingetIncludeUnknown;
             _logger.LogDebug("{AppId}: installed version is unknown ('{Installed}'); UpdateAvailable={Flag} (WingetIncludeUnknown).",
                 app.AppId, installedVersion ?? "<empty>", updateAvailable);
@@ -466,7 +466,8 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
     /// <summary>
     /// <c>winget show --id X --exact [--source S] --installer-type msix --accept-source-agreements --disable-interactivity</c>
     /// for the scan, cached per id, source and context. No scope filter: an MSIX installer declares none. "No applicable
-    /// installer" (winget 1.30 prints it and still exits 0) and an unknown package are "no MSIX installer".
+    /// installer" (winget 1.30 prints it and still exits 0, so in another language it is an installer section that names
+    /// none) and an unknown package are "no MSIX installer".
     /// </summary>
     private async Task<MsixInstallerLookup> ShowMsixInstallerAsync(string winget, string id, string? sourceName, ExecutionContextInfo context, CancellationToken ct)
     {
@@ -488,7 +489,12 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
             else if (run.TimedOut) lookup = new MsixInstallerLookup(null, null, $"winget show timed out after {_options.CheckTimeout.TotalSeconds:0} seconds");
             else if (IsNoApplicableInstaller(run.ExitCode, run.CombinedOutput) || IsUnknownPackage(run.ExitCode, run.CombinedOutput)) lookup = new MsixInstallerLookup(false, null, null);
             else if (run.ExitCode != 0) lookup = new MsixInstallerLookup(null, null, $"winget show exited with 0x{run.ExitCode:X8}: {run.LastLines(2)}");
-            else lookup = new MsixInstallerLookup(true, ParseShowVersion(run.CombinedOutput), null);
+            // Exit 0 is no proof either way: in the user's language only the installer section tells whether one was selected.
+            else if (!NamesInstaller(run.CombinedOutput))
+                lookup = InstallerSection(run.CombinedOutput).Count > 0
+                    ? new MsixInstallerLookup(false, null, null)
+                    : new MsixInstallerLookup(null, null, $"winget show named no installer: {run.LastLines(2)}");
+            else lookup = new MsixInstallerLookup(true, ParseShowVersion(run.CombinedOutput) ?? WingetOutputParser.VersionBelowHeader(run.CombinedOutput, id), null);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
@@ -839,6 +845,8 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
     {
         var extraArgs = update.WingetExtraArgs ?? app.WingetExtraArgs;
         var skipDependencies = await SkipDependenciesArgumentAsync(app, winget, wingetId, sourceName, ScopeArgument(context), extraArgs, context, ct).ConfigureAwait(false);
+        var includeUnknown = _options.WingetIncludeUnknown && VersionComparer.IsUnknown(update.InstalledVersion) ? IncludeUnknownArgument(extraArgs) : string.Empty;
+        var unknownIncluded = includeUnknown.Length > 0 || PassesIncludeUnknown(extraArgs);
         var log = NewInstallerLog(app, wingetId, null, extraArgs);
         var args = new StringBuilder()
             .Append("upgrade --id ").Append(Quote(wingetId))
@@ -846,6 +854,7 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
         AppendSource(args, sourceName);
         args.Append(" --silent --accept-package-agreements --accept-source-agreements --disable-interactivity")
             .Append(ScopeArgument(context))
+            .Append(includeUnknown)
             .Append(LogArgument(log))
             .Append(skipDependencies);
         AppendExtra(args, extraArgs);
@@ -909,7 +918,10 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
 
         // A refusal while the product is still outdated (or its version is unknown) is not final: the caller tries the
         // other configured ids first and only then the fallbacks (take-over, "install --force"), see RunCandidatesAsync.
-        if (IsRefusal(run.ExitCode) && (stillOutdated || newVersion is null))
+        // A version winget itself calls unknown is below every available one to it, so with --include-unknown "no applicable
+        // upgrade" is about the installers, never about being up to date.
+        var versionUnknown = newVersion is not null && VersionComparer.IsUnknown(newVersion);
+        if (IsRefusal(run.ExitCode) && (stillOutdated || newVersion is null || (versionUnknown && unknownIncluded)))
         {
             InstallResult plain;
             if (run.ExitCode == WingetOutputParser.ExitNoApplicableUpgrade)
@@ -932,6 +944,15 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
             var message = $"winget does not list '{wingetId}' as installed in the {context.Context} scope (exit 0x{run.ExitCode:X8}).";
             _logger.LogInformation("{AppId}: {Message} Trying the next id, if any.", app.AppId, message);
             return UpgradeOutcome.NotInstalled(InstallResult.Fail(message, run.ExitCode));
+        }
+
+        if (run.ExitCode == WingetOutputParser.ExitNoApplicableUpgrade && versionUnknown)
+        {
+            // Without --include-unknown winget answers this for every package of unknown version, before it looks at any
+            // installer: the setting was switched off since the scan, or the service is too old to pass it on.
+            var message = $"winget cannot tell the installed version of '{wingetId}' and left it alone; nothing was installed. Such packages are only upgraded with WingetIncludeUnknown.";
+            _logger.LogInformation("{AppId}: {Message}", app.AppId, message);
+            return UpgradeOutcome.Final(InstallResult.Ok(message, run.ExitCode) with { InstalledVersion = newVersion, NothingInstalled = true });
         }
 
         if (run.ExitCode == WingetOutputParser.ExitNoApplicableUpgrade)
@@ -973,8 +994,29 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
 
         _logger.LogInformation("{AppId}: winget upgrade finished (exit 0x{Hex}){Reboot}; installed version now {Version}.", app.AppId, run.ExitCode.ToString("X8"),
             result.RebootRequired ? ", reboot required" : string.Empty, newVersion ?? update.AvailableVersion);
-        return UpgradeOutcome.Final(result with { InstalledVersion = newVersion ?? update.AvailableVersion });
+        return UpgradeOutcome.Final(SayUnverified(result, update, wingetId, newVersion) with { InstalledVersion = newVersion ?? update.AvailableVersion });
     }
+
+    /// <summary>Whether the configured arguments already carry winget's flag for upgrading packages of unknown version, under any of its names.</summary>
+    private bool PassesIncludeUnknown(string? extraArgs) =>
+        HasArgument(extraArgs, "--include-unknown", "--unknown", "-u") || HasArgument(_options.WingetGlobalArgs, "--include-unknown", "--unknown", "-u");
+
+    /// <summary>
+    /// " --include-unknown", or empty when the configured arguments pass it already. Without it <c>winget upgrade</c> leaves a
+    /// package of unknown version out of its listing and refuses to upgrade it with "no applicable upgrade" (0x8A15002B),
+    /// whatever installers it has (winget-cli 1.30, SelectLatestApplicableVersion). Only <c>winget upgrade</c> knows it.
+    /// </summary>
+    private string IncludeUnknownArgument(string? extraArgs) => PassesIncludeUnknown(extraArgs) ? string.Empty : " --include-unknown";
+
+    /// <summary>
+    /// The message of a successful install when winget still cannot tell the product's version: its exit code is then all there
+    /// is, so the result says that the version was not verified (and <see cref="InstallResult.InstalledVersion"/> stays
+    /// "Unknown" - the available version would count as read back from the device). Any other result is returned as it is.
+    /// </summary>
+    internal static InstallResult SayUnverified(InstallResult result, PendingUpdate update, string wingetId, string? versionAfter) =>
+        !result.Success || result.RebootRequired || versionAfter is null || !VersionComparer.IsUnknown(versionAfter)
+            ? result
+            : result with { Message = $"winget reports that {update.AvailableVersion} was installed, but it cannot tell the installed version of '{wingetId}', so this could not be verified." };
 
     /// <summary>
     /// Whether a plain <c>winget upgrade</c> exit code is a refusal that sends the install on to the next configured id
@@ -1278,7 +1320,7 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
 
         _logger.LogInformation("{AppId}: 'winget install --force' finished (exit 0x{Hex}){Reboot}; installed version now {Version}.", app.AppId, run.ExitCode.ToString("X8"),
             result.RebootRequired ? ", reboot required" : string.Empty, newVersion ?? update.AvailableVersion);
-        return result with { InstalledVersion = newVersion ?? update.AvailableVersion };
+        return SayUnverified(result, update, wingetId, newVersion) with { InstalledVersion = newVersion ?? update.AvailableVersion };
     }
 
     /// <summary>How much of the service's reply text goes into the result: that text is the only evidence that reaches the cloud.</summary>
@@ -1549,8 +1591,11 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
         return result;
     }
 
-    /// <summary>Installer versions already read, by installer URL: a corrected manifest points at another URL, so a reading never goes stale.</summary>
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string?> InstallerVersions = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>
+    /// Where <see cref="CheckInstallerVersionAsync"/> remembers what it read. Null (the default): the process's own cache, or
+    /// none in a test that serves the installer bytes itself (<see cref="InstallerRangeReader"/>).
+    /// </summary>
+    internal InstallerVersionCache? InstallerVersions { get; init; }
 
     /// <summary>
     /// The check at an install turn, before anything is closed or started: which exe installer winget would run for the
@@ -1561,7 +1606,10 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
     /// both contexts: <c>show</c> does not depend on what is installed, and <c>--scope user</c> selects the installer the
     /// user's session would. Null when there is nothing to judge - not a winget update, an uncorrelated install, no exe
     /// installer, the package shown is another version, no version resource, any failure - and the install goes ahead as
-    /// before. Never throws, except for cancellation by <paramref name="ct"/>.
+    /// before. What was read within the last hours is used again (<see cref="InstallerVersionCache"/>), except after the
+    /// user's own "Install now" since then, and except for a version that would hold the update back: that one is always read
+    /// afresh, so the attempt after the hold sees the file as it is now (it follows a hold of two hours, so such reads stay
+    /// rare). Never throws, except for cancellation by <paramref name="ct"/>.
     /// </summary>
     public async Task<InstallerVersionCheck?> CheckInstallerVersionAsync(AppPolicy app, PendingUpdate update, CancellationToken ct)
     {
@@ -1583,13 +1631,15 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
             var url = ParseInstallerUrl(show.CombinedOutput);
             if (url is null || !InstallerVersionProbe.IsExeUrl(url, out _)) return null;
 
-            string? version;
-            if (InstallerRangeReader is null && InstallerVersions.TryGetValue(url, out var cached)) version = cached;
-            else
+            var cache = InstallerVersions ?? (InstallerRangeReader is null ? InstallerVersionCache.Shared : new InstallerVersionCache());
+            if (!cache.TryGet(url, out var version, out var readAtUtc) || readAtUtc < update.PrioritizedUtc
+                || InstallerVersionProbe.IsMislabeled(version, update.InstalledVersion, update.AvailableVersion))
             {
-                version = await InstallerVersionProbe.ReadVersionAsync(url, _options.DownloadDirectory,
+                var read = await InstallerVersionProbe.ReadVersionAsync(url, _options.DownloadDirectory,
                     InstallerRangeReader ?? InstallerVersionProbe.CreateReader(_options.ProxyUrl), ct).ConfigureAwait(false);
-                if (InstallerRangeReader is null && InstallerVersions.Count < 500) InstallerVersions[url] = version;
+                cache.Set(url, read);
+                // A server that does not answer now says nothing against the version read a short while ago.
+                version = read ?? version;
             }
             if (version is null) return null;
 
@@ -2993,6 +3043,8 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
                 var args = new StringBuilder().Append("upgrade");
                 AppendSource(args, sourceName);
                 args.Append(" --accept-source-agreements --disable-interactivity").Append(ScopeArgument(context));
+                // "winget list" names the available version of a package of unknown version; this listing leaves the package out.
+                if (_options.WingetIncludeUnknown) args.Append(IncludeUnknownArgument(null));
                 AppendExtra(args, _options.WingetGlobalArgs);
                 var run = await RunLookupAsync(winget, args.ToString(), _options.CheckTimeout, context, ct).ConfigureAwait(false);
                 if (run.Started && !run.TimedOut)

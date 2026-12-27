@@ -45,6 +45,8 @@ public static class InventoryAggregator
                 .GroupBy(r => r.Version!.Trim(), StringComparer.OrdinalIgnoreCase)
                 .Select(g => new VersionCount { Version = g.Key, DeviceCount = g.Select(r => r.DeviceId).Distinct().Count() })
                 .OrderByDescending(v => v.Version, VersionComparer.Instance)
+                // "9.0.1" and "9.0.1 (x64)" are equal: without this their order would follow the database's.
+                .ThenBy(v => v.Version, StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
             var predominantContext = all

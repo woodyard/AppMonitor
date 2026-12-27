@@ -70,6 +70,24 @@ public sealed class InventoryAggregatorTests
     }
 
     [Fact]
+    public void ALabelBehindTheVersionIsNeitherAnUpdateNorAnOrder()
+    {
+        var rows = new List<InventoryRow>
+        {
+            Row(DeviceA, "Tool", "9.0.1 x64", wingetId: "Contoso.Tool", availableVersion: "9.0.1"),
+            Row(DeviceB, "Tool", "9.0.1 (x64)", wingetId: "Contoso.Tool", availableVersion: "9.0.1"),
+            Row(DeviceC, "Tool", "9.0.1", wingetId: "Contoso.Tool", availableVersion: "9.0.2"),
+        };
+
+        var item = Assert.Single(InventoryAggregator.Build(rows, null));
+        var reversed = Assert.Single(InventoryAggregator.Build(Enumerable.Reverse(rows), null));
+
+        Assert.Equal(1, item.DevicesWithUpdateAvailable);   // only the device that is offered 9.0.2
+        Assert.Equal(["9.0.1", "9.0.1 (x64)", "9.0.1 x64"], item.Versions.Select(v => v.Version));
+        Assert.Equal(item.Versions.Select(v => v.Version), reversed.Versions.Select(v => v.Version));
+    }
+
+    [Fact]
     public void MarksAnApplicationAsMonitoredByItsWingetIdAlternatives()
     {
         var config = new SettingsDocument();

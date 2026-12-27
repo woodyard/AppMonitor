@@ -28,6 +28,16 @@ public sealed class ProvisioningSnippetsTests
         Assert.Contains("SysNative", script);
     }
 
+    /// <summary>On ARM64 the processor variable does not say AMD64, and the script stayed in the 32-bit host without a word.</summary>
+    [Fact]
+    public void The_PowerShell_snippet_leaves_a_32_bit_host_on_every_processor()
+    {
+        var script = ProvisioningSnippets.PowerShell(ServerUrl, Organization, "KEY");
+
+        Assert.Contains("if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {", script);
+        Assert.DoesNotContain("AMD64", script);
+    }
+
     [Fact]
     public void A_missing_key_becomes_a_placeholder_rather_than_an_empty_string()
     {

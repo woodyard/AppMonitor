@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Management;
 using System.Security.AccessControl;
+using System.Security.Principal;
 
 namespace Arkimentum.AppMonitor.Install;
 
@@ -30,7 +31,8 @@ public sealed record WindowsInstallerProcess(int ProcessId, int SessionId, strin
 /// </para>
 /// <para>
 /// The name alone proves nothing: any program, without any rights, can create a mutex of that name and would hold back
-/// every update. So it counts only while the Windows Installer service runs (<see cref="IsBusy"/>).
+/// every update. So it counts only while the Windows Installer service runs (<see cref="IsBusy"/>) and only when the mutex
+/// belongs to the system or its administrators (<see cref="MayBeInstallers"/>).
 /// </para>
 /// </summary>
 public static class WindowsInstallerActivity
@@ -42,11 +44,40 @@ public static class WindowsInstallerActivity
     public static readonly TimeSpan QueryTimeout = TimeSpan.FromSeconds(10);
 
     /// <summary>
-    /// True while <see cref="ExecuteMutexName"/> exists and the Windows Installer service is there to hold it (see
-    /// <see cref="IsBusy"/>). Asked every ten seconds while an update waits, so the processes are listed only when the mutex
-    /// exists, and without WMI. Never throws.
+    /// True while <see cref="ExecuteMutexName"/> exists, may be Windows Installer's own (see <see cref="MayBeInstallers"/>)
+    /// and the Windows Installer service is there to hold it (see <see cref="IsBusy"/>). Asked every ten seconds while an
+    /// update waits, so the processes are listed only for such a mutex, and without WMI. Never throws.
     /// </summary>
-    public static bool IsInstallInProgress() => MutexExists() && IsBusy(mutexExists: true, InstallerProcesses(), Environment.SystemDirectory);
+    public static bool IsInstallInProgress() =>
+        ReadMutex(ExecuteMutexName) is { } mutex
+        && MayBeInstallers(mutex.OwnerSid, AgentIsSystem.Value)
+        && IsBusy(mutexExists: true, InstallerProcesses(), Environment.SystemDirectory);
+
+    /// <summary>
+    /// Whether a mutex with this owner may be the one Windows Installer made. Its service runs as LocalSystem, and what
+    /// LocalSystem creates belongs to LocalSystem or to BUILTIN\Administrators (its token's default owner; on a Windows 11
+    /// device both occur among the services' mutexes). Nobody else can give an object either owner: that takes an elevated
+    /// administrator or the restore privilege. So a mutex of any other owner was made by a program of that user, also when
+    /// Windows Installer opened it afterwards and really is installing - then the answer is a harmless "free" (see
+    /// <see cref="IsBusy"/>).
+    /// <para>
+    /// An owner that cannot be read (null) is no answer for an ordinary account, which most of the system's mutexes do not
+    /// let look; it counts, as before this check. To SYSTEM it is one: an owner may always read its own object, and SYSTEM
+    /// is both of the owners above, so only somebody else's mutex can refuse it. Pure.
+    /// </para>
+    /// </summary>
+    internal static bool MayBeInstallers(string? ownerSid, bool agentIsSystem) =>
+        ownerSid is null ? !agentIsSystem : ownerSid is LocalSystemSid or AdministratorsSid;
+
+    private const string LocalSystemSid = "S-1-5-18";
+    private const string AdministratorsSid = "S-1-5-32-544";
+
+    /// <summary>Whether this process runs as LocalSystem; false when that cannot be told.</summary>
+    private static readonly Lazy<bool> AgentIsSystem = new(() =>
+    {
+        try { using var id = WindowsIdentity.GetCurrent(); return id.IsSystem; }
+        catch { return false; }
+    });
 
     /// <summary>
     /// The rule: the mutex counts only when an msiexec.exe of the Windows system folder runs in session 0, where the Windows
@@ -80,22 +111,24 @@ public static class WindowsInstallerActivity
         return found;
     }
 
+    /// <summary>A mutex that exists, with its owner's SID; null when that may not be read.</summary>
+    internal readonly record struct ExistingMutex(string? OwnerSid);
+
     /// <summary>
-    /// Whether <see cref="ExecuteMutexName"/> exists. Only opened for <see cref="MutexRights.Synchronize"/> and disposed
-    /// at once: never waited on and never owned, which would block Windows Installer itself. A mutex that exists but may
-    /// not be opened (access denied; SYSTEM should never see that) exists. Any other error is "no", so a broken probe can
-    /// never keep installs from running.
+    /// The mutex <paramref name="name"/>, or null when there is none. Only opened to read its owner
+    /// (<see cref="MutexRights.ReadPermissions"/>) and closed at once: without the right to wait on it, it can never be owned
+    /// here, which would block Windows Installer itself. Access denied means that it exists. Any other error is "none", so a
+    /// broken probe can never keep installs from running.
     /// </summary>
-    private static bool MutexExists()
+    internal static ExistingMutex? ReadMutex(string name)
     {
         try
         {
-            if (!MutexAcl.TryOpenExisting(ExecuteMutexName, MutexRights.Synchronize, out var mutex)) return false;
-            mutex.Dispose();
-            return true;
+            if (!MutexAcl.TryOpenExisting(name, MutexRights.ReadPermissions, out var mutex)) return null;
+            using (mutex) return new ExistingMutex(mutex.GetAccessControl().GetOwner(typeof(SecurityIdentifier))?.Value);
         }
-        catch (UnauthorizedAccessException) { return true; }
-        catch { return false; }
+        catch (UnauthorizedAccessException) { return new ExistingMutex(null); }
+        catch { return null; }
     }
 
     /// <summary>

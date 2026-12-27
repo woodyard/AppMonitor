@@ -83,6 +83,19 @@ param sqlAutoPauseDelayMinutes int = 60
 @maxValue(35)
 param sqlBackupRetentionDays int = 7
 
+@description('Maximum size of the database in bytes. 0 uses 32 GB, and Basic always has its only size, 2 GB.')
+@minValue(0)
+param sqlMaxSizeBytes int = 0
+
+@description('Where the database backups are kept. Local is the cheapest; Geo also survives the loss of the region.')
+@allowed([
+  'Local'
+  'Zone'
+  'Geo'
+  'GeoZone'
+])
+param sqlBackupStorageRedundancy string = 'Local'
+
 @description('Flex Consumption (recommended, Linux) when true; classic Consumption (Y1, Windows) when false.')
 param useFlexConsumption bool = true
 
@@ -91,6 +104,7 @@ param maximumInstanceCount int = 40
 
 @description('Memory per Flex Consumption instance, in MB.')
 @allowed([
+  512
   2048
   4096
 ])
@@ -106,6 +120,11 @@ param logRetentionDays int = 90
 @maxValue(730)
 param reportRetentionDays int = 90
 
+@description('Days a deleted blob can be recovered, archived device reports among them.')
+@minValue(1)
+@maxValue(365)
+param blobSoftDeleteDays int = 7
+
 @description('Deploy the browser-based admin console as an Azure Static Web App (Blazor WebAssembly).')
 param deployWebAdmin bool = true
 
@@ -114,6 +133,10 @@ param staticWebAppLocation string = 'westeurope'
 
 @description('Extra browser origins allowed to call the API, e.g. https://localhost:7200 for local development of the web admin console. Full origins, no trailing slash.')
 param additionalCorsOrigins array = []
+
+@description('App settings of the Function App besides the ones below, name to value, e.g. MaxEventsPerDevice. Deploy-Cloud.ps1 passes on the ones added by hand; a deployment replaces the whole list. Secure, because the values may be.')
+@secure()
+param additionalAppSettings object = {}
 
 @description('Tags applied to every resource.')
 param tags object = {
@@ -213,7 +236,7 @@ resource blobService 'Microsoft.Storage/storageAccounts/blobServices@2023-05-01'
   properties: {
     deleteRetentionPolicy: {
       enabled: true
-      days: 7
+      days: blobSoftDeleteDays
     }
   }
 }
@@ -362,10 +385,11 @@ resource sqlDatabase 'Microsoft.Sql/servers/databases@2023-08-01-preview' = {
   sku: sqlSkus[sqlSkuName]
   properties: union({
     collation: 'SQL_Latin1_General_CP1_CI_AS'
-    maxSizeBytes: sqlSkuName == 'Basic' ? 2147483648 : 34359738368   // Basic tops out at 2 GB, else 32 GB
+    // Basic tops out at 2 GB; the others get 32 GB unless a size is given
+    maxSizeBytes: sqlSkuName == 'Basic' ? 2147483648 : (sqlMaxSizeBytes == 0 ? 34359738368 : sqlMaxSizeBytes)
     zoneRedundant: false
     readScale: 'Disabled'
-    requestedBackupStorageRedundancy: 'Local'
+    requestedBackupStorageRedundancy: sqlBackupStorageRedundancy
   }, sqlServerlessProperties)
   dependsOn: [
     sqlAadOnly
@@ -505,6 +529,11 @@ var commonAppSettings = [
   }
 ]
 
+var handAddedAppSettings = [for setting in items(additionalAppSettings): {
+  name: setting.key
+  value: setting.value
+}]
+
 var consumptionOnlySettings = [
   {
     name: 'FUNCTIONS_EXTENSION_VERSION'
@@ -540,7 +569,7 @@ resource flexFunctionApp 'Microsoft.Web/sites@2023-12-01' = if (useFlexConsumpti
         allowedOrigins: corsAllowedOrigins  // the web admin console's origin, plus any extra configured one
         supportCredentials: false           // bearer tokens only - no cookies, so no credentialed origins
       }
-      appSettings: commonAppSettings
+      appSettings: concat(commonAppSettings, handAddedAppSettings)
     }
     functionAppConfig: {
       deployment: {
@@ -589,7 +618,7 @@ resource consumptionFunctionApp 'Microsoft.Web/sites@2023-12-01' = if (!useFlexC
         allowedOrigins: corsAllowedOrigins
         supportCredentials: false
       }
-      appSettings: concat(commonAppSettings, consumptionOnlySettings)
+      appSettings: concat(commonAppSettings, consumptionOnlySettings, handAddedAppSettings)
     }
   }
 }

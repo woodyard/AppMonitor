@@ -452,6 +452,47 @@ public class WindowsInstallerBusyTests
         Assert.True(WindowsInstallerActivity.IsBusy(true, [(0, null)], System32));
     }
 
+    [Theory]
+    [InlineData("S-1-5-18", true)]                  // LocalSystem, as the Windows Installer service runs
+    [InlineData("S-1-5-32-544", true)]              // BUILTIN\Administrators, the default owner of what LocalSystem creates
+    [InlineData("S-1-5-21-1-2-3-1001", false)]      // a user of the domain or the device
+    [InlineData("S-1-12-1-1-2-3-4", false)]         // an Entra ID user
+    [InlineData("S-1-5-19", false)]                 // LocalService
+    [InlineData("S-1-1-0", false)]
+    public void Only_the_systems_own_mutex_counts(string owner, bool counts)
+    {
+        Assert.Equal(counts, WindowsInstallerActivity.MayBeInstallers(owner, agentIsSystem: true));
+        Assert.Equal(counts, WindowsInstallerActivity.MayBeInstallers(owner, agentIsSystem: false));
+    }
+
+    [Fact]
+    public void A_mutex_that_refuses_system_is_not_the_systems()
+    {
+        Assert.False(WindowsInstallerActivity.MayBeInstallers(null, agentIsSystem: true));
+        // An agent in test mode may simply not be allowed to look at the system's mutex.
+        Assert.True(WindowsInstallerActivity.MayBeInstallers(null, agentIsSystem: false));
+    }
+
+    [Fact]
+    public void The_owner_of_a_mutex_is_read_without_the_right_to_wait_on_it()
+    {
+        // Never the real name: an agent installed on this machine looks at it.
+        var name = $@"Local\AppMonitorTests-{Guid.NewGuid():N}";
+        Assert.Null(WindowsInstallerActivity.ReadMutex(name));
+
+        // Elevated (the build agent) the owner is BUILTIN\Administrators, otherwise the user.
+        using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+        using (var mutex = new Mutex(false, name))
+            Assert.Equal(identity.Owner!.Value, WindowsInstallerActivity.ReadMutex(name)?.OwnerSid);
+        Assert.Null(WindowsInstallerActivity.ReadMutex(name));
+
+        // One that lets nobody look exists, with an unknown owner. Rights for OWNER RIGHTS (S-1-3-4) replace the owner's own.
+        var closed = new System.Security.AccessControl.MutexSecurity();
+        closed.SetSecurityDescriptorSddlForm("D:P(A;;0x100000;;;S-1-3-4)");
+        using (MutexAcl.Create(false, name, out _, closed))
+            Assert.Equal(new WindowsInstallerActivity.ExistingMutex(null), WindowsInstallerActivity.ReadMutex(name));
+    }
+
     // ---------------------------------------------------------------- the wait at the install turn
 
     private sealed class Probe(params bool[] answers)

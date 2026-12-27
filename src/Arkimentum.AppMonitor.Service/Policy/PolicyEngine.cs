@@ -54,8 +54,15 @@ public sealed record ScanOutcome(UpdateCheckResult Result, AppPolicy Policy, Ins
 /// new version, a newer version superseded it, the hold ran out, or the application is gone. The caller clears the flag on
 /// their install history entries.
 /// </param>
+/// <param name="InterruptedFinished">
+/// The interrupted installs (<see cref="PendingUpdate.InterruptedAtUtc"/>) this scan found finished: nobody has recorded
+/// them, so the caller does (history entry, cloud event).
+/// </param>
 public sealed record MergeSummary(int Added, int Updated, int Resolved, int Removed, IReadOnlyList<PendingUpdate> NewUpdates,
-    IReadOnlyList<string>? AppRestartsEnded = null);
+    IReadOnlyList<string>? AppRestartsEnded = null, IReadOnlyList<FinishedInstall>? InterruptedFinished = null);
+
+/// <summary>An interrupted install that turned out to have finished: the update as it was tracked, and the version found installed.</summary>
+public sealed record FinishedInstall(PendingUpdate Before, string InstalledVersion);
 
 /// <summary>
 /// Pure decision logic for update lifecycle: merging scan results into tracked state, deciding what to do on each tick,
@@ -262,14 +269,23 @@ public static class PolicyEngine
         var held = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var answered = outcomes.Where(o => o.Result.Error is null).Select(o => o.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var restartsEnded = new List<string>();
+        var finished = new List<FinishedInstall>();
 
         foreach (var o in outcomes)
         {
             var r = o.Result;
             var key = o.Key;
-            if (r.Error is not null) { seen.Add(key); continue; } // keep whatever we knew; transient failure
-
             state.TryGetValue(key, out var existing);
+
+            // An install cut off with its tray agent: a scan begun before that read the device in the middle of it and says
+            // nothing, one begun afterwards settles it, also when it could not look (the update is then simply tried again).
+            if (existing is { InterruptedAtUtc: { } cutOff, State: not UpdateState.Installing })
+            {
+                if (now <= cutOff) { seen.Add(key); continue; }
+                if (InterruptedInstallFinished(existing, r)) finished.Add(new FinishedInstall(existing.Clone(), r.InstalledVersion!));
+                EndInterruptedHold(existing);
+            }
+            if (r.Error is not null) { seen.Add(key); continue; } // keep whatever we knew; transient failure
 
             // Removed by the take-over and still to be installed again (OwedReinstalls): a scan from before the removal says
             // nothing, a later one that finds the application ends the record.
@@ -321,6 +337,9 @@ public static class PolicyEngine
                         existing.InstalledAtUtc ??= now;
                         existing.InstalledVersion = r.InstalledVersion ?? existing.InstalledVersion;
                         existing.LastSeenUtc = now;
+                        // What the user asked for is done; it is not a request for the next version.
+                        EndRequest(existing);
+                        ClearInterruption(existing);
                         resolved++;
                     }
                 }
@@ -361,6 +380,15 @@ public static class PolicyEngine
                     held.Add(key);
                     continue;
                 }
+                // Installed, and neither winget nor the registry can say which version is there (WingetIncludeUnknown): every scan
+                // offers the update again, and another install would end the same way. Held until a newer version is offered, or a
+                // scan can read the installed one.
+                if (sameTarget && VersionComparer.IsUnknown(r.InstalledVersion) && !existing.AppRestartPending)
+                {
+                    existing.LastSeenUtc = now;
+                    held.Add(key);
+                    continue;
+                }
                 // The grace period covers "installed, but the scan still shows the old version" (pending reboot, stale
                 // cache). It does not apply when the install itself already reported a version below the target: that
                 // install did not take, so the update is simply still pending - unless a restart is pending, which is
@@ -384,8 +412,7 @@ public static class PolicyEngine
                 existing.FirstDetectedUtc = now;
                 existing.DeferralCount = 0;
                 existing.DeferredUntilUtc = null;
-                existing.ForceCloseAtUtc = null;
-                existing.ForceCloseRequestedUtc = null;
+                EndRequest(existing);
                 existing.LastNotifiedUtc = null;
                 existing.Announced = false;
                 existing.Dismissed = false;
@@ -404,7 +431,8 @@ public static class PolicyEngine
                 existing.AppRestartPending = false;
             }
 
-            var versionChanged = !string.Equals(existing.AvailableVersion, r.AvailableVersion, StringComparison.OrdinalIgnoreCase);
+            // A check that names no version (ApplyPolicy keeps the known one then) is no newer one.
+            var versionChanged = !string.IsNullOrWhiteSpace(r.AvailableVersion) && !string.Equals(existing.AvailableVersion, r.AvailableVersion, StringComparison.OrdinalIgnoreCase);
             if (versionChanged)
             {
                 // What the last attempts learned belongs to the version they tried: the network is asked again at once, the
@@ -423,8 +451,12 @@ public static class PolicyEngine
                 // And a new install: a countdown announced, or a "Close apps and update" given, for the version it
                 // replaces is no licence to close anything for this one. The deadline clock keeps running; the user is
                 // simply warned (or asked) again when this version's turn comes.
-                existing.ForceCloseAtUtc = null;
-                existing.ForceCloseRequestedUtc = null;
+                // Nor is an "Install now" for the version it replaces a request for this one: the update is offered again, and
+                // nobody is asked to close an application for a version they did not ask for. What installs by itself (automatic,
+                // overdue, still to be installed again) goes on by itself, so an attempt queued for the old version is put back.
+                EndRequest(existing);
+                ClearInterruption(existing);
+                if (existing.State is UpdateState.Scheduled or UpdateState.WaitingForClose) existing.State = UpdateState.Available;
                 // A busy Windows Installer or a mislabeled package held back the version it replaces; the new one is tried at once.
                 existing.InstallerBusyUntilUtc = null;
                 ClearMislabeled(existing);
@@ -468,18 +500,40 @@ public static class PolicyEngine
 
         // Purge old "Installed" entries - but not one this scan is held back by: without it the update would be new again.
         // Nor one that would hold a scan back which this time did not look, or failed to (the user signed out, winget timed
-        // out): only an answer ends NothingToInstall, and only an answer or its time limit a wait for the application's restart.
+        // out): only an answer ends NothingToInstall or a version nobody can read, and only an answer or its time limit a wait for the application's restart.
         foreach (var key in state.Keys.ToList())
         {
             var u = state[key];
             if (u.State != UpdateState.Installed || u.InstalledAtUtc is not { } t || now - t <= InstalledRetention || held.Contains(key)) continue;
-            if (!answered.Contains(key) && (u.NothingToInstall || (u.AppRestartPending && now - t < AppRestartPendingHold))) continue;
+            if (!answered.Contains(key) && (u.NothingToInstall || VersionComparer.IsUnknown(u.InstalledVersion) || (u.AppRestartPending && now - t < AppRestartPendingHold))) continue;
             if (u.AppRestartPending) restartsEnded.Add(key);
             state.Remove(key);
         }
 
-        return new MergeSummary(added, updated, resolved, removed, newUpdates, restartsEnded);
+        return new MergeSummary(added, updated, resolved, removed, newUpdates, restartsEnded, finished);
     }
+
+    /// <summary>
+    /// Ends what the user asked for this version of the update: "Install now", its place in the queue, and any licence to
+    /// close applications. Everything of the kind belongs to one update cycle (<see cref="Merge"/>).
+    /// </summary>
+    private static void EndRequest(PendingUpdate u)
+    {
+        u.InstallRequested = false;
+        u.PrioritizedUtc = null;
+        u.ForceCloseAtUtc = null;
+        u.ForceCloseRequestedUtc = null;
+    }
+
+    /// <summary>
+    /// Whether a scan shows that the interrupted install of <paramref name="u"/> did its work: the installed version is above
+    /// the one before it, or, where that was not known, at least the one it was to bring.
+    /// </summary>
+    private static bool InterruptedInstallFinished(PendingUpdate u, UpdateCheckResult r) =>
+        r.Error is null && r.IsInstalled && !VersionComparer.IsUnknown(r.InstalledVersion)
+        && (VersionComparer.IsUnknown(u.InstalledVersion)
+            ? !VersionComparer.IsUnknown(u.AvailableVersion) && VersionComparer.Compare(r.InstalledVersion, u.AvailableVersion) >= 0
+            : VersionComparer.Compare(r.InstalledVersion, u.InstalledVersion) > 0);
 
     /// <summary>
     /// Whether a scan at <paramref name="now"/> may turn a failed update back into an available one: at least
@@ -600,8 +654,9 @@ public static class PolicyEngine
         // The same for a winget package that was found mislabeled: the installer would only reinstall the installed version.
         // And for a version winget refuses for its installer type while the take-over is off: until a newer version, the
         // take-over or the user's own "Update", every attempt would be refused alike.
+        // And after an install whose tray agent went away: it may have finished, which the next scan shows.
         return action.Kind is PolicyActionKind.Install or PolicyActionKind.ForceClose or PolicyActionKind.PromptClose
-               && (u.IsHeldForInstaller(now) || u.IsHeldForNetwork(now) || u.IsHeldAsMislabeled(now) || u.IsHeldAsTechnologyMismatch())
+               && (u.IsHeldForInstaller(now) || u.IsHeldForNetwork(now) || u.IsHeldAsMislabeled(now) || u.IsHeldAsTechnologyMismatch() || u.IsHeldAsInterrupted(now))
             ? PolicyAction.None
             : action;
     }
@@ -729,6 +784,30 @@ public static class PolicyEngine
         if (u.ForceCloseAtUtc is { } at && at < u.FirstDetectedUtc) { u.ForceCloseAtUtc = null; cleared = true; }
         if (u.ForceCloseRequestedUtc is { } requested && (requested < u.FirstDetectedUtc || requested > now)) { u.ForceCloseRequestedUtc = null; cleared = true; }
         return cleared;
+    }
+
+    /// <summary>
+    /// Forgets a countdown to a forced close that the service was not awake for from its announcement on
+    /// (<see cref="PendingUpdate.ForceCloseSinceUtc"/> before <paramref name="awakeSince"/>, see <see cref="ServiceHeartbeat"/>;
+    /// or no such time, from an older agent). The device slept, or the service was gone: the user may have had none of the
+    /// time they were promised, and is told, and given the whole grace period, again. That is on purpose without a limit: a
+    /// device never awake for one whole grace period is asked every time and never loses an application by force; the
+    /// update still installs as soon as the application is closed. Returns true when something was cleared. Pure.
+    /// </summary>
+    public static bool ClearLostCountdown(PendingUpdate u, DateTimeOffset awakeSince)
+    {
+        if (u.ForceCloseAtUtc is null || u.ForceCloseSinceUtc >= awakeSince) return false;
+        u.ForceCloseAtUtc = null;
+        return true;
+    }
+
+    /// <summary>
+    /// The prompt that was to announce the countdown begun at <paramref name="announcedAt"/> reached nobody: it does not run.
+    /// The next prompt begins one. An earlier countdown, announced before, is left alone.
+    /// </summary>
+    public static void WithdrawUnannouncedCountdown(PendingUpdate u, DateTimeOffset announcedAt)
+    {
+        if (u.ForceCloseSinceUtc == announcedAt) u.ForceCloseAtUtc = null;
     }
 
     /// <summary>
@@ -977,6 +1056,8 @@ public static class PolicyEngine
         // So does a wait for the network or for an installer's processes; the turn still asks to close those that run.
         u.NetworkRetryUtc = null;
         u.InUseRetryUtc = null;
+        // And for the check after an interrupted install: the installer itself finds out what is there.
+        EndInterruptedHold(u);
         // A version winget refused for its installer type is tried again when the user asks: it may simply be refused again.
         ClearTechnologyMismatch(u);
     }
@@ -985,8 +1066,11 @@ public static class PolicyEngine
     /// The installer is about to start: <paramref name="startedUtc"/> times the install (for the history and the expected
     /// duration), the phase starts at <see cref="InstallPhase.Starting"/> and the download counts are cleared.
     /// </summary>
-    public static void MarkInstalling(PendingUpdate u, DateTimeOffset? startedUtc = null, int? expectedInstallSeconds = null)
+    /// <param name="requestId">For a per-user update, the request its tray agent is about to get (<see cref="PendingUpdate.UserInstallRequestId"/>).</param>
+    public static void MarkInstalling(PendingUpdate u, DateTimeOffset? startedUtc = null, int? expectedInstallSeconds = null, string? requestId = null)
     {
+        u.UserInstallRequestId = requestId;
+        u.InterruptedAtUtc = null;
         u.State = UpdateState.Installing;
         u.LastError = null;
         u.InstallStartedUtc = startedUtc;
@@ -1022,18 +1106,70 @@ public static class PolicyEngine
     /// The attempt ended without a result (an exception, the service stopping): an update still marked as installing is
     /// available again, as after a restart of the service. A running countdown belonged to that attempt; what the user
     /// asked for stays. Returns false, changing nothing, for an update in any other state.
+    /// With <paramref name="now"/>, an install that a tray agent was asked for is interrupted instead
+    /// (<see cref="MarkInterrupted"/>): it goes on in the user's session without the service.
     /// </summary>
-    public static bool ReleaseInterrupted(PendingUpdate u)
+    public static bool ReleaseInterrupted(PendingUpdate u, DateTimeOffset? now = null)
     {
         if (u.State != UpdateState.Installing) return false;
+        if (now is { } at && u is { Context: InstallContext.User, UserInstallRequestId: not null })
+        {
+            MarkInterrupted(u, "The service stopped during the install.", at);
+            return true;
+        }
         u.State = UpdateState.Available;
         u.ForceCloseAtUtc = null;
         ClearInstallProgress(u);
         return true;
     }
 
+    /// <summary>
+    /// How many installs in a row may be interrupted (<see cref="MarkInterrupted"/>) before the next one counts as a failure.
+    /// A user signs out in the middle of an install now and then; an install that takes its own tray agent down every time
+    /// would otherwise be repeated for good without a word anywhere.
+    /// </summary>
+    public const int MaxInterruptions = 3;
+
+    /// <summary>Whether an install whose tray agent went away is to be held (<see cref="MarkInterrupted"/>) or counted as a failure. Pure.</summary>
+    public static bool HoldsForInterruption(PendingUpdate u) => u.Interruptions < MaxInterruptions;
+
+    /// <summary>
+    /// The tray agent went away during the install it was asked for (sign-out, crash, a lost connection), or never got to
+    /// hear of it. The install may have finished all the same, so this is not a failure: no
+    /// <see cref="PendingUpdate.FailureCount"/>, history entry, event or toast. The update goes back to Available with
+    /// <paramref name="message"/> as its reason, and nothing is installed, asked or closed for it (see <see cref="Decide"/>)
+    /// before a scan begun afterwards has looked (<see cref="Merge"/>), or the agent has delivered the result after all.
+    /// The user's request stays. A countdown does not.
+    /// </summary>
+    public static void MarkInterrupted(PendingUpdate u, string message, DateTimeOffset now)
+    {
+        if (u.State is UpdateState.Installing or UpdateState.Scheduled) u.State = UpdateState.Available;
+        u.InterruptedAtUtc = now;
+        u.Interruptions++;
+        u.LastError = message;
+        u.ForceCloseAtUtc = null;
+        ClearInstallProgress(u);
+    }
+
+    /// <summary>The interrupted install was looked for, or the user asks for a new one: the wait and its reason end. The count stays.</summary>
+    private static void EndInterruptedHold(PendingUpdate u)
+    {
+        if (u.InterruptedAtUtc is null) return;
+        u.InterruptedAtUtc = null;
+        if (u.State != UpdateState.Failed) u.LastError = null;
+    }
+
+    /// <summary>Forgets the interrupted installs: one that ended, or a newer version. A late result is no longer recognised either.</summary>
+    private static void ClearInterruption(PendingUpdate u)
+    {
+        EndInterruptedHold(u);
+        u.UserInstallRequestId = null;
+        u.Interruptions = 0;
+    }
+
     public static void MarkInstalled(PendingUpdate u, InstallResult result, DateTimeOffset now)
     {
+        ClearInterruption(u);
         u.State = UpdateState.Installed;
         u.InstalledAtUtc = now;
         u.LastError = null;
@@ -1079,6 +1215,7 @@ public static class PolicyEngine
     /// </summary>
     public static void MarkPartiallyInstalled(PendingUpdate u, InstallResult result, DateTimeOffset now)
     {
+        ClearInterruption(u);
         u.State = UpdateState.Available;
         if (!string.IsNullOrWhiteSpace(result.InstalledVersion)) u.InstalledVersion = result.InstalledVersion;
         u.InstalledAtUtc = null;
@@ -1105,6 +1242,7 @@ public static class PolicyEngine
 
     public static void MarkFailed(PendingUpdate u, string error, DateTimeOffset now)
     {
+        ClearInterruption(u);
         u.State = UpdateState.Failed;
         u.FailureCount++;
         u.FailedAtUtc = now;
@@ -1330,7 +1468,10 @@ public static class PolicyEngine
         u.BlockingProcesses = [.. blocking];
         if (details is not null) u.BlockingDetails = [.. details];
         if (scheduleForcedClose && u.ForceCloseAtDeadline && u.IsPastDeadline(now) && u.ForceCloseAtUtc is null)
+        {
+            u.ForceCloseSinceUtc = now;
             u.ForceCloseAtUtc = now.AddMinutes(Math.Max(0, u.CloseGracePeriodMinutes));
+        }
     }
 
     /// <summary>True when the installed version reported is already at or above the available version.</summary>

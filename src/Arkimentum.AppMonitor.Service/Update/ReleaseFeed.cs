@@ -9,7 +9,7 @@ namespace Arkimentum.AppMonitor.Service.Update;
 /// <summary>The shape of <c>AgentUpdateFeedUrl</c>.</summary>
 public enum FeedKind
 {
-    /// <summary>Not configured - the cloud API's mirror is used instead, or the self-updater is disabled.</summary>
+    /// <summary>The keyword "cloud": the updater asks the cloud API's mirror, or is disabled without a cloud connection.</summary>
     None,
     /// <summary>A direct URL to a <c>manifest.json</c> (<see cref="ReleaseManifest"/> JSON).</summary>
     Manifest,
@@ -60,7 +60,8 @@ public sealed class ReleaseFeed : IDisposable
     /// <summary>Classifies a feed URL without contacting anything.</summary>
     public static FeedKind Classify(string? feedUrl)
     {
-        // Empty or the keyword "cloud": no direct feed, use the cloud API's release mirror when the cloud connection is configured.
+        // The keyword "cloud": no direct feed, the updater asks the cloud API's release mirror (AgentUpdater). An empty value never
+        // gets here from the configuration, which reads it as the default feed; it means the same.
         if (string.IsNullOrWhiteSpace(feedUrl) || feedUrl.Trim().Equals("cloud", StringComparison.OrdinalIgnoreCase)) return FeedKind.None;
         if (!Uri.TryCreate(feedUrl.Trim(), UriKind.Absolute, out var uri)) return FeedKind.Unsupported;
         if (uri.Scheme != Uri.UriSchemeHttps) return FeedKind.Unsupported;

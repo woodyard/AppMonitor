@@ -229,6 +229,123 @@ public class MislabeledPackageTests
         Assert.Empty(calls);
     }
 
+    // ---------------------------------------------------------------- what is remembered between two turns
+
+    /// <summary>A clock that only moves when told to.</summary>
+    private sealed class Clock : TimeProvider
+    {
+        private long _ticks = 1;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => _ticks;
+        public override DateTimeOffset GetUtcNow() => T0.AddTicks(_ticks);
+        public void Advance(TimeSpan by) => _ticks += by.Ticks;
+    }
+
+    private static readonly InstallerVersionProbe.RangeReader Unreachable = (_, _, _) => throw new HttpRequestException("no connection");
+
+    /// <summary>One install turn: a provider of its own, as the coordinator makes it, over the process's cache.</summary>
+    private static Task<InstallerVersionCheck?> Turn(InstallerVersionCache cache, PendingUpdate update, InstallerVersionProbe.RangeReader reader) =>
+        new WingetProvider(NullLogger<WingetProvider>.Instance, new ProviderOptions { DownloadDirectory = Path.Combine(Path.GetTempPath(), "AppMonitorTests", Guid.NewGuid().ToString("N")) })
+        {
+            InstallRunner = (_, _, _, _) => Task.FromResult(new ProcessRunResult(0, Show(update.AvailableVersion!, Url), string.Empty)),
+            InstallerRangeReader = reader,
+            InstallerVersions = cache,
+        }.CheckInstallerVersionAsync(Code, update, CancellationToken.None);
+
+    [Fact]
+    public async Task A_version_that_lets_the_install_go_ahead_is_read_again_after_a_few_hours()
+    {
+        var clock = new Clock();
+        var cache = new InstallerVersionCache(clock);
+        var update = Update(installed: "1.0.0");
+        var requests = new List<long>();
+
+        Assert.False((await Turn(cache, update, Serve(RealPe, requests)))!.Mislabeled);
+        var once = requests.Count;
+        clock.Advance(TimeSpan.FromHours(3));
+        Assert.Equal(RealPeVersion, (await Turn(cache, update, Serve(RealPe, requests)))!.InstallerVersion);
+        Assert.Equal(once, requests.Count);
+
+        clock.Advance(TimeSpan.FromHours(1));
+        Assert.NotNull(await Turn(cache, update, Serve(RealPe, requests)));
+        Assert.Equal(2 * once, requests.Count);
+    }
+
+    [Fact]
+    public async Task A_held_update_is_judged_by_the_file_as_it_is_now()
+    {
+        // The vendor replaces the file under the same URL. Neither the user's "Install now" minutes later nor the attempt
+        // after the hold may be answered from the reading that held the update.
+        var cache = new InstallerVersionCache(new Clock());
+        var update = Update(installed: RealPeVersion);
+        var requests = new List<long>();
+
+        Assert.True((await Turn(cache, update, Serve(RealPe, requests)))!.Mislabeled);
+        var once = requests.Count;
+        Assert.True((await Turn(cache, update, Serve(RealPe, requests)))!.Mislabeled);
+        Assert.Equal(2 * once, requests.Count);
+
+        // A server that does not answer this time does not free a package known to be mislabeled.
+        Assert.True((await Turn(cache, update, Unreachable))!.Mislabeled);
+    }
+
+    [Fact]
+    public async Task A_failed_read_is_no_answer_and_is_not_repeated_at_every_turn()
+    {
+        var clock = new Clock();
+        var cache = new InstallerVersionCache(clock);
+        var update = Update(installed: RealPeVersion);
+        var requests = new List<long>();
+
+        Assert.Null(await Turn(cache, update, Unreachable));
+        clock.Advance(TimeSpan.FromMinutes(59));
+        Assert.Null(await Turn(cache, update, Serve(RealPe, requests)));
+        Assert.Empty(requests);
+
+        clock.Advance(TimeSpan.FromMinutes(1));
+        Assert.True((await Turn(cache, update, Serve(RealPe, requests)))!.Mislabeled);
+    }
+
+    [Fact]
+    public async Task The_users_own_install_now_gets_one_fresh_reading()
+    {
+        var clock = new Clock();
+        var cache = new InstallerVersionCache(clock);
+        var update = Update(installed: RealPeVersion);
+        var requests = new List<long>();
+
+        Assert.Null(await Turn(cache, update, Unreachable));
+        clock.Advance(TimeSpan.FromMinutes(5));
+        update.PrioritizedUtc = clock.GetUtcNow();
+        clock.Advance(TimeSpan.FromMinutes(1));
+        Assert.True((await Turn(cache, update, Serve(RealPe, requests)))!.Mislabeled);
+
+        // Read since the click: the same request, waiting for Windows Installer meanwhile, does not read again.
+        update.InstalledVersion = "1.0.0";
+        var once = requests.Count;
+        clock.Advance(TimeSpan.FromMinutes(10));
+        Assert.False((await Turn(cache, update, Serve(RealPe, requests)))!.Mislabeled);
+        Assert.Equal(once, requests.Count);
+    }
+
+    [Fact]
+    public void The_cache_keeps_a_version_over_a_later_failure_until_it_expires()
+    {
+        var clock = new Clock();
+        var cache = new InstallerVersionCache(clock);
+        cache.Set(Url, "1.2.3");
+        clock.Advance(TimeSpan.FromHours(3));
+        cache.Set(Url, null);
+        Assert.True(cache.TryGet(Url, out var version, out _));
+        Assert.Equal("1.2.3", version);
+
+        clock.Advance(TimeSpan.FromHours(1));
+        Assert.False(cache.TryGet(Url, out _, out _));
+        cache.Set(Url, null);
+        Assert.True(cache.TryGet(Url, out version, out _));
+        Assert.Null(version);
+    }
+
     // ---------------------------------------------------------------- the hold
 
     private static readonly DateTimeOffset T0 = new(2026, 10, 21, 19, 53, 0, TimeSpan.Zero);

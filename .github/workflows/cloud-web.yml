@@ -31,8 +31,27 @@ env:
   PUBLISH_DIR: artifacts/cloud-web
 
 jobs:
+  # On Windows, unlike the deployment: the API's tests compare with the agent's own library, which is a Windows library.
+  test:
+    name: Test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          dotnet-version: '10.x'
+
+      - name: Test the cloud API
+        run: dotnet test cloud/api/Arkimentum.AppMonitor.Api.Tests -c Release
+
+      - name: Test the web console
+        run: dotnet test cloud/web/Arkimentum.AppMonitor.Web.Tests -c Release
+
   deploy:
     name: Publish and deploy
+    needs: test
     runs-on: ubuntu-latest
     # Actions are pinned to a commit, as in release.yml: a tag such as v4 can be moved to other code, and this job holds the
     # token that can replace the admin console's site.

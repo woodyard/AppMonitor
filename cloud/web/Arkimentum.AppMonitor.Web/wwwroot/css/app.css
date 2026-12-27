@@ -543,6 +543,7 @@ th.num .th-sort { justify-content: flex-end; }
 /* ------------------------------------------------------------------------------------------------- modal */
 
 .modal-backdrop {
+    pointer-events: auto;                 /* also when a notification opens it: their stack lets clicks through */
     position: fixed; inset: 0; z-index: 50;
     display: flex; align-items: center; justify-content: center;
     background: rgba(42, 46, 34, .45); padding: 16px;

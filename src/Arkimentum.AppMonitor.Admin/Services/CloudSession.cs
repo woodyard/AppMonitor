@@ -77,6 +77,16 @@ public sealed class CloudSession : IDisposable
     // ---------------------------------------------------------------- connect / sign in / sign out
 
     /// <summary>
+    /// True when <see cref="ConnectAsync"/> with this URL would leave the server the session is on, and with it the
+    /// organization - from the moment it is called, also when the new server never answers.
+    /// </summary>
+    public bool LeavesServer(string serverUrl) =>
+        _connection is { } connection && !string.Equals(Normalise(serverUrl), connection.Url, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>True when <see cref="SelectOrganization"/> with this organization would leave the one selected now.</summary>
+    public bool LeavesOrganization(Guid organizationId) => OrganizationId is { } current && current != organizationId;
+
+    /// <summary>
     /// Points the session at a server and reads its unauthenticated sign-in configuration. When the URL changes, nothing of
     /// the previous server is kept - not its sign-in configuration either, also when the new one does not answer - so a token
     /// for one deployment can never leak into another. Throws <see cref="OperationCanceledException"/> when the session was
@@ -85,7 +95,7 @@ public sealed class CloudSession : IDisposable
     public async Task<AuthConfigResponse> ConnectAsync(string serverUrl, CancellationToken ct)
     {
         var normalised = Normalise(serverUrl);
-        if (_connection is not { } connection || !string.Equals(normalised, connection.Url, StringComparison.OrdinalIgnoreCase))
+        if (_connection is not { } connection || LeavesServer(serverUrl))
         {
             var switched = _connection is not null;
             _connection = connection = new ServerConnection(normalised);
@@ -131,7 +141,9 @@ public sealed class CloudSession : IDisposable
         _log.LogInformation("Signed in as {User} ({Tenant}); {Count} organization(s).",
             me.UserPrincipalName, me.TenantId, me.Organizations.Count);
 
-        if (me.Organizations.Count == 1) SelectOrganization(me.Organizations[0]);
+        // The only organization is chosen by itself, except over another one: another account signed in, and what is being
+        // edited for the first one would be gone without a question. The Connect page asks.
+        if (me.Organizations is [var only] && !LeavesOrganization(only.OrganizationId)) SelectOrganization(only);
         else RaiseChanged();
         return me;
     }

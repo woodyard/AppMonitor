@@ -162,7 +162,7 @@ public static class SettingsExporter
         sb.AppendLine("$ErrorActionPreference = 'Stop'");
         sb.AppendLine();
         sb.AppendLine("# Re-launch in the 64-bit host when started from a 32-bit agent, so HKLM\\SOFTWARE is not redirected to WOW6432Node.");
-        sb.AppendLine("if ($env:PROCESSOR_ARCHITEW6432 -eq 'AMD64' -and [IntPtr]::Size -eq 4) {");
+        sb.AppendLine("if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {");
         sb.AppendLine("    $relaunchArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath, '-RegistryPath', $RegistryPath, '-ReplaceApps', $ReplaceApps)");
         sb.AppendLine("    if ($WhatIfPreference) { $relaunchArgs += '-WhatIf' }");
         sb.AppendLine("    & \"$env:WINDIR\\SysNative\\WindowsPowerShell\\v1.0\\powershell.exe\" @relaunchArgs");

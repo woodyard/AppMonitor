@@ -38,5 +38,7 @@
     <!-- What the "Installing" toast and the update card say about a running install, and how often a user-context install reports it. -->
     <Compile Include="..\Arkimentum.AppMonitor.Tray\Services\InstallProgressText.cs" Link="Tray\InstallProgressText.cs" />
     <Compile Include="..\Arkimentum.AppMonitor.Tray\Services\InstallProgressThrottle.cs" Link="Tray\InstallProgressThrottle.cs" />
+    <!-- Which user-context installs run, whom they answer, and what a lost connection leaves to be sent. -->
+    <Compile Include="..\Arkimentum.AppMonitor.Tray\Services\UserInstallRuns.cs" Link="Tray\UserInstallRuns.cs" />
   </ItemGroup>
 </Project>

@@ -119,6 +119,27 @@ public sealed class InstallTurnCloseTests
         Assert.Equal(0, after.FailureCount);
     }
 
+    /// <summary>No tray agent is connected here, so nobody hears that the application is to be closed, and when.</summary>
+    [Fact]
+    public async Task A_forced_close_that_could_not_be_announced_does_not_count_down()
+    {
+        if (CannotBlockHere) return;
+        using var folder = new ThrowAwayProcess.Folder();
+        var name = ThrowAwayProcess.UniqueName();
+        using var app = ThrowAwayProcess.Start(folder.Path, name);
+
+        var after = await RunTurnAsync(u =>
+        {
+            u.ProcessNames = [name];
+            u.Mandatory = u.ForceCloseAtDeadline = true;
+            u.DeadlineUtc = DateTimeOffset.UtcNow.AddDays(-1);
+            u.CloseGracePeriodMinutes = 15;
+        }, u => u.State == UpdateState.WaitingForClose);
+
+        Assert.Null(after.ForceCloseAtUtc);
+        Assert.True(app.IsRunning);
+    }
+
     [Fact]
     public async Task The_turn_gives_up_on_what_starts_again_after_every_close_without_ending_it()
     {

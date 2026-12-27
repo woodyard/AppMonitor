@@ -64,6 +64,11 @@ public sealed class UserContextExecutor : IHostedService
     /// <summary>Hand-overs to the service in flight, by the request's message id.</summary>
     private readonly ConcurrentDictionary<string, HandOverWait> _pendingHandOvers = new();
 
+    /// <summary>The installs queued or running, and the results the service has not had yet.</summary>
+    private readonly UserInstallRuns _installs = new();
+    /// <summary>A new connection has not been told yet what is left over from the one before.</summary>
+    private bool _catchUpDue;
+
     public UserContextExecutor(
         ILogger<UserContextExecutor> log,
         ILoggerFactory loggerFactory,
@@ -102,6 +107,11 @@ public sealed class UserContextExecutor : IHostedService
     {
         switch (message)
         {
+            // The first state of a connection: the service has taken this agent in, and hears what it missed.
+            case StateMessage when _catchUpDue:
+                _catchUpDue = false;
+                _ = CatchUpAsync();
+                break;
             case RunUserInstallMessage install:
                 _ = RunInstallAsync(install);
                 break;
@@ -144,7 +154,32 @@ public sealed class UserContextExecutor : IHostedService
     /// <summary>A dropped pipe ends every hand-over wait: the service can no longer answer on this connection.</summary>
     private void OnConnectionChanged(bool connected)
     {
-        if (!connected) FailPendingHandOvers();
+        _catchUpDue = connected;
+        if (connected) return;
+        _installs.Disconnected();
+        FailPendingHandOvers();
+    }
+
+    /// <summary>
+    /// After a reconnect: the results that could not be sent, and which installs still run. The service held those updates
+    /// when the connection dropped and would otherwise go by what its next check finds.
+    /// </summary>
+    private async Task CatchUpAsync()
+    {
+        foreach (var result in _installs.TakeUnsent())
+        {
+            _log.LogInformation("Sending the result of {Key} the service has not had yet: success={Success}", result.UpdateKey, result.Result.Success);
+            await SendResultAsync(result).ConfigureAwait(true);
+        }
+        foreach (var running in _installs.StillRunning())
+            await _ipc.SendAsync(running).ConfigureAwait(true);
+    }
+
+    private async Task SendResultAsync(UserInstallResultMessage result)
+    {
+        if (await _ipc.SendAsync(result).ConfigureAwait(true)) return;
+        if (_installs.Keep(result)) _log.LogInformation("The result of {Key} is kept until the service is back", result.UpdateKey);
+        else _log.LogWarning("The result of {Key} is lost: the service is gone, and it is one that cannot place a late result", result.UpdateKey);
     }
 
     private void FailPendingHandOvers()
@@ -210,6 +245,11 @@ public sealed class UserContextExecutor : IHostedService
     {
         var update = message.Update;
         var key = update.Key;
+        if (_installs.Begin(message) is not { } run)
+        {
+            _log.LogInformation("User-context install requested for {App} ({Key}) again while it is queued or running; it is not run twice", update.DisplayName, key);
+            return;
+        }
         var queued = _installGate.CurrentCount == 0;
         _log.LogInformation("User-context install requested for {App} ({Key}); queued={Queued}",
             update.DisplayName, key, queued);
@@ -221,26 +261,39 @@ public sealed class UserContextExecutor : IHostedService
         }
         catch (OperationCanceledException)
         {
+            _installs.End(run, null);
             _store.SetLocalStatus(key, null);
             return;
         }
 
+        InstallResult? result = null;
         try
         {
             _store.SetLocalStatus(key, Strings.UserInstallPreparing);
-            var result = await ExecuteInstallAsync(message).ConfigureAwait(true);
+            result = await ExecuteInstallAsync(message, run).ConfigureAwait(true);
             _log.LogInformation("User-context install of {App} finished: success={Success} exitCode={ExitCode} {Message}",
                 update.DisplayName, result.Success, result.ExitCode, result.Message);
-            await _ipc.SendAsync(new UserInstallResultMessage { UpdateKey = key, Result = result }).ConfigureAwait(true);
+            // Cut off by this agent's own end (sign-out, exit): that is no outcome of the install, and no failure of the update.
+            if (_cts.IsCancellationRequested && !result.Success) result = null;
+        }
+        catch (Exception) when (_cts.IsCancellationRequested)
+        {
+            _log.LogInformation("User-context install of {App} was cut off: the agent is stopping. The service looks again at the next sign-in", update.DisplayName);
         }
         catch (Exception ex)
         {
             _log.LogError(ex, "User-context install of {App} failed unexpectedly", update.DisplayName);
-            await _ipc.SendAsync(new UserInstallResultMessage
-            {
-                UpdateKey = key,
-                Result = InstallResult.Fail(ex.Message),
-            }).ConfigureAwait(true);
+            result = InstallResult.Fail(ex.Message);
+        }
+
+        try
+        {
+            foreach (var answer in _installs.End(run, result))
+                await SendResultAsync(answer).ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning(ex, "The result of {App} could not be sent", update.DisplayName);
         }
         finally
         {
@@ -312,7 +365,7 @@ public sealed class UserContextExecutor : IHostedService
         }
     }
 
-    private async Task<InstallResult> ExecuteInstallAsync(RunUserInstallMessage message)
+    private async Task<InstallResult> ExecuteInstallAsync(RunUserInstallMessage message, UserInstallRuns.Run run)
     {
         var update = message.Update;
         var key = update.Key;
@@ -345,16 +398,24 @@ public sealed class UserContextExecutor : IHostedService
         var options = UserProviderOptions.ForInstall(message, AppInfo.DownloadDirectory, InstallerLogDirectory);
         // An installed MSIX package winget offers no per-user installer for is handed to the service, which
         // installs it for all users as SYSTEM (see WingetProvider.HandOverToSystemAsync).
-        options.SystemInstallHandOver = (request, ct) =>
+        options.SystemInstallHandOver = async (request, ct) =>
         {
             // The service installs it now and broadcasts its own progress; the tray's reading would only hide that.
             reporter.HandOver();
-            return RequestSystemInstallAsync(request, message.TimeoutMinutes, ct);
+            _installs.HandingOver(run, true);
+            try
+            {
+                var reply = await RequestSystemInstallAsync(request, message.TimeoutMinutes, ct).ConfigureAwait(false);
+                if (reply is null && !_ipc.IsConnected) _installs.Disconnected();
+                return reply;
+            }
+            finally { _installs.HandingOver(run, false); }
         };
         // The take-over is about to remove the application: the service must know before it happens, because this agent ends
-        // with the session and would take the knowledge with it. A service that is away hears of it with the result, if ever.
+        // with the session and would take the knowledge with it. A service that is away hears of it when it is back.
         options.ReinstallOwedChanged = async owed =>
         {
+            _installs.Removing(run, owed);
             if (!await _ipc.SendAsync(new UserInstallProgressMessage { UpdateKey = key, RemovingInstall = owed is not null, ReinstallOwed = owed }).ConfigureAwait(false))
                 _log.LogWarning("Could not tell the service that the current install of {App} {Change}", update.DisplayName, owed is not null ? "is about to be removed" : "is still there");
         };

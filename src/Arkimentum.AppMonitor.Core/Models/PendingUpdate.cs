@@ -28,6 +28,12 @@ public sealed class PendingUpdate
     /// <summary>When set, blocking processes will be terminated at this time.</summary>
     public DateTimeOffset? ForceCloseAtUtc { get; set; }
     /// <summary>
+    /// When the countdown to <see cref="ForceCloseAtUtc"/> began, which is when the user was told of it; means nothing without
+    /// that time. The service honours a countdown only when it was awake for all of it
+    /// (<c>PolicyEngine.ClearLostCountdown</c>). Added after 1.1.60; a countdown without it is announced again.
+    /// </summary>
+    public DateTimeOffset? ForceCloseSinceUtc { get; set; }
+    /// <summary>
     /// Set when a user pressed "Close apps and update" (added after 1.1.1; older state files simply lack it).
     /// The tray closes and then kills what it can reach in its own session; whatever still blocks is elevated or
     /// in another session, so the service - running as LocalSystem - terminates it instead of prompting again,
@@ -209,6 +215,26 @@ public sealed class PendingUpdate
     /// </summary>
     public OwedReinstall? ReinstallOwed { get; set; }
 
+    // ---- a per-user install whose outcome the service did not hear (added after 1.1.60; a state file or an IPC message
+    // without them means none was interrupted) ----
+
+    /// <summary>
+    /// The request (<c>RunUserInstallMessage.RequestId</c>) of the last install the user's tray agent was asked for, kept
+    /// until its outcome is known: a result that arrives after the connection was lost is recognised by it.
+    /// </summary>
+    public string? UserInstallRequestId { get; set; }
+
+    /// <summary>
+    /// The tray agent went away during the install (sign-out, crash, a lost connection), so it may have finished or not. No
+    /// automatic install, close prompt or forced close until a check begun after this time has looked
+    /// (<c>PolicyEngine.Merge</c>), or the agent has delivered its result after all. Not a failure; "Update" and a newer
+    /// version clear it.
+    /// </summary>
+    public DateTimeOffset? InterruptedAtUtc { get; set; }
+
+    /// <summary>How many installs were interrupted like that since the last one that ended (<c>PolicyEngine.HoldsForInterruption</c>).</summary>
+    public int Interruptions { get; set; }
+
     /// <summary>
     /// What has to be closed before this update installs: <see cref="ProcessNames"/>, or - while the application is removed
     /// (<see cref="ReinstallOwed"/>) and so nothing of it is in the way - only the executables an installer itself refused to
@@ -324,6 +350,12 @@ public sealed class PendingUpdate
 
     /// <summary>True while an automatic install waits after an installer refused for processes in use (see <see cref="InUseRetryUtc"/>).</summary>
     public bool IsHeldForProcessesInUse(DateTimeOffset now) => InUseRetryUtc is { } u && now < u;
+
+    /// <summary>
+    /// True while nobody knows whether an interrupted install finished (see <see cref="InterruptedAtUtc"/>). A time in the
+    /// future does not hold: the clock was set back, and no check would count as begun after it.
+    /// </summary>
+    public bool IsHeldAsInterrupted(DateTimeOffset now) => InterruptedAtUtc is { } at && at <= now;
 
     /// <summary>
     /// True while the installed version is the one whose uninstaller failed (see <see cref="UninstallFailedVersion"/>):

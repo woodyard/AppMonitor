@@ -159,6 +159,7 @@ public sealed class IpcClientService : IHostedService
         InstallNowMessage m => m.CloseBlockingProcesses ? $"{m.UpdateKey} (close blocking apps)" : m.Prioritize ? $"{m.UpdateKey} (first)" : m.UpdateKey,
         DeferMessage m => $"{m.UpdateKey} +{m.Minutes}min",
         DismissMessage m => m.UpdateKey,
+        UserInstallProgressMessage { StillRunningRequestId: not null } m => $"{m.UpdateKey}: still running",
         UserInstallProgressMessage m => $"{m.UpdateKey}: {m.Status}",
         UserInstallResultMessage m => $"{m.UpdateKey}: success={m.Result.Success}",
         UserScanResultMessage m => $"scan {m.ScanId}: {m.Results.Count} result(s)",

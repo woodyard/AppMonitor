@@ -122,7 +122,8 @@ public sealed class HoldLifetimeTests
         Assert.Equal("3.0", u.AvailableVersion);
         Assert.Equal(0, u.FailureCount);
         Assert.Null(u.FailedAtUtc);
-        Assert.Equal(before == UpdateState.Failed ? UpdateState.Available : before, u.State);
+        // A wait for the user to close something was for the old version; whether this one asks is decided anew.
+        Assert.Equal(before is UpdateState.Failed or UpdateState.WaitingForClose ? UpdateState.Available : before, u.State);
     }
 
     [Fact]

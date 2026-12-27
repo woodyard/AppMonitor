@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Json;
+using System.Text.RegularExpressions;
 using Arkimentum.AppMonitor.Admin.Services;
 using Arkimentum.AppMonitor.Cloud;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -129,6 +130,85 @@ public sealed class CloudSessionTests : IDisposable
         await _session.ConnectAsync("a.example/", default);
         Assert.True(_session.IsSignedIn);
         Assert.Equal(1, _servers.Created);
+    }
+
+    /// <summary>What the Connect page asks before it takes the session away from the organization being edited.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Leaving_the_organization_is_asked_about_and_staying_is_not(bool answer)
+    {
+        var asked = 0;
+        var guard = new OrganizationLeaveGuard(_session, () => { asked++; return answer; });
+        Assert.True(guard.MayConnect("https://a.example"));   // nothing to leave yet
+        await ConnectAndSignInAsync("a");
+        var current = _session.OrganizationId!.Value;
+
+        Assert.True(guard.MaySelect(current));
+        Assert.True(guard.MayConnect("https://a.example"));
+        Assert.True(guard.MayConnect(" A.example/ "));   // as somebody may type it
+        Assert.False(_session.LeavesServer("https://a.example//"));
+        Assert.Equal(0, asked);
+
+        Assert.Equal(answer, guard.MaySelect(Guid.NewGuid()));
+        Assert.Equal(answer, guard.MayConnect("https://b.example"));
+        Assert.Equal(answer, guard.MayCreate());
+        Assert.Equal(answer, guard.MaySignOut());
+        Assert.Equal(4, asked);
+        Assert.Equal(current, _session.OrganizationId);   // asking changes nothing
+    }
+
+    [Fact]
+    public async Task Signing_in_again_with_another_only_organization_does_not_leave_the_first_by_itself()
+    {
+        await ConnectAndSignInAsync("a");
+        var current = _session.OrganizationId;
+
+        var me = await _session.SignInAsync(false, default);   // the test server has a new organization every time
+
+        Assert.NotEqual(current, Assert.Single(me.Organizations).OrganizationId);
+        Assert.Equal(current, _session.OrganizationId);
+    }
+
+    [Theory]
+    [InlineData("https://a.example")]
+    [InlineData("A.example/")]
+    [InlineData("https://b.example")]
+    [InlineData("http://a.example")]
+    [InlineData("")]
+    [InlineData("not a : server")]
+    public async Task What_is_said_to_leave_the_server_is_what_leaves_the_organization(string url)
+    {
+        await ConnectAndSignInAsync("a");
+        var leaves = _session.LeavesServer(url);
+        try { await _session.ConnectAsync(url, default); }
+        catch (Exception) { /* a server that is not there: the organization is left all the same */ }
+        Assert.Equal(leaves, _session.OrganizationId is null);
+    }
+
+    /// <summary>
+    /// The page itself is WPF's and not compiled into these tests, so its source is read: every method that takes the
+    /// session elsewhere asks first. Only the restore at the start does not; there is nothing to lose yet.
+    /// </summary>
+    [Fact]
+    public void Every_way_out_on_the_connect_page_asks_first()
+    {
+        var folder = new DirectoryInfo(AppContext.BaseDirectory);
+        while (folder is not null && !File.Exists(Path.Combine(folder.FullName, "Arkimentum.AppMonitor.slnx"))) folder = folder.Parent;
+        Assert.NotNull(folder);
+        var source = File.ReadAllText(Path.Combine(folder.FullName, "src", "Arkimentum.AppMonitor.Admin", "ViewModels", "CloudConnectViewModel.cs"));
+
+        var methods = Regex.Split(source, @"(?m)^    (?=(?:public|private)[^=;\r\n]*\)\s*$)").Skip(1);
+        var leaving = new List<string>();
+        foreach (var method in methods)
+        {
+            var name = Regex.Match(method, @"(\w+)\(").Groups[1].Value;
+            var way = Regex.Match(method, @"_session\.(ConnectAsync|SelectOrganization|SignOutAsync|CreateOrganizationAsync)\(");
+            if (!way.Success || name == "RestoreAsync") continue;
+            leaving.Add(name);
+            Assert.True(Regex.Match(method[..way.Index], @"!_leaving\.May\w+\(").Success, $"{name} does not ask before {way.Value}…)");
+        }
+        Assert.Equal(["Connect", "CreateOrganization", "SignIn", "SignOut", "UseSelected"], leaving.Order(StringComparer.Ordinal));
     }
 
     private async Task ConnectAndSignInAsync(string server)

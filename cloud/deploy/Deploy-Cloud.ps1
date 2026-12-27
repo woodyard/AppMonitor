@@ -5,10 +5,14 @@
     the Functions package, the browser admin console (Static Web App) and the first organization.
 
 .DESCRIPTION
-    The script is idempotent - run it again to update an existing environment. It does the following, in order:
+    The script is idempotent - run it again to update an existing environment. What is already deployed is read first and
+    kept: a value changes only when its parameter is given, or when an administrator changed it in the portal meanwhile.
+    It does the following, in order:
 
-      1. Checks the prerequisites (az CLI, .NET SDK) and selects the subscription.
-      2. Creates the resource group.
+      1. Checks the prerequisites (az CLI, .NET SDK), selects the subscription, and reads the values of the deployed
+         environment (SQL tier and size, retention, CORS origins, app settings, ...). It prints what is kept and what
+         changes. A value that cannot be read stops the script before anything is changed, unless its parameter is given.
+      2. Creates the resource group when it is not there.
       3. Creates or updates two Entra ID app registrations in the operator tenant:
            - the API: multi-tenant, identifierUri api://{appId}, delegated scope AppMonitor.Access,
              app roles AppMonitor.Admin and AppMonitor.GlobalAdmin, access token version 2;
@@ -57,6 +61,54 @@
     Bundle   - build a self-contained efbundle.exe and leave it in the output folder for an operator to run.
     Skip     - do nothing; apply the schema yourself.
 
+.PARAMETER SqlAdminObjectId
+    Object id of the Entra user or group that owns the SQL server, together with -SqlAdminLogin (its name) and
+    -SqlAdminPrincipalType. Without it the owner stays who it is; a new server is owned by the signed-in user.
+
+.PARAMETER SqlSkuName
+    Database tier: Basic, S0, S1, S2 or GP_S_Gen5 (serverless). First deployment: Basic. Afterwards: as deployed.
+
+.PARAMETER SqlMaxSizeBytes
+    Maximum size of the database, for every tier but Basic. First deployment: 32 GB. Afterwards: as deployed.
+
+.PARAMETER SqlMaxVCores
+    Serverless only: 2, 4 or 8. First deployment: 2. Afterwards: as deployed.
+
+.PARAMETER SqlMinVCores
+    Serverless only, e.g. '0.5' (the first deployment's value). Afterwards: as deployed.
+
+.PARAMETER SqlAutoPauseDelayMinutes
+    Serverless only; -1 never pauses. First deployment: 60. Afterwards: as deployed.
+
+.PARAMETER SqlBackupRetentionDays
+    Days of point-in-time restore (1-35, Basic at most 7). First deployment: 7. Afterwards: as deployed.
+
+.PARAMETER SqlBackupStorageRedundancy
+    Local, Zone, Geo or GeoZone. First deployment: Local. Afterwards: as deployed.
+
+.PARAMETER LogRetentionDays
+    Days of Log Analytics retention (30-730). First deployment: 90. Afterwards: as deployed.
+
+.PARAMETER BlobSoftDeleteDays
+    Days a deleted blob can be recovered (1-365). First deployment: 7. Afterwards: as deployed.
+
+.PARAMETER MaximumInstanceCount
+    Flex Consumption: the instances the API may scale to. First deployment: 40. Afterwards: as deployed.
+
+.PARAMETER InstanceMemoryMB
+    Flex Consumption: 512, 2048 or 4096. First deployment: 2048. Afterwards: as deployed.
+
+.PARAMETER PollIntervalSeconds
+    Seconds between device configuration polls (60-86400). First deployment: 900. Afterwards: as deployed.
+
+.PARAMETER TenantIdMode
+    'organizations' (first deployment) or one tenant id: who may sign in to the consoles. Afterwards: as deployed.
+
+.PARAMETER AdditionalAppSettings
+    App settings of the Function App besides the ones main.bicep sets, e.g. @{ MaxEventsPerDevice = '1000' }. The list
+    given replaces the deployed one, @{} removes them all. Without it the ones added by hand stay; only their names are
+    printed.
+
 .PARAMETER SkipAppRegistrations
     Reuse existing app registrations without patching them.
 
@@ -68,20 +120,24 @@
 
 .PARAMETER StaticWebAppLocation
     Region for the Static Web App. The Free SKU only exists in westus2, centralus, eastus2, westeurope and
-    eastasia, so this is deliberately separate from -Location. Default: westeurope.
+    eastasia, so this is deliberately separate from -Location. First deployment: westeurope. Afterwards: as deployed.
 
 .PARAMETER AdditionalWebOrigins
     Extra browser origins allowed to call the API and registered as SPA redirect URIs on the admin console app
     registration, e.g. https://localhost:7200 for local development of the web console. Full origins, no
     trailing slash; the /authentication/login-callback path is appended for you.
+    The list given replaces the deployed one: name every origin, or @() for none. Without it the deployed origins and
+    redirect URIs stay.
 
 .PARAMETER UseFlexConsumption
     Deploy on a Flex Consumption (FC1, Linux) plan. Use -UseFlexConsumption:$false for classic Consumption (Y1).
+    First deployment: Flex Consumption. Afterwards: as deployed.
 
 .PARAMETER ReportRetentionDays
-    Days an archived device report stays in Blob Storage (7-730, default 90). The storage account then deletes it by
-    itself; the first deployment with this rule, or one with a lower value, also removes the reports that are already
-    older. A deleted report can be recovered for 7 more days (blob soft delete).
+    Days an archived device report stays in Blob Storage (7-730). First deployment: 90. Afterwards: as deployed. The
+    storage account then deletes it by itself; the first deployment with this rule, or one with a lower value, also
+    removes the reports that are already older. A deleted report can be recovered for as long as blob soft delete says
+    (7 days, see -BlobSoftDeleteDays).
 
 .PARAMETER WhatIfDeployment
     Run the Bicep deployment in what-if mode and stop.
@@ -108,18 +164,38 @@ param(
     [string] $SqlAdminLogin = '',
     [ValidateSet('User', 'Group', 'Application')][string] $SqlAdminPrincipalType = 'User',
 
+    # No defaults from here on where one would be misread: what is not given stays as deployed. The defaults of a first
+    # deployment are in DeployedValues.ps1.
+    [ValidateSet('Basic', 'S0', 'S1', 'S2', 'GP_S_Gen5')][string] $SqlSkuName,
+    [ValidateRange(1, [long]::MaxValue)][long] $SqlMaxSizeBytes,
+    [ValidateSet(2, 4, 8)][int] $SqlMaxVCores,
+    [string] $SqlMinVCores,
+    [int] $SqlAutoPauseDelayMinutes,
+    [ValidateRange(1, 35)][int] $SqlBackupRetentionDays,
+    [ValidateSet('Local', 'Zone', 'Geo', 'GeoZone')][string] $SqlBackupStorageRedundancy,
+    [ValidateRange(30, 730)][int] $LogRetentionDays,
+    [ValidateRange(1, 365)][int] $BlobSoftDeleteDays,
+    [ValidateRange(1, 1000)][int] $MaximumInstanceCount,
+    [ValidateSet(512, 2048, 4096)][int] $InstanceMemoryMB,
+    [ValidateRange(60, 86400)][int] $PollIntervalSeconds,
+    [ValidateNotNullOrEmpty()][string] $TenantIdMode,
+    [ValidateNotNull()][hashtable] $AdditionalAppSettings,
+
     [switch] $SkipAppRegistrations,
     [switch] $SkipPublish,
     [switch] $SkipWebPublish,
-    [string] $StaticWebAppLocation = 'westeurope',
-    [string[]] $AdditionalWebOrigins = @(),
-    [bool]   $UseFlexConsumption = $true,
-    [ValidateRange(7, 730)][int] $ReportRetentionDays = 90,
+    [ValidateNotNullOrEmpty()][string] $StaticWebAppLocation,
+    [AllowEmptyCollection()][string[]] $AdditionalWebOrigins = @(),
+    [bool]   $UseFlexConsumption,
+    [ValidateRange(7, 730)][int] $ReportRetentionDays,
     [switch] $WhatIfDeployment
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+
+# How the deployed values are read and what becomes of them; its functions are tested without Azure.
+. (Join-Path $PSScriptRoot 'DeployedValues.ps1')
 
 # Stable identifiers for the scope and the two app roles. They must never change once a tenant has consented.
 $ScopeId          = 'a1f0c2e4-8b3d-4f7a-9c2e-5d6b7a8c9e01'
@@ -246,17 +322,38 @@ $signedInUser = Invoke-Az -Arguments @('ad', 'signed-in-user', 'show', '-o', 'js
 if ($null -eq $signedInUser) { throw 'Could not read the signed-in user from Microsoft Graph. Sign in as a user, not a service principal.' }
 Write-Detail ("Operator:     {0}" -f $signedInUser.userPrincipalName)
 
-if ([string]::IsNullOrWhiteSpace($SqlAdminObjectId)) {
-    $SqlAdminObjectId = $signedInUser.id
-    $SqlAdminLogin = $signedInUser.userPrincipalName
-    $SqlAdminPrincipalType = 'User'
+# Before anything is changed, and before the what-if: a deployment sets every value, so what is not passed on is reset.
+Write-Step 'Reading what is deployed'
+
+$deployedState = Read-DeployedValues -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Environment $Environment
+if ($deployedState.Resources.Count -eq 0) {
+    Write-Detail ("Nothing of the environment '{0}' is deployed in {1} yet: a first deployment." -f $Environment, $ResourceGroup)
 }
-Write-Detail ("SQL admin:    {0} ({1})" -f $SqlAdminLogin, $SqlAdminPrincipalType)
+elseif ($deployedState.Missing.Count -gt 0) {
+    Write-Warning ("Not there yet, and created with the values below: {0}" -f ($deployedState.Missing -join ', '))
+}
+
+$sqlAdministrator = Resolve-SqlAdministrator -Deployed $deployedState.Values.sqlAdministrator -Given $PSBoundParameters -SignedInUser $signedInUser
+$valuesToDeploy = Resolve-DeploymentValues -Deployed $deployedState -Given $PSBoundParameters
+
+Write-Detail ("{0,-29}{1}, {2} ({3})" -f 'SQL administrator:', $sqlAdministrator.Login, $sqlAdministrator.Type, $sqlAdministrator.Note)
+foreach ($entry in $valuesToDeploy) {
+    if ($entry.Changes) { Write-Host ('    ' + $entry.Text) -ForegroundColor Yellow } else { Write-Detail $entry.Text }
+}
+foreach ($warning in $deployedState.Warnings) { Write-Warning $warning }
+if ($sqlAdministrator.ObjectId -ne $signedInUser.id) {
+    Write-Detail 'You are not the SQL administrator yourself: the database steps need you to be in that group.'
+}
 
 # ---------------------------------------------------------------------------------------------- 2. resource group
 
-Write-Step ("Ensuring resource group {0} in {1}" -f $ResourceGroup, $Location)
-Invoke-Az -Arguments @('group', 'create', '-n', $ResourceGroup, '-l', $Location, '-o', 'json') | Out-Null
+if ($deployedState.GroupExists) {
+    Write-Step ("Using resource group {0}" -f $ResourceGroup)      # creating it again would replace its tags
+}
+else {
+    Write-Step ("Creating resource group {0} in {1}" -f $ResourceGroup, $Location)
+    Invoke-Az -Arguments @('group', 'create', '-n', $ResourceGroup, '-l', $Location, '-o', 'json') | Out-Null
+}
 
 # ------------------------------------------------------------------------------------------ 3. app registrations
 
@@ -296,6 +393,10 @@ $apiClientId   = $apiApp.appId
 $adminClientId = $adminApp.appId
 
 if (-not $SkipAppRegistrations) {
+    # Read before the first PATCH, because Graph replaces a list of redirect URIs as a whole.
+    $desktopRedirects = Resolve-RedirectUris -Existing (Get-RedirectUris $adminApp 'publicClient') -Required @('http://localhost')
+    $spaRedirectsBefore = Get-RedirectUris $adminApp 'spa'
+
     # Two PATCH calls, not one: Graph validates api.preAuthorizedApplications against the scopes the application
     # already has, so the scope must be stored before anything may be pre-authorised for it.
     Write-Detail 'Patching the API application (scope, app roles, token version)'
@@ -335,7 +436,6 @@ if (-not $SkipAppRegistrations) {
                 isEnabled = $true
             }
         )
-        web = @{ redirectUris = @() }
     } | Out-Null
 
     Write-Detail 'Pre-authorising the admin console and the Azure CLI for the AppMonitor.Access scope'
@@ -352,7 +452,7 @@ if (-not $SkipAppRegistrations) {
     Invoke-Graph -Method PATCH -Uri ("https://graph.microsoft.com/v1.0/applications/{0}" -f $adminApp.id) -Body @{
         signInAudience = 'AzureADMultipleOrgs'
         isFallbackPublicClient = $true
-        publicClient = @{ redirectUris = @('http://localhost') }
+        publicClient = @{ redirectUris = $desktopRedirects.Uris }
         requiredResourceAccess = @(
             @{
                 resourceAppId = $apiClientId
@@ -402,31 +502,16 @@ $bicepParameters = @(
     "apiAudience=api://$apiClientId",
     "adminClientId=$adminClientId",
     "operatorTenantId=$OperatorTenantId",
-    "sqlAdminObjectId=$SqlAdminObjectId",
-    "sqlAdminLogin=$SqlAdminLogin",
-    "sqlAdminPrincipalType=$SqlAdminPrincipalType",
-    "staticWebAppLocation=$StaticWebAppLocation",
-    "deployWebAdmin=true",
-    "reportRetentionDays=$ReportRetentionDays",
-    ("useFlexConsumption=" + $UseFlexConsumption.ToString().ToLowerInvariant())
+    "deployWebAdmin=true"
 )
 
-# An array parameter cannot travel as key=value: Windows PowerShell 5.1 mangles the embedded double quotes of an
-# inline JSON value on its way to az.cmd. A one-parameter file is passed alongside the overrides instead; az
-# merges them, and later --parameters arguments win.
-$extraDeploymentArguments = @()
-$originsFile = $null
-if ($AdditionalWebOrigins.Count -gt 0) {
-    $originsFile = Write-TempJson @{
-        '$schema'      = 'https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#'
-        contentVersion = '1.0.0.0'
-        parameters     = @{ additionalCorsOrigins = @{ value = @($AdditionalWebOrigins) } }
-    }
-    $extraDeploymentArguments = @('-p', ('@' + $originsFile))
-    Write-Detail ("Extra CORS origins: {0}" -f ($AdditionalWebOrigins -join ', '))
-}
-
+# Everything that was read or given goes through a parameter file (see New-DeploymentParameterFile); az merges it with the
+# key=value ones, and later --parameters arguments win. It can hold app settings, so it is removed right after.
+$parameterFile = $null
 try {
+    $parameterFile = Write-TempJson (New-DeploymentParameterFile -Entries $valuesToDeploy -SqlAdministrator $sqlAdministrator)
+    $extraDeploymentArguments = @('-p', ('@' + $parameterFile))
+
     if ($WhatIfDeployment) {
         & az deployment group what-if -g $ResourceGroup -f $BicepFile @extraDeploymentArguments -p $bicepParameters
         Write-Host 'What-if only; stopping here.' -ForegroundColor Yellow
@@ -437,7 +522,7 @@ try {
         '-f', $BicepFile, '-o', 'json') + $extraDeploymentArguments + @('-p') + $bicepParameters)
 }
 finally {
-    if ($originsFile -and (Test-Path $originsFile)) { Remove-Item $originsFile -Force }
+    if ($parameterFile -and (Test-Path $parameterFile)) { Remove-Item $parameterFile -Force }
 }
 
 $outputs = $deployment.properties.outputs
@@ -454,38 +539,36 @@ Write-Detail ("Plan:         {0}" -f $outputs.hostingPlanKind.value)
 Write-Detail ("SQL:          {0} / {1}" -f $sqlServerFqdn, $sqlDatabaseName)
 Write-Detail ("Server URL:   {0}" -f $serverUrl)
 if (-not [string]::IsNullOrWhiteSpace($webAdminUrl)) {
-    Write-Detail ("Web admin:    {0} ({1}, {2})" -f $webAdminUrl, $staticWebAppName, $StaticWebAppLocation)
+    Write-Detail ("Web admin:    {0} ({1}, {2})" -f $webAdminUrl, $staticWebAppName,
+        ($valuesToDeploy | Where-Object { $_.Name -eq 'staticWebAppLocation' }).Value)
 }
 
 # ------------------------------------------------------------------------- 6. SPA redirect URIs for the console
 
 # The Static Web App hostname only exists after the deployment above, so this cannot be folded into step 3.
 # Only the "spa" block is patched: publicClient.redirectUris (http://localhost, used by the WPF console's
-# interactive MSAL flow) and isFallbackPublicClient stay exactly as step 3 left them.
-$spaRedirectUris = @()
-if (-not [string]::IsNullOrWhiteSpace($webAdminUrl)) {
-    $spaRedirectUris += ($webAdminUrl.TrimEnd('/') + $LoginCallbackPath)
-}
-foreach ($origin in $AdditionalWebOrigins) {
-    if (-not [string]::IsNullOrWhiteSpace($origin)) {
-        $spaRedirectUris += ($origin.TrimEnd('/') + $LoginCallbackPath)
-    }
-}
-$spaRedirectUris = @($spaRedirectUris | Select-Object -Unique)
+# interactive MSAL flow) and isFallbackPublicClient stay exactly as step 3 left them. The URIs already registered stay too,
+# except that -AdditionalWebOrigins, when given, decides over the ones it registers.
+if ($SkipAppRegistrations) { $spaRedirectsBefore = Get-RedirectUris $adminApp 'spa' }
+$spaRedirects = Resolve-SpaRedirectUris -Existing $spaRedirectsBefore -ConsoleUrl $webAdminUrl -Origins $AdditionalWebOrigins `
+    -OriginsGiven $PSBoundParameters.ContainsKey('AdditionalWebOrigins') -CallbackPath $LoginCallbackPath
 
 if ($SkipAppRegistrations) {
     Write-Step 'Skipping the SPA redirect URIs (-SkipAppRegistrations)'
-    foreach ($uri in $spaRedirectUris) { Write-Detail ("Register by hand: {0}" -f $uri) }
+    foreach ($uri in $spaRedirects.Added) { Write-Detail ("Register by hand: {0}" -f $uri) }
 }
-elseif ($spaRedirectUris.Count -eq 0) {
+elseif ($spaRedirects.Uris.Count -eq 0) {
     Write-Step 'No SPA redirect URI to register (no Static Web App and no additional origins)'
 }
 else {
     Write-Step 'Registering the browser console''s SPA redirect URIs'
     Invoke-Graph -Method PATCH -Uri ("https://graph.microsoft.com/v1.0/applications/{0}" -f $adminApp.id) -Body @{
-        spa = @{ redirectUris = @($spaRedirectUris) }
+        spa = @{ redirectUris = $spaRedirects.Uris }
     } | Out-Null
-    foreach ($uri in $spaRedirectUris) { Write-Detail $uri }
+    foreach ($uri in $spaRedirects.Uris) {
+        if ($uri -in $spaRedirects.Added) { Write-Detail ("{0} (added)" -f $uri) } else { Write-Detail ("{0} (kept)" -f $uri) }
+    }
+    foreach ($uri in $spaRedirects.Removed) { Write-Host ("    {0} (REMOVED: not in -AdditionalWebOrigins)" -f $uri) -ForegroundColor Yellow }
 }
 
 # --------------------------------------------------------------------- 7. the managed identity as a database user

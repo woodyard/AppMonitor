@@ -227,7 +227,9 @@ Common causes:
 - winget source: the `WingetId` is wrong and no row of `winget list` passes the identity rule either
   (see [An install asked for administrator rights](#an-install-asked-for-administrator-rights) for how
   the id is resolved), or winget reports the installed version as "Unknown" (then
-  `WingetIncludeUnknown` decides whether it counts).
+  `WingetIncludeUnknown` decides whether it counts; since the release after 1.1.60 it also gives winget's
+  own `--include-unknown`, without which winget answers such an upgrade with *No available upgrade found*,
+  0x8A15002B, and installs nothing).
 - For an application whose registry version is unreliable, point `DetectFilePath` at the installed
   executable and let the file version decide.
 
@@ -337,11 +339,21 @@ Internet Options proxy.
 - It is not mandatory and the user keeps dismissing it - that is by design. Set `Mandatory = 1` with
   a `DeadlineHours` to enforce it.
 - Nothing closes at the deadline: `ForceCloseAtDeadline` is 0, or the grace period
-  (`CloseGracePeriodMinutes`) has not elapsed yet.
+  (`CloseGracePeriodMinutes`) has not elapsed yet. It has to pass while the device is awake: after sleep or a
+  restart of the service the user is asked again with a whole new grace period (*the device slept while the time to
+  a forced close ran* in the service log). A device that is never awake that long at a stretch never closes the
+  application by force; choose a shorter grace period.
 - User-context update whose user is not signed in (or has no tray agent): it waits, tracked, until that
   user's tray agent is connected (*user … has no connected tray agent; the install waits until the user is
   back* in the service log). Nothing is checked, asked, closed or downloaded for it meanwhile. A mandatory
   one that is overdue asks again, with a new grace period, when the user is back.
+- *The tray agent of … went away during the install*: the user signed out, or the agent ended, in the middle of a
+  per-user install. This is not counted as a failure; the check at the agent's return shows whether the install
+  finished (*the interrupted install had finished*) or it is tried again. After three times in a row the next is
+  reported as failed (*The tray agent disconnected during the install, 4 times in a row*): look for what ends the
+  agent, usually the installer itself.
+- *queued for 2.0, but 2.1 is offered by now*: a scan found a newer version while the update waited for its turn.
+  The newer one is offered anew; "Install now" for the old version does not carry over to it.
 - The installer fails: `LastError` and the exit code are in the log. Try the same installer command
   by hand, silently, as SYSTEM.
 - The installer's own log: winget runs get `--log`, so an MSI (or Inno, burn) writes its log to
@@ -364,7 +376,8 @@ Windows Installer runs one installation at a time; while Windows Update, Intune 
 installs, every MSI-based installer is refused with 1618 (winget: 0x8A150102, *Another installation is
 already in progress*). From the release after 1.1.48 the service looks before each install, at the update's turn and before
 it asks anyone to close an application: while the `Global\_MSIExecute` mutex exists (since the release after
-1.1.60 only together with a running Windows Installer service, an `msiexec.exe` in session 0) it keeps the turn,
+1.1.60 only when the mutex belongs to SYSTEM or BUILTIN\Administrators and the Windows Installer service, an
+`msiexec.exe` in session 0, runs) it keeps the turn,
 looks again every 10 seconds for up to 15 minutes, and the tray's card says *Waiting for another
 installation to finish*. The service log names who holds Windows Installer when the wait begins
 (*Windows Installer is in use by msiexec.exe pid … started by …*, every msiexec except the service
@@ -394,7 +407,11 @@ but … is still at 1.141.2, expected 1.142.0*, using up a retry. From 1.1.51 th
 the update's turn and before the Windows Installer wait or any close prompt: `winget show --id X --exact
 --scope user|machine` (the update's context, run as SYSTEM) names the installer, and when that is an `.exe`
 the service reads the version resource from the start of the file - the PE image without its payload
-(VS Code's 230 MB setup: 0.9 MB, under a second) - once per installer URL. An installer that carries
+(VS Code's 230 MB setup: 0.9 MB, under a second). A version read this way is used again for up to 4 hours,
+but only when it lets the install go ahead: one that would hold the update is always read afresh, since a
+vendor may replace the file under the same URL. A read that gave no version is not repeated for an hour, and
+automatic installs in that time go ahead unchecked. *Install now* on the application reads again in any case (up to 1.1.60 every answer, also none, was kept until the service
+restarted). An installer that carries
 exactly the installed version while the package claims a newer one holds the update: nothing is closed
 or started, no failure is counted, no toast, history entry or InstallFailed event; the card says *winget's
 1.142.0 package installs 1.141.2; waiting for a corrected package*, the update's LastError (device report)
@@ -536,7 +553,8 @@ installer that needs elevation and declares no scope - `Microsoft.WindowsAppRunt
 (`windowsappruntimeinstall-x64.exe --quiet`) that provisions the runtime. Neither `--scope user` nor
 `--installer-type msix` (nor `--scope machine`) selects it, and the service never sees the package at
 all, because MSIX registrations are per user. When the user context would give up with the message
-above, the tray asks `winget list --id X --exact --details --scope user` what is installed; only when
+above, the tray asks `winget list --id X --exact --details --scope user` what is installed (since the release
+after 1.1.60 in whatever language winget prints it: the values are read, not the translated labels); only when
 **every** installed row of that id has *Installer Category: msix* and one common *Package Family Name*
 does it hand the install to the service (`requestSystemInstall`, at most once per install). The
 service accepts only for the user-context install it is waiting for, from that very tray, for one of
@@ -952,7 +970,7 @@ If the prompt still reappears straight after **Close apps and update**:
   than running into files that are still held: find what respawns it (a service, a scheduled task, an
   RMM agent - the path names it), stop that, and let the next scan retry.
 - The service only closes processes for a user request that is less than an hour old, or when
-  `ForceCloseAtDeadline = 1` and the grace period has run out. Anything else keeps asking the user,
+  `ForceCloseAtDeadline = 1` and the grace period has run out with the device awake. Anything else keeps asking the user,
   by design.
 - Since the release after 1.1.60 the request covers only what was running at the click. An application opened
   again while the update waited for its turn is asked about once more (service log: *chrome (pid …) started after
@@ -1234,22 +1252,26 @@ $svc = "$env:ProgramFiles\Arkimentum\AppMonitor\Service\Arkimentum.AppMonitor.Se
 ```
 
 The decision is printed as one of `UpToDate`, `ChannelMismatch`, `PinnedByTargetVersion`, `NoManifest`,
-`Disabled`, `Blocked`, `UpdateAvailable`, `Failed` or `Launched`, with a reason.
+`Disabled`, `Blocked`, `BackedOff`, `UpdateAvailable`, `Failed` or `Launched`, with a reason.
 
 ### It never updates
 
 `--check-update` names the reason; the candidates are:
 
 - `AgentAutoUpdate = 0` - deliberate, typically because Intune or an RMM owns the binaries.
-- No `AgentUpdateFeedUrl` **and** no `CloudServerUrl`: there is no feed to read.
+- `AgentUpdateFeedUrl = cloud`, but the cloud connection is not configured, or no release is stored in the API's mirror
+  (`Disabled`). An empty value is not "no feed": it means the default, the releases on GitHub.
+- The release failed on this device before; the schedule waits 1 to 24 hours before it tries that one again
+  (`BackedOff`, `update-failure.json`). *Update now* and `--update-now` do not wait.
 - The manifest's `channel` does not match `AgentUpdateChannel` (`stable` vs `preview`).
 - `AgentTargetVersion` is a ceiling and the published version is above it (`PinnedByTargetVersion`).
   Self-update never downgrades either, so a device on a higher version is left alone.
-- An application install is running, or a previous agent update started less than 30 minutes ago
+- An application install is running, or the installer of a previous agent update still runs
   (`Blocked`).
 - The feed host is unreachable from the SYSTEM account. With `AgentUpdateFeedUrl` pointing at GitHub
-  that means `api.github.com`, `github.com` and `objects.githubusercontent.com`; leave the value empty
-  to use the cloud API's mirror instead on locked-down networks.
+  that means `api.github.com`, `github.com` and `objects.githubusercontent.com`; set the value to `cloud`
+  to read the manifest from the cloud API's mirror instead on locked-down networks (the package still comes from the
+  manifest's `packageUrl`).
 - The feed URL, or the `packageUrl` in the manifest, is not `https`; the reason says so.
 - The feed URL is a GitHub **HTML page** (`github.com/<owner>/<repo>/releases/latest`) rather than the
   API URL (`api.github.com/repos/<owner>/<repo>/releases/latest`), or the repository is private - no
@@ -1283,12 +1305,15 @@ Get-Content "$env:ProgramData\Arkimentum\AppMonitor\update-pending.json"
 ```
 
 `install.log` is where the failure will be: the self-updater redirects the installer's output there.
-`update-pending.json` records the attempt, and the next service start turns it into either an *Agent
-updated* log line or a failed-update warning. The downloaded package and the extracted payload are
+`update-pending.json` records the attempt, and the service turns it into either an *Agent
+updated* or a failed-update event. The downloaded package and the extracted payload are
 kept under `AgentUpdates\<version>-<random>\` (the two most recent), so you can run the installer by
 hand from there - add `-LogFile` to capture a fresh transcript. Configuration, `state.json`,
 `device.credential` and `cloud-config.json` all live outside the install folder and are never touched
 by an upgrade.
+
+When `Service\` itself is missing and `Service.old\` is there, the device lost power in the instant the folders were
+swapped: run the installer again, or rename `Service.old` to `Service` and start the service.
 
 ### An update keeps reinstalling itself
 

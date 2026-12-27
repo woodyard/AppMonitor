@@ -1,4 +1,6 @@
 @inject ConfigWorkspace Workspace
+@inject AdminApiClient Api
+@inject OrganizationState Organizations
 @inject NavigationManager Navigation
 @implements IDisposable
 
@@ -16,8 +18,9 @@
     right: compact, dismissable, and a plain notice fades out by itself.
 *@
 
-@* Closing the tab, reloading or leaving for another site asks first while there is something unpublished. *@
-<NavigationLock ConfirmExternalNavigation="@Workspace.IsDirty" />
+@* Closing the tab, reloading or leaving for another site asks first while there is something unpublished - except to sign
+   in again, which stores it. *@
+<NavigationLock ConfirmExternalNavigation="@Workspace.HoldsUnstoredChanges" />
 
 @if (Workspace.HasDocument && (OnEditorPage || Workspace.IsDirty || Workspace.HasConflict))
 {
@@ -70,9 +73,10 @@
     </div>
 }
 
-@if (Workspace.Error is { Length: > 0 } || Workspace.Notice is { Length: > 0 })
+@if (Workspace.Error is { Length: > 0 } || Workspace.Notice is { Length: > 0 } || Api.IsSignInExpired)
 {
     <div class="toasts" aria-live="polite">
+        <SignInExpired />
         @if (Workspace.HasConflict)
         {
             <div class="toast toast-error" role="alert">
@@ -86,7 +90,7 @@
                 </div>
             </div>
         }
-        else if (Workspace.Error is { Length: > 0 } error)
+        else if (Workspace.Error is { Length: > 0 } error && !Api.IsSignInExpired)
         {
             <div class="toast toast-error" role="alert">
                 <div class="toast-body">
@@ -100,7 +104,7 @@
         {
             <div class="toast toast-notice" role="status">
                 <div class="toast-body">
-                    <div class="toast-title">Published</div>
+                    <div class="toast-title">@Workspace.NoticeTitle</div>
                     <div>@notice</div>
                 </div>
                 <button type="button" class="toast-dismiss" title="Dismiss" @onclick="Workspace.ClearNotice">&times;</button>
@@ -129,10 +133,15 @@
         }
     }
 
-    protected override void OnInitialized()
+    protected override async Task OnInitializedAsync()
     {
         Workspace.Changed += OnChanged;
+        Api.SignInExpiredChanged += OnChanged;
         Navigation.LocationChanged += OnLocationChanged;
+        // The sign-in pages have no footer: one that starts means the console is (still, or again) in use.
+        await Workspace.ReturnedFromSignInAsync();
+        await Organizations.EnsureLoadedAsync();
+        await Workspace.LoadStoredChangesAsync();
     }
 
     private void OnLocationChanged(object? sender, LocationChangedEventArgs e) => _ = InvokeAsync(StateHasChanged);
@@ -185,6 +194,7 @@
     public void Dispose()
     {
         Workspace.Changed -= OnChanged;
+        Api.SignInExpiredChanged -= OnChanged;
         Navigation.LocationChanged -= OnLocationChanged;
         _noticeTimer?.Cancel();
     }

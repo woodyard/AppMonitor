@@ -118,7 +118,7 @@ The four commands an administrator can queue for a device, from the list or the 
 | **Scan now** | A full scan immediately, out of band with the scan interval. |
 | **Report now** | Sends a report from the current state without scanning first. |
 | **Repair prerequisites** | The same winget check and repair as `--prerequisites`. |
-| **Update agent** | Checks the release feed and installs a newer agent, regardless of `AgentAutoUpdate`. |
+| **Update agent** | Checks the release feed and installs a newer agent, regardless of `AgentAutoUpdate`. Stays pending for up to 24 hours while an install on the device keeps it from starting; when it ends without an update, an event says why. |
 
 Commands are **queued, not pushed**: the device picks them up on its next sync, so expect them to run
 within one `CloudSyncIntervalMinutes` (15 by default), and never at all while the device is offline.
@@ -157,8 +157,12 @@ overwrite their version with yours, load theirs and drop your changes, or cancel
 editing; nothing is lost until you pick one of the first two.
 
 **Reload** asks first when there are unpublished changes. Leaving the pages, signing out or closing the
-console with unpublished changes asks as well, and Discard then really discards them. The editor is
-locked while it publishes or loads.
+console with unpublished changes asks as well, and Discard then really discards them. So does the Connect
+page before it manages another organization (also when you sign in with another account), creates one, signs
+out or goes to another server - the
+applications added on the Inventory page are unpublished changes too. Choosing the organization already
+being managed, or connecting to the same server again, keeps them and asks nothing. The editor is locked
+while it publishes or loads.
 
 A value written by a newer console that this one has no row for is kept as it is when you publish.
 

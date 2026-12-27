@@ -133,7 +133,87 @@ public sealed class CloudReenrollmentTests : IDisposable
         Assert.Equal([command], JsonSerializer.Deserialize<DeviceReport>(_server.LastReport!, CloudJson.Options)!.AcknowledgedCommands);
     }
 
-    private (CloudSyncService Service, UpdateCoordinator Coordinator) Create()
+    /// <summary>"Update agent" while the device cannot: the console keeps it as pending until it has been carried out.</summary>
+    [Fact]
+    public async Task An_update_command_is_acknowledged_only_when_it_has_ended_and_never_carried_out_twice()
+    {
+        DeviceCommand first = new() { CommandId = Guid.NewGuid(), Kind = DeviceCommandKind.UpdateAgent, Argument = "98.0.0" },
+            latest = new() { CommandId = Guid.NewGuid(), Kind = DeviceCommandKind.UpdateAgent, Argument = "99.0.0", IssuedBy = "admin@contoso.test" };
+        _server.Config = (200, JsonSerializer.Serialize(new DeviceConfigResponse
+        {
+            OrganizationId = _credential.OrganizationId, OrganizationName = "Contoso", ConfigVersion = "1-aaaaaaaa", Settings = new SettingsDocument(), Commands = [first, latest],
+        }, CloudJson.Options));
+        var marker = Path.Combine(_folder, "update-pending.json");   // another agent update is under way
+        await File.WriteAllTextAsync(marker, $$"""{"fromVersion":"{{UpdateCoordinator.ServiceVersion}}","toVersion":"98.0.0","startedUtc":"{{DateTimeOffset.UtcNow:O}}"}""");
+        var feed = new Feed();
+        async Task<DeviceReport> RunAndReportAsync(CloudSyncService service, UpdateCoordinator coordinator)
+        {
+            await coordinator.ConfigRefresh!(default);   // the server sends both on every poll until they are acknowledged
+            await service.RunWaitingUpdateCommandAsync(default);
+            Assert.True(await service.ReportNowAsync(default));
+            return JsonSerializer.Deserialize<DeviceReport>(_server.LastReport!, CloudJson.Options)!;
+        }
+
+        var (before, coordinator) = Create(feed);
+        Assert.Equal([first.CommandId], (await RunAndReportAsync(before, coordinator)).AcknowledgedCommands.Distinct());   // replaced by the latest
+
+        File.Delete(marker);
+        var (after, restarted) = Create(feed);
+        Assert.Contains(latest.CommandId, (await RunAndReportAsync(after, restarted)).AcknowledgedCommands);
+        Assert.Contains(latest.CommandId, (await RunAndReportAsync(after, restarted)).AcknowledgedCommands);   // sent once more: acknowledged again
+        Assert.Equal(2, feed.Asked);   // kept out once, carried out once
+    }
+
+    /// <summary>The release mirror is asked with the loop's credential, and a refused one is replaced as after a refused report.</summary>
+    [Fact]
+    public async Task The_release_mirror_answers_an_enrolled_device_and_a_refused_credential_is_replaced()
+    {
+        var (_, coordinator) = Create();
+        var mirror = ((AgentUpdater)coordinator.SelfUpdater!).CloudManifestResolver!;
+        _server.Config = (200, """{"version":"99.0.0","channel":"stable","packageUrl":"https://example.invalid/agent.zip","sha256":"x"}""");
+        Assert.Equal("99.0.0", (await mirror("stable", default))!.Version);
+
+        _server.Config = (404, """{"code":"not_found","message":"No release manifest is published."}""");
+        Assert.Null(await mirror("stable", default));
+
+        _server.Config = (401, """{"code":"unauthorized","message":"no"}""");
+        await Assert.ThrowsAsync<CloudException>(() => mirror("stable", default));
+        _server.Config = (404, "{}");
+        _server.Enroll = (200, JsonSerializer.Serialize(new EnrollResponse { DeviceId = _credential.DeviceId, DeviceKey = "new", OrganizationName = "Contoso" }, CloudJson.Options));
+        Assert.Null(await mirror("stable", default));
+        Assert.Equal(["release", "release", "release", "enroll", "release"], _server.Calls);
+    }
+
+    [Fact]
+    public async Task While_enrolling_is_put_off_the_release_mirror_does_not_enroll_either()
+    {
+        File.Delete(Path.Combine(_folder, "device.credential"));
+        var (_, coordinator) = Create();
+        var mirror = ((AgentUpdater)coordinator.SelfUpdater!).CloudManifestResolver!;
+        for (var i = 0; i < 3; i++) await Assert.ThrowsAsync<CloudException>(() => mirror("stable", default));
+        Assert.Equal(["enroll"], _server.Calls);
+    }
+
+    /// <summary>A release feed that offers 99.0.0, whose package cannot be downloaded.</summary>
+    private sealed class Feed : HttpMessageHandler
+    {
+        public int Asked { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var manifest = request.RequestUri!.AbsolutePath.EndsWith("manifest.json", StringComparison.Ordinal);
+            if (manifest) Asked++;
+            return Task.FromResult(new HttpResponseMessage(manifest ? HttpStatusCode.OK : HttpStatusCode.NotFound)
+            {
+                RequestMessage = request,
+                Content = new StringContent(manifest ? $$"""{"version":"99.0.0","channel":"stable","packageUrl":"https://example.invalid/agent.zip","sha256":"{{new string('a', 64)}}"}""" : ""),
+            });
+        }
+
+        protected override void Dispose(bool disposing) { }
+    }
+
+    private (CloudSyncService Service, UpdateCoordinator Coordinator) Create(HttpMessageHandler? feed = null)
     {
         var logs = NullLoggerFactory.Instance;
         var cache = new CloudConfigCache(NullLogger<CloudConfigCache>.Instance, _folder);
@@ -144,7 +224,7 @@ public sealed class CloudReenrollmentTests : IDisposable
         var scanner = new InstalledAppScanner(NullLogger<InstalledAppScanner>.Instance);
         var coordinator = new UpdateCoordinator(NullLogger<UpdateCoordinator>.Instance, logs, settings, new StateStore(NullLogger<StateStore>.Instance), pipe, scanner,
             new TrayLauncher(NullLogger<TrayLauncher>.Instance, pipe), new PrerequisiteManager(NullLogger<PrerequisiteManager>.Instance));
-        var updater = new AgentUpdater(NullLogger<AgentUpdater>.Instance, logs, settings, coordinator, new AgentUpdaterOptions { StateDirectory = _folder, DryRun = true });
+        var updater = new AgentUpdater(NullLogger<AgentUpdater>.Instance, logs, settings, coordinator, new AgentUpdaterOptions { StateDirectory = _folder, DryRun = true, Handler = feed });
         var service = new CloudSyncService(NullLogger<CloudSyncService>.Instance, logs, settings, coordinator, cache, _store, scanner,
             new JsonCatalogProvider(NullLogger<JsonCatalogProvider>.Instance), updater, new CloudSyncOptions { StateDirectory = _folder, DryRun = true });
         return (service, coordinator);

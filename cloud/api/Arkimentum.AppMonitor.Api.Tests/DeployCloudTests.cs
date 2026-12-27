@@ -310,6 +310,29 @@ public sealed partial class DeployCloudTests
         Assert.Empty(passed.Except(declared));
     }
 
+    /// <summary>A resource the script does not recognise counts as not there yet, and would get the defaults.</summary>
+    [Theory]
+    [InlineData("sqlServer", "sqlServerName", "Microsoft.Sql/servers")]
+    [InlineData("workspace", "workspaceName", "Microsoft.OperationalInsights/workspaces")]
+    [InlineData("storage", "storageAccountName", "Microsoft.Storage/storageAccounts")]
+    [InlineData("plan", "planName", "Microsoft.Web/serverfarms")]
+    [InlineData("function", "functionAppName", "Microsoft.Web/sites")]
+    [InlineData("webApp", "staticWebAppName", "Microsoft.Web/staticSites")]
+    public void The_resources_are_found_under_the_names_of_the_template(string variable, string bicepName, string type)
+    {
+        var values = File.ReadAllText(Path.Combine(Cloud, "deploy", "DeployedValues.ps1"));
+        var line = Regex.Match(values, $@"^    \${variable}\s+= Find-Resource \$resources '{Regex.Escape(type)}'\s+(.*?)\r?$", RegexOptions.Multiline).Groups[1].Value;
+        var pattern = line.StartsWith('(')
+            ? Regex.Match(line, "\"(.*)\"").Groups[1].Value.Replace("{0}", "prod").Replace("{{", "{").Replace("}}", "}")
+            : line.Trim('"').Replace("$prefix", "appmon-prod");
+        var name = Regex.Match(Bicep, $@"^var {bicepName} = .*?'(.*?)'", RegexOptions.Multiline).Groups[1].Value
+            .Replace("${prefix}", "appmon-prod").Replace("${environmentName}", "prod").Replace("${nameSuffix}", "ab12cd");
+
+        Assert.StartsWith("^appmon", pattern);
+        Assert.Matches(pattern, name);
+        Assert.Contains($"'{type}@", Bicep);
+    }
+
     [Fact]
     public async Task The_defaults_and_limits_are_those_of_the_template()
     {

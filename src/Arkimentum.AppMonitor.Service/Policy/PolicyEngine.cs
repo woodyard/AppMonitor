@@ -385,6 +385,8 @@ public static class PolicyEngine
                 // scan can read the installed one.
                 if (sameTarget && VersionComparer.IsUnknown(r.InstalledVersion) && !existing.AppRestartPending)
                 {
+                    // Not the version the install was to bring: what the scan reads is what keeps the entry (see the purge below).
+                    existing.InstalledVersion = r.InstalledVersion;
                     existing.LastSeenUtc = now;
                     held.Add(key);
                     continue;

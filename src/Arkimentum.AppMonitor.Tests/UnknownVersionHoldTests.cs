@@ -45,10 +45,13 @@ public sealed class UnknownVersionHoldTests
         Assert.Equal((UpdateState.Installed, 0), (u.State, u.FailureCount));
     }
 
-    [Fact]
-    public void A_scan_that_did_not_look_does_not_forget_it()
+    [Theory]
+    [InlineData("Unknown")]
+    [InlineData(null)]
+    public void A_scan_that_did_not_look_does_not_forget_it(string? readBack)
     {
-        var (state, u) = InstalledAt(T0, "Unknown");
+        var (state, u) = InstalledAt(T0, readBack);
+        Scan(state, T0.AddHours(1), FakeTray.Offers("Unknown", "2.0"));
 
         PolicyEngine.Merge(state, [], new HashSet<string>(), T0.AddDays(5));
         Assert.Same(u, Assert.Single(state.Values));

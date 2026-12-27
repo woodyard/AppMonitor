@@ -707,11 +707,19 @@ Notes:
   session for want of administrator rights (0x80073D28; `Anthropic.Claude`, whose package brings a
   Windows service); the service then provisions it with `--scope machine --installer-type msix`. See
   Troubleshooting, *An MSIX package whose manifest only has an elevated installer*.
-- MSIX packages belong to the user context. In SYSTEM's machine-scope listing a provisioned msixbundle
+- An MSIX **bundle** is updated in the user context only. In SYSTEM's machine-scope listing a provisioned msixbundle
   appears with the bundle's own version (PowerShell 7.7: 2026.1110.418.0 for the package 7.7.0.0); the
   service resolves such a row to the family's highest package version from one `Get-AppxPackage
   -AllUsers` enumeration per scan and never offers an update for it in the machine scope (see
   Troubleshooting, *The service reports an MSIX application at a strange version*).
+- A plain MSIX **package** (no bundle: Oh My Posh, Claude, Teams, Outlook) that is provisioned for all users
+  is offered in both contexts, and the machine-wide install moves the users' registrations too. So the
+  service installs it once, as SYSTEM, and does not track it for a user whose registered version of that
+  package family is the one their own scan found (`PolicyEngine.CoveredBySystemUpdate`; the family and the
+  registrations come from the same enumeration). The user's update is offered after all when the
+  machine-wide one failed or was refused, or when the scan after it still finds the user's copy outdated.
+  Separate copies - a classic per-user install next to a machine-wide one - are still updated each on
+  their own.
 
 ## Files and paths
 

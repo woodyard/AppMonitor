@@ -178,6 +178,62 @@ public static class PolicyEngine
         }).Select(u => u.Key).ToList();
 
     /// <summary>
+    /// The user-context outcomes whose update the service installs already: an MSIX package provisioned for all users is
+    /// offered by SYSTEM's winget and by that of every user who has it registered, and the one machine-wide install moves
+    /// those registrations too. Installing both ended with a second attempt that found nothing to do, a second card and a
+    /// second "Installing" toast (H-PARALLELSVM, 2026-12-27: Oh My Posh as SYSTEM, "already up to date" for the user 3 s
+    /// later). The caller leaves these outcomes out of <see cref="Merge"/> and keeps their keys among the checked ones, so
+    /// an update still tracked for the user goes away; should the user's copy be outdated after the machine-wide install,
+    /// the next scan offers it.
+    /// <para>
+    /// Only when it is certain to be the same package: the service's result names the family
+    /// (<see cref="UpdateCheckResult.MsixPackage"/>), and the very version the user's check found is registered for that
+    /// user. A classic per-user copy next to a machine-wide one is updated on its own, as ever. And only while the
+    /// machine-wide update can deliver at least the user's version (<see cref="CanStillDeliver"/>). What the user asked
+    /// for, or what is already under way for them, is left alone. Pure.
+    /// </para>
+    /// </summary>
+    public static IReadOnlyList<ScanOutcome> CoveredBySystemUpdate(IReadOnlyDictionary<string, PendingUpdate> tracked,
+        IReadOnlyList<ScanOutcome> outcomes, DateTimeOffset scanStarted)
+    {
+        var covered = new List<ScanOutcome>();
+        foreach (var o in outcomes)
+        {
+            if (o.Context != InstallContext.User || o.Result.Error is not null || !o.Result.UpdateAvailable) continue;
+            var system = outcomes.FirstOrDefault(s => s.Context == InstallContext.System && s.Result.Error is null && s.Result.UpdateAvailable
+                                                      && string.Equals(s.Policy.AppId, o.Policy.AppId, StringComparison.OrdinalIgnoreCase));
+            if (system?.Result.MsixPackage is not { } package || !package.IsRegisteredFor(o.UserSid, o.Result.InstalledVersion)) continue;
+            if (VersionComparer.Compare(system.Result.AvailableVersion, o.Result.AvailableVersion) < 0) continue;
+            if (tracked.TryGetValue(system.Key, out var machineWide) && !CanStillDeliver(machineWide, system.Result.AvailableVersion, scanStarted)) continue;
+            if (tracked.TryGetValue(o.Key, out var own)
+                && (own.InstallRequested || own.State is UpdateState.Installing or UpdateState.WaitingForClose
+                    // Installed at this very version: Merge knows why the scan still offers it (a restart pending, nothing to install).
+                    || (own.State == UpdateState.Installed && SameVersionText(own.AvailableVersion, o.Result.AvailableVersion)))) continue;
+            covered.Add(o);
+        }
+        return covered;
+    }
+
+    /// <summary>
+    /// Whether the tracked machine-wide update may still bring <paramref name="offered"/> to the users' copies. Not once an
+    /// attempt at that version failed, was refused for its installer type, or is done and the scan (begun afterwards)
+    /// still finds the old version; a restart that an install waits for is still to come. Pure.
+    /// </summary>
+    private static bool CanStillDeliver(PendingUpdate u, string? offered, DateTimeOffset scanStarted)
+    {
+        if (!SameVersionText(u.AvailableVersion, offered)) return true; // a newer version starts over
+        return u.State switch
+        {
+            UpdateState.Installing => true,
+            UpdateState.Installed => u.AppRestartPending || u.RebootPending || u.InstalledAtUtc > scanStarted,
+            UpdateState.Failed => false,
+            _ => u.FailureCount == 0 && u.TechnologyMismatchVersion is null && u.MislabeledUntilUtc is null && !u.NeedsManualUninstall(),
+        };
+    }
+
+    private static bool SameVersionText(string? a, string? b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
     /// Merges scan outcomes into <paramref name="state"/>. <paramref name="checkedKeys"/> is the set of (app, context, user)
     /// combinations that were actually checked this round; tracked updates outside that set are left untouched
     /// (e.g. a user who is not logged on right now).

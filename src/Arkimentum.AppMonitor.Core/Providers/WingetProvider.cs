@@ -309,6 +309,14 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
             }
         }
 
+        // The same MSIX package is offered in the check of every user who has it registered; the service needs to know which
+        // package this is to install the update once (PolicyEngine.CoveredBySystemUpdate). The listing's own row names it.
+        var msixPackage = updateAvailable && context.IsSystem && row.MsixBundleVersion is null && MsixBundleIndex.IsPackageCandidate(lookup.Row!)
+            ? (await MsixIndexAsync(ct).ConfigureAwait(false)).MatchPackage(lookup.Row!)
+            : null;
+        if (msixPackage is not null)
+            _logger.LogDebug("{AppId}: the machine-wide install is the MSIX package {Family}, registered for {Count} user(s).", app.AppId, msixPackage.Family, msixPackage.Registrations.Count);
+
         return new UpdateCheckResult
         {
             AppId = app.AppId,
@@ -320,6 +328,7 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
             WingetId = matchedId,
             ResolvedContext = context.Context,
             MsixBundleVersion = row.MsixBundleVersion,
+            MsixPackage = msixPackage,
         };
     }
 
@@ -2863,19 +2872,21 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
         ExecutionContextInfo context, CancellationToken ct)
     {
         if (!context.IsSystem) return null;
-        Task<MsixBundleIndex>? load;
+        bool known;
+        lock (_bundleIndexLock) known = _bundleIndex is { IsCanceled: false };
+        if (!known && !rows.Any(r => MsixBundleIndex.IsCandidate(r) && IsRowOf(r, app, candidates))) return null;
+        return await MsixIndexAsync(ct).ConfigureAwait(false);
+    }
+
+    /// <summary>The machine's MSIX packages and bundles, enumerated by the first caller of the scan and shared by the rest.</summary>
+    private Task<MsixBundleIndex> MsixIndexAsync(CancellationToken ct)
+    {
         lock (_bundleIndexLock)
         {
-            load = _bundleIndex;
             // An enumeration cancelled with the application that started it (its check timed out) is started again.
-            if (load is { IsCanceled: true } && !ct.IsCancellationRequested) load = _bundleIndex = null;
-            if (load is null)
-            {
-                if (!rows.Any(r => MsixBundleIndex.IsCandidate(r) && IsRowOf(r, app, candidates))) return null;
-                load = _bundleIndex = LoadBundleIndexAsync(ct);
-            }
+            if (_bundleIndex is null || (_bundleIndex.IsCanceled && !ct.IsCancellationRequested)) _bundleIndex = LoadBundleIndexAsync(ct);
+            return _bundleIndex;
         }
-        return await load.ConfigureAwait(false);
     }
 
     private async Task<MsixBundleIndex> LoadBundleIndexAsync(CancellationToken ct)

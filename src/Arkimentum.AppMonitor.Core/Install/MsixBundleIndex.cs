@@ -1,3 +1,4 @@
+using Arkimentum.AppMonitor.Models;
 using Arkimentum.AppMonitor.Providers;
 using Arkimentum.AppMonitor.Versioning;
 using Microsoft.Extensions.Logging;
@@ -27,16 +28,21 @@ public sealed class MsixBundleIndex
 {
     private readonly IReadOnlyList<MsixBundle> _bundles;
     private readonly Dictionary<string, string> _highestPackageVersion;
+    private readonly IReadOnlyList<MsixBundle> _packages;
+    private readonly IReadOnlyList<(string Family, MsixUserRegistration User)> _registrations;
 
-    private MsixBundleIndex(IReadOnlyList<MsixBundle> bundles, Dictionary<string, string> highestPackageVersion, string? failure)
+    private MsixBundleIndex(IReadOnlyList<MsixBundle> bundles, Dictionary<string, string> highestPackageVersion, IReadOnlyList<MsixBundle> packages,
+        IReadOnlyList<(string Family, MsixUserRegistration User)> registrations, string? failure)
     {
         _bundles = bundles;
         _highestPackageVersion = highestPackageVersion;
+        _packages = packages;
+        _registrations = registrations;
         Failure = failure;
     }
 
     /// <summary>An index that knows no bundle: every row stays as winget listed it.</summary>
-    public static MsixBundleIndex Empty { get; } = new([], new(StringComparer.OrdinalIgnoreCase), null);
+    public static MsixBundleIndex Empty { get; } = new([], new(StringComparer.OrdinalIgnoreCase), [], [], null);
 
     /// <summary>Why the package enumeration gave no (complete) answer, or null. Bundles may still be known (see <see cref="LoadAsync"/>).</summary>
     public string? Failure { get; }
@@ -46,11 +52,15 @@ public sealed class MsixBundleIndex
     /// <summary>
     /// The index of a list of package full names (bundles and packages mixed, as <c>Get-AppxPackage -PackageTypeFilter
     /// Main,Bundle</c> gives them; duplicates and names that are no full name are ignored). A bundle is a full name with the
-    /// resource id "~" (<see cref="AppxProbeResult.IsBundleFullName"/>). Pure.
+    /// resource id "~" (<see cref="AppxProbeResult.IsBundleFullName"/>). <paramref name="registrations"/> says which user has
+    /// which package registered; <paramref name="provisioned"/> are further full names that are only provisioned: they
+    /// identify a row (<see cref="MatchPackage"/>) but say nothing about the version in use. Pure.
     /// </summary>
-    public static MsixBundleIndex FromFullNames(IEnumerable<string?> fullNames, string? failure = null)
+    public static MsixBundleIndex FromFullNames(IEnumerable<string?> fullNames, string? failure = null,
+        IEnumerable<(string Sid, string FullName)>? registrations = null, IEnumerable<string?>? provisioned = null)
     {
         var bundles = new List<MsixBundle>();
+        var packages = new List<MsixBundle>();
         var highest = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var raw in fullNames.Distinct(StringComparer.OrdinalIgnoreCase))
         {
@@ -61,10 +71,17 @@ public sealed class MsixBundleIndex
                 continue;
             }
             if (VersionComparer.IsUnknown(parsed.Version)) continue;
+            packages.Add(parsed);
             if (!highest.TryGetValue(parsed.Family, out var current) || VersionComparer.Compare(parsed.Version, current) > 0)
                 highest[parsed.Family] = parsed.Version;
         }
-        return new MsixBundleIndex(bundles, highest, failure);
+        packages.AddRange((provisioned ?? []).Where(n => !AppxProbeResult.IsBundleFullName(n)).Select(Parse).OfType<MsixBundle>());
+        var users = (registrations ?? [])
+            .Select(r => (r.Sid, Package: AppxProbeResult.IsBundleFullName(r.FullName) ? null : Parse(r.FullName)))
+            .Where(r => r.Package is not null)
+            .Select(r => (r.Package!.Family, new MsixUserRegistration(r.Sid, r.Package.Version)))
+            .ToList();
+        return new MsixBundleIndex(bundles, highest, packages, users, failure);
     }
 
     /// <summary>
@@ -117,6 +134,37 @@ public sealed class MsixBundleIndex
     }
 
     /// <summary>
+    /// Whether a row could be a plain (not bundled) provisioned package: its Name is a valid package name. Wider than
+    /// <see cref="IsCandidate"/>, because packages are called "Claude" and "MSTeams" as well; "Git" passes too and is told
+    /// apart by <see cref="MatchPackage"/>. Pure.
+    /// </summary>
+    public static bool IsPackageCandidate(WingetRow row) =>
+        AppxPackageProbe.IsValidPackageName(row.Name.Trim().TrimEnd(WingetOutputParser.Ellipsis));
+
+    /// <summary>
+    /// The MSIX package (not a bundle) a row of SYSTEM's listing stands for, with the users it is registered for, or null.
+    /// As LocalSystem, winget lists a package provisioned for all users by its package name (H-PARALLELSVM, 2026-12-27:
+    /// <c>ohmyposh.cli  JanDeDobbeleer.OhMyPosh  33.4.2.0</c>), so name and version must both be a package's; a name that
+    /// winget shortened matches by its start. Null as well when packages of two publishers qualify. Pure.
+    /// </summary>
+    public MsixPackageCopy? MatchPackage(WingetRow row)
+    {
+        if (string.IsNullOrWhiteSpace(row.Name) || VersionComparer.IsUnknown(row.Version)) return null;
+        var name = row.Name.Trim();
+        var shortened = name.EndsWith(WingetOutputParser.Ellipsis);
+        var prefix = name.TrimEnd(WingetOutputParser.Ellipsis);
+        var families = _packages
+            .Where(p => (shortened ? p.Name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) : string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase))
+                        && WingetOutputParser.SameInstalledVersion(p.Version, row.Version))
+            .Select(p => p.Family)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (families.Count != 1) return null;
+        return new MsixPackageCopy(families[0],
+            _registrations.Where(r => string.Equals(r.Family, families[0], StringComparison.OrdinalIgnoreCase)).Select(r => r.User).ToList());
+    }
+
+    /// <summary>
     /// The rows with every bundle row (<see cref="Match"/>) replaced by what it stands for: the version of the family's
     /// highest package (empty when none is known - never the bundle's), no available version (an MSIX package is updated
     /// in each user's context, and winget compares the machine scope against the bundle's version, so it offers nothing
@@ -151,12 +199,15 @@ public sealed class MsixBundleIndex
 
     /// <summary>
     /// The PowerShell command: every package and bundle on the machine, for every user (registered or staged), one
-    /// <c>P &lt;full name&gt;</c> line each, or an <c>E &lt;message&gt;</c> line. Needs LocalSystem (or an administrator)
+    /// <c>P &lt;full name&gt;</c> line each, with a <c>U &lt;sid&gt; &lt;full name&gt;</c> line per user who has it registered
+    /// (staged does not count), or an <c>E &lt;message&gt;</c> line. Needs LocalSystem (or an administrator)
     /// for <c>-AllUsers</c>. Contains no double quotes, so it can stand inside <c>-Command "..."</c>.
     /// </summary>
     public const string Script =
         "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; " +
-        "try { Get-AppxPackage -AllUsers -PackageTypeFilter Main,Bundle | ForEach-Object { 'P '+[string]$_.PackageFullName } } " +
+        "try { Get-AppxPackage -AllUsers -PackageTypeFilter Main,Bundle | ForEach-Object { $n=[string]$_.PackageFullName; 'P '+$n; " +
+        "$_.PackageUserInformation | Where-Object { [string]$_.InstallState -eq 'Installed' } | ForEach-Object { " +
+        "$s=$_.UserSecurityId; if ($s.Sid) { $s=$s.Sid }; 'U '+[string]$s+' '+$n } } } " +
         "catch { 'E Get-AppxPackage: '+$_.Exception.Message }";
 
     /// <summary>The script's output: the full names of its <c>P</c> lines and the first line of each <c>E</c> line. Pure.</summary>
@@ -172,6 +223,14 @@ public sealed class MsixBundleIndex
         }
         return (names, errors);
     }
+
+    /// <summary>The script's <c>U</c> lines: which user has which package registered. Pure.</summary>
+    public static IReadOnlyList<(string Sid, string FullName)> ParseRegistrations(string? output) =>
+        (output ?? string.Empty).Split('\n')
+            .Select(line => line.Trim().TrimStart('\uFEFF').Split(' ', StringSplitOptions.RemoveEmptyEntries))
+            .Where(parts => parts is ["U", _, _] && parts[1].StartsWith("S-1-", StringComparison.OrdinalIgnoreCase))
+            .Select(parts => (parts[1], parts[2]))
+            .ToList();
 
     /// <summary>
     /// The registry's list of provisioned packages (<c>HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore\Applications</c>,
@@ -202,7 +261,9 @@ public sealed class MsixBundleIndex
         Func<string, string, TimeSpan, CancellationToken, Task<ProcessRunResult>>? runner = null,
         Func<IReadOnlyList<string>>? provisioned = null)
     {
-        var names = new List<string>((provisioned ?? ReadProvisionedFullNames)().Where(AppxProbeResult.IsBundleFullName));
+        var provisionedNames = (provisioned ?? ReadProvisionedFullNames)();
+        var names = new List<string>(provisionedNames.Where(AppxProbeResult.IsBundleFullName));
+        IReadOnlyList<(string Sid, string FullName)> registrations = [];
         string? failure = null;
         try
         {
@@ -217,6 +278,7 @@ public sealed class MsixBundleIndex
             {
                 var (fullNames, errors) = ParseOutput(run.StandardOutput);
                 names.AddRange(fullNames);
+                registrations = ParseRegistrations(run.StandardOutput);
                 if (errors.Count > 0) failure = string.Join(" | ", errors);
                 else if (fullNames.Count == 0 && run.ExitCode != 0) failure = $"PowerShell exited with {run.ExitCode}: {run.LastLines(2)}";
             }
@@ -227,6 +289,6 @@ public sealed class MsixBundleIndex
             logger.LogDebug(ex, "Enumerating the MSIX packages failed.");
             failure = $"{ex.GetType().Name}: {ex.Message}";
         }
-        return FromFullNames(names, failure);
+        return FromFullNames(names, failure, registrations, provisionedNames);
     }
 }

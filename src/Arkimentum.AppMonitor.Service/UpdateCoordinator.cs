@@ -467,7 +467,13 @@ public sealed class UpdateCoordinator : IAsyncDisposable
                 var prefetchedBefore = PrefetchedInstallers();
                 // On a copy that then replaces the dictionary: other threads enumerate it without the lock (ServiceState.Updates).
                 var tracked = new Dictionary<string, PendingUpdate>(_state.Updates, StringComparer.OrdinalIgnoreCase);
-                summary = PolicyEngine.Merge(tracked, outcomes, checkedKeys, now);
+                // One MSIX package offered to SYSTEM and to its users is one update: the service's. Presence, icons and
+                // errors below still count every outcome.
+                var covered = PolicyEngine.CoveredBySystemUpdate(tracked, outcomes, now);
+                foreach (var o in covered)
+                    _logger.LogInformation("{App}: the update to {Version} for {User} is the MSIX package the service updates for all users; not installing it twice",
+                        o.Policy.DisplayName, o.Result.AvailableVersion, o.UserSid);
+                summary = PolicyEngine.Merge(tracked, covered.Count == 0 ? outcomes : outcomes.Except(covered).ToList(), checkedKeys, now);
                 var pruned = PolicyEngine.PruneUnconfigured(tracked, apps);
                 _state.Updates = tracked;
                 if (pruned > 0)

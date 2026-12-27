@@ -38,11 +38,34 @@ public sealed record UpdateCheckResult
     /// </summary>
     public string? MsixBundleVersion { get; init; }
 
+    /// <summary>
+    /// Set by the service's (machine-scope) winget check when it offers an update for an install that is an MSIX package
+    /// provisioned for all users: the package's family, and which users have which version of it registered. The service
+    /// uses it to recognise the same package in a user's own check, so that one update is not installed twice
+    /// (<c>PolicyEngine.CoveredBySystemUpdate</c>). Null otherwise. Stays within the service: never read from, or sent
+    /// to, a tray. Added after 1.1.59.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public MsixPackageCopy? MsixPackage { get; init; }
+
     public static UpdateCheckResult NotInstalled(string appId, UpdateSource source) =>
         new() { AppId = appId, Source = source, IsInstalled = false };
 
     public static UpdateCheckResult Failed(string appId, UpdateSource source, string error) =>
         new() { AppId = appId, Source = source, Error = error };
+}
+
+/// <summary>One user's registration of an MSIX package: the user and the version registered for them.</summary>
+public sealed record MsixUserRegistration(string UserSid, string Version);
+
+/// <summary>An MSIX package on the machine: its family and the users it is registered for.</summary>
+public sealed record MsixPackageCopy(string Family, IReadOnlyList<MsixUserRegistration> Registrations)
+{
+    /// <summary>Whether <paramref name="version"/> of the family is registered for <paramref name="userSid"/>. Pure.</summary>
+    public bool IsRegisteredFor(string? userSid, string? version) =>
+        !string.IsNullOrWhiteSpace(userSid) && !string.IsNullOrWhiteSpace(version) && !Versioning.VersionComparer.IsUnknown(version)
+        && Registrations.Any(r => string.Equals(r.UserSid, userSid, StringComparison.OrdinalIgnoreCase)
+                                  && Versioning.VersionComparer.Compare(r.Version, version) == 0);
 }
 
 public sealed record InstallResult

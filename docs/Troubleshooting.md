@@ -663,7 +663,7 @@ bundles once per scan (`Get-AppxPackage -AllUsers -PackageTypeFilter Main,Bundle
 5.1, plus the provisioned bundles under `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore\Applications`).
 A row whose Name is a bundle's package name and whose version is that bundle's then reads the version of
 the family's highest package (registered or staged for any user), or *unknown* when there is none, never
-the bundle's; it carries no update in the machine scope (MSIX packages are updated in each user's
+the bundle's; it carries no update in the machine scope (MSIX bundles are updated in each user's
 context, so give such applications context *auto* or *user*), and SYSTEM's upgrade offers for the bundle
 are ignored. Information: *'Microsoft.PowerShell' is a provisioned MSIX bundle in winget's System-scope
 listing, which shows the bundle's version 2026.1110.418.0; its package is at 7.7.0.0. MSIX packages are
@@ -674,6 +674,19 @@ installed version corrected from 2026.1110.418.0 (the provisioned MSIX bundle's)
 package's)*. A cloud event already sent keeps its version. If the enumeration fails, a Warning says
 *Enumerating the MSIX packages for the machine-scope listing failed (...)*, and bundle rows read
 *unknown*.
+
+### An application was updated twice, for the device and for the user (agents up to 1.1.59)
+
+Symptom: the tray shows two cards for one application (Oh My Posh, Claude, Teams, Outlook), and shortly after
+the first install a second one "installs" and finds nothing to do.
+
+Cause: an MSIX package that is provisioned for all users appears in SYSTEM's winget listing and in that of
+every user who has it registered. Both offered the update, although the machine-wide install moves the user's
+registration as well.
+
+Agents after 1.1.59 install it once, as SYSTEM, and log *the update to 33.6.1 for S-1-12-1-... is the MSIX
+package the service updates for all users; not installing it twice*. If the machine-wide update fails, or the
+next scan still finds the user's copy outdated, the update is offered for the user as before.
 
 ## winget says the install technology is different
 

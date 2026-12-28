@@ -31,7 +31,8 @@
       6. Writes default preferences under HKLM\SOFTWARE\Arkimentum\AppMonitor - only values that do not
          exist yet or that are passed on the command line - plus optional sample app policies.
       7. Adds the HKLM Run value ArkimentumAppMonitorTray as a logon fallback for the tray agent.
-      8. Starts the service and launches the tray agent for the current interactive user.
+      8. Starts the service, which starts the tray agent for every signed-in user with that user's own
+         rights. The script does not start it: it would run as administrator.
       9. Runs the prerequisite check once (Arkimentum.AppMonitor.Service.exe --prerequisites), which
          installs or repairs winget for the SYSTEM account when needed. -SkipPrerequisites leaves it
          out; a failure is reported but never fails the installation.
@@ -1066,27 +1067,10 @@ if ($NoStart) {
         }
     }
 
-    # Only for a real interactive administrator. When the installer runs as SYSTEM - the self-updater,
-    # an Intune Win32 app, a scheduled task - there is no user session to put a tray icon in, and the
-    # service launches the tray agent into each session itself (LaunchTrayAgent = 1).
-    $runningAsSystem = $false
-    try {
-        $runningAsSystem = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value -eq 'S-1-5-18'
-    } catch { }
-    if ($runningAsSystem) {
-        Write-Step 'Tray agent launch skipped (running as SYSTEM - no interactive session)'
-        Write-Info 'The service starts the tray agent in every interactive session (LaunchTrayAgent = 1).'
-    } elseif ([Environment]::UserInteractive) {
-        Write-Step 'Launching the tray agent for the current session'
-        if ($PSCmdlet.ShouldProcess($trayExe, 'Start tray agent')) {
-            try {
-                Start-Process -FilePath $trayExe -ErrorAction Stop | Out-Null
-                Write-Info 'Tray agent started for the account running this script.'
-            } catch {
-                Write-Info ("Tray agent not started here ({0}). It starts at the next logon, or when the service launches it into the session." -f $_.Exception.Message)
-            }
-        }
-    }
+    # Not started from here: this script runs as administrator (or as SYSTEM), and so would the tray agent and every
+    # per-user installation it does. The service starts it with the token of each signed-in user.
+    Write-Info 'The service starts the tray agent for every signed-in user, with that user''s own rights (LaunchTrayAgent = 1).'
+    Write-Info 'Where LaunchTrayAgent is 0, the tray agent starts at the next sign-in.'
 }
 
 # --------------------------------------------------------------------------------- clean up

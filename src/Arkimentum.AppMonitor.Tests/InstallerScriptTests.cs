@@ -412,4 +412,18 @@ public sealed class InstallerScriptTests : IDisposable
         Assert.Equal(stopped, run.StandardOutput.Contains("START old"));
         Assert.Equal(stopped, Directory.Exists(Installed));
     }
+
+    /// <summary>
+    /// The installer runs as administrator, and whatever it starts inherits that: a tray agent started here installed the
+    /// user's applications as administrator. The service starts it with the user's own token (TrayLauncher).
+    /// </summary>
+    [Fact]
+    public void The_installer_leaves_starting_the_tray_agent_to_the_service()
+    {
+        var commands = Parse(Install).FindAll(a => a is CommandAst, true).Cast<CommandAst>().ToList();
+
+        Assert.Contains(commands, c => c.GetCommandName() == "Start-Service");
+        Assert.DoesNotContain(commands, c => c.GetCommandName() is "Start-Process" or "Invoke-Item" or "explorer.exe");
+        Assert.DoesNotContain(commands, c => c.CommandElements[0].Extent.Text.Contains("tray", StringComparison.OrdinalIgnoreCase));
+    }
 }

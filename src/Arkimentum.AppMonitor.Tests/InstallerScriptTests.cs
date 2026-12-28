@@ -168,6 +168,8 @@ public sealed class InstallerScriptTests : IDisposable
     {
         Directory.CreateDirectory(folder);
         File.WriteAllText(Path.Combine(folder, name), text);
+        // robocopy takes files of the same size and time for the same file, and "old" and "new" can be written within one tick.
+        if (text != "new") File.SetLastWriteTimeUtc(Path.Combine(folder, name), DateTime.UtcNow.AddDays(-1));
     }
 
     private static string Agent(string folder) => File.ReadAllText(Path.Combine(folder, "agent.exe"));
@@ -176,6 +178,7 @@ public sealed class InstallerScriptTests : IDisposable
         Set-StrictMode -Version Latest
         $ErrorActionPreference = 'Stop'
         {{Functions(Parse(Install), Payload)}}
+        function Get-Acl { throw "Windows PowerShell cannot load this command when PowerShell 7 started the program that started it." }
         function Stop-AgentProcesses { param([string[]]$Names) Write-Host ('STOP ' + ($Names -join ',')); {{stop}} }
         $source = '{{Source}}'; $installed = '{{Installed}}'
         $replace = @{ Source = $source; Destination = $installed; LockingProcesses = @('agent'); DelaySeconds = 0 }

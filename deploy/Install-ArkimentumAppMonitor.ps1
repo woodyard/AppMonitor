@@ -557,8 +557,10 @@ function New-StagedPayload {
     if ($installed) {
         # Permissions given to the installed folder itself go with it; inherited ones come from the same parent.
         try {
-            $acl = Get-Acl -LiteralPath $Destination
-            if ($acl.AreAccessRulesProtected -or @($acl.Access | Where-Object { -not $_.IsInherited }).Count -gt 0) {
+            # Not Get-Acl: started by way of PowerShell 7, Windows PowerShell finds that version's module first and cannot load it.
+            $folder = New-Object System.IO.DirectoryInfo $installed.FullName
+            $acl = if ($PSVersionTable.PSVersion.Major -gt 5) { [System.IO.FileSystemAclExtensions]::GetAccessControl($folder) } else { $folder.GetAccessControl() }
+            if ($acl.AreAccessRulesProtected -or $acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]).Count -gt 0) {
                 $access = [System.Security.AccessControl.AccessControlSections]::Access
                 $security = New-Object System.Security.AccessControl.DirectorySecurity
                 $security.SetSecurityDescriptorSddlForm($acl.GetSecurityDescriptorSddlForm($access), $access)

@@ -192,6 +192,10 @@ If nobody is logged on, user-context updates simply wait.
 - Access denied: the pipe allows Authenticated Users, so a denial usually means the client is not an
   authenticated interactive user (a sandbox, a different logon type, or an AppContainer). Run the
   tray agent as the normal signed-in user.
+- The tray agent runs as administrator: installers up to 1.1.60, started by hand, started it with their
+  own rights, and it then installed per-user applications as administrator too. End it once from an
+  elevated PowerShell (`Stop-Process -Name Arkimentum.AppMonitor.Tray -Force`); the service starts it
+  again with the user's rights.
 - Third-party endpoint protection can block named-pipe access between a service and user
   applications; allow `Arkimentum.AppMonitor.Service.exe` and `Arkimentum.AppMonitor.Tray.exe`.
 - Only one service instance may own the pipe. If you are running `--console` *and* the service, stop

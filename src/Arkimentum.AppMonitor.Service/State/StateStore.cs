@@ -80,7 +80,7 @@ public sealed class StateStore
         var path = PathFor(settings);
         if (!readOnly) DeleteLeftoverTempFiles(path);
         if (!File.Exists(path)) return new ServiceState();
-        try { return Read(path); }
+        try { return Read(path, readOnly); }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Could not load state from {Path}; trying the state before its last save", path);
@@ -92,7 +92,7 @@ public sealed class StateStore
         {
             if (File.Exists(backup))
             {
-                var state = Read(backup);
+                var state = Read(backup, readOnly);
                 // Back in its place at once: a service that stops before its first save must not find no state at all.
                 if (!readOnly && !File.Exists(path))
                 {
@@ -110,16 +110,23 @@ public sealed class StateStore
         return new ServiceState();
     }
 
-    private ServiceState Read(string path)
+    private ServiceState Read(string path, bool readOnly)
     {
         var state = JsonSerializer.Deserialize<ServiceState>(ReadText(path), Json) ?? new ServiceState();
         state.Updates = new Dictionary<string, PendingUpdate>(state.Updates, StringComparer.OrdinalIgnoreCase);
         state.AppPresence = new Dictionary<string, AppPresence>(state.AppPresence, StringComparer.OrdinalIgnoreCase);
         state.InstallHistory = InstallHistory.Normalize(state.InstallHistory);
-        // An install that was in flight when the service stopped cannot be trusted.
-        foreach (var u in state.Updates.Values.Where(u => u.State == UpdateState.Installing)) u.State = UpdateState.Available;
-        // Nor can its progress: it describes an installer that is gone.
-        foreach (var u in state.Updates.Values) Policy.PolicyEngine.ClearInstallProgress(u);
+        foreach (var u in state.Updates.Values)
+        {
+            // An install that was in flight when the service stopped cannot be trusted; one in a user's session may have gone
+            // on without the service, so the next scan has to look first. (Read only, the service that waits for it still runs.)
+            Policy.PolicyEngine.ReleaseInterrupted(u, readOnly ? null : DateTimeOffset.UtcNow);
+            // Nor can its progress: it describes an installer that is gone.
+            Policy.PolicyEngine.ClearInstallProgress(u);
+            // A countdown to a forced close ran on while nobody could see it, or close anything: it is announced again, with
+            // the whole grace period (PolicyEngine.ClearLostCountdown).
+            u.ForceCloseAtUtc = null;
+        }
         _logger.LogInformation("Loaded state from {Path}: {Count} tracked update(s), {Presence} known application(s)",
             path, state.Updates.Count, state.AppPresence.Count);
         return state;

@@ -14,6 +14,9 @@ public class ForcedCloseTests
 {
     private static readonly DateTimeOffset Now = new(2026, 9, 15, 12, 0, 0, TimeSpan.Zero);
 
+    /// <summary>What blocks the update: running since long before any click in these tests.</summary>
+    private static readonly BlockingProcessInfo[] Running = [new() { ProcessName = "app", ProcessId = 100, SessionId = 1, StartedUtc = Now.AddDays(-9) }];
+
     private static PendingUpdate Update(Action<PendingUpdate>? configure = null)
     {
         var u = new PendingUpdate
@@ -40,7 +43,7 @@ public class ForcedCloseTests
     public void The_service_does_not_kill_anything_on_its_own()
     {
         // No user request and no deadline: blocking processes are the user's business, so we keep prompting.
-        Assert.False(PolicyEngine.MayServiceForceClose(Update(), Now));
+        Assert.False(PolicyEngine.MayServiceForceClose(Update(), Now, Running));
     }
 
     [Fact]
@@ -49,8 +52,8 @@ public class ForcedCloseTests
         var u = Update(x => { PolicyEngine.RequestInstall(x); PolicyEngine.RequestForcedClose(x, Now); });
 
         Assert.Equal(Now, u.ForceCloseRequestedUtc);
-        Assert.True(PolicyEngine.MayServiceForceClose(u, Now));
-        Assert.True(PolicyEngine.MayServiceForceClose(u, Now.AddMinutes(30)));
+        Assert.True(PolicyEngine.MayServiceForceClose(u, Now, Running));
+        Assert.True(PolicyEngine.MayServiceForceClose(u, Now.AddMinutes(30), Running));
     }
 
     [Fact]
@@ -58,8 +61,8 @@ public class ForcedCloseTests
     {
         var u = Update(x => PolicyEngine.RequestForcedClose(x, Now));
 
-        Assert.True(PolicyEngine.MayServiceForceClose(u, Now + PolicyEngine.ForceCloseRequestWindow));
-        Assert.False(PolicyEngine.MayServiceForceClose(u, Now + PolicyEngine.ForceCloseRequestWindow + TimeSpan.FromMinutes(1)));
+        Assert.True(PolicyEngine.MayServiceForceClose(u, Now + PolicyEngine.ForceCloseRequestWindow, Running));
+        Assert.False(PolicyEngine.MayServiceForceClose(u, Now + PolicyEngine.ForceCloseRequestWindow + TimeSpan.FromMinutes(1), Running));
     }
 
     [Fact]
@@ -73,8 +76,8 @@ public class ForcedCloseTests
             x.ForceCloseAtUtc = Now.AddMinutes(10);
         });
 
-        Assert.False(PolicyEngine.MayServiceForceClose(u, Now));
-        Assert.True(PolicyEngine.MayServiceForceClose(u, Now.AddMinutes(10)));
+        Assert.False(PolicyEngine.MayServiceForceClose(u, Now, Running));
+        Assert.True(PolicyEngine.MayServiceForceClose(u, Now.AddMinutes(10), Running));
     }
 
     [Fact]
@@ -88,7 +91,7 @@ public class ForcedCloseTests
             x.ForceCloseAtUtc = Now.AddMinutes(-30);
         });
 
-        Assert.False(PolicyEngine.MayServiceForceClose(u, Now));
+        Assert.False(PolicyEngine.MayServiceForceClose(u, Now, Running));
     }
 
     [Fact]
@@ -102,7 +105,7 @@ public class ForcedCloseTests
             x.ForceCloseAtUtc = Now.AddMinutes(-1);
         });
 
-        Assert.False(PolicyEngine.MayServiceForceClose(u, Now));
+        Assert.False(PolicyEngine.MayServiceForceClose(u, Now, Running));
     }
 
     [Theory]
@@ -112,7 +115,7 @@ public class ForcedCloseTests
     {
         var u = Update(x => { x.ForceCloseRequestedUtc = Now; x.State = state; });
 
-        Assert.False(PolicyEngine.MayServiceForceClose(u, Now));
+        Assert.False(PolicyEngine.MayServiceForceClose(u, Now, Running));
     }
 
     // ---------------------------------------------------------------- the flag's lifetime
@@ -209,7 +212,7 @@ public class ForcedCloseTests
         var back = Assert.IsType<InstallNowMessage>(IpcJson.Deserialize(line));
 
         Assert.False(back.CloseBlockingProcesses);
-        Assert.False(PolicyEngine.MayServiceForceClose(Update(), Now));
+        Assert.False(PolicyEngine.MayServiceForceClose(Update(), Now, Running));
     }
 
     [Fact]
@@ -295,7 +298,7 @@ public class ForcedCloseTests
         Assert.Null(back.ForceCloseRequestedUtc);
         Assert.Empty(back.BlockingDetails);
         Assert.Equal(["pwsh"], back.BlockingProcesses);
-        Assert.False(PolicyEngine.MayServiceForceClose(back, Now));
+        Assert.False(PolicyEngine.MayServiceForceClose(back, Now, Running));
     }
 
     [Fact]

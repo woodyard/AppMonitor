@@ -75,6 +75,7 @@ if (startup.AuthConfig is { } authConfig)
         return new AdminApiClient(new HttpClient(handler) { BaseAddress = new Uri(startup.ApiBaseUrl) });
     });
     builder.Services.AddScoped<OrganizationState>();
+    builder.Services.AddScoped<DraftStore>();
     builder.Services.AddScoped<ConfigWorkspace>();
 }
 

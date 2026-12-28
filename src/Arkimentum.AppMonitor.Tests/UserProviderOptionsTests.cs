@@ -35,6 +35,13 @@ public class UserProviderOptionsTests
         Assert.False(prefetch.WebSourcesEnabled);
     }
 
+    [Fact]
+    public void An_install_carries_the_setting_for_unknown_versions_and_an_older_service_means_off()
+    {
+        Assert.True(UserProviderOptions.ForInstall(new RunUserInstallMessage { Update = Update(), WingetIncludeUnknown = true }, "d", "l").WingetIncludeUnknown);
+        Assert.False(UserProviderOptions.ForInstall(new RunUserInstallMessage { Update = Update() }, "d", "l").WingetIncludeUnknown);
+    }
+
     [Theory]
     [InlineData(null)]
     [InlineData("")]

@@ -8,6 +8,7 @@ using System.Text.Json.Serialization;
 using Arkimentum.AppMonitor.Cloud;
 using Arkimentum.AppMonitor.Ipc;
 using Arkimentum.AppMonitor.Models;
+using Arkimentum.AppMonitor.Networking;
 using Arkimentum.AppMonitor.Security;
 using Arkimentum.AppMonitor.Versioning;
 using Microsoft.Extensions.Logging;
@@ -19,7 +20,7 @@ public enum AgentUpdateAction
 {
     /// <summary>No feed configured and no cloud mirror available, or AgentAutoUpdate is off for a scheduled check.</summary>
     Disabled,
-    /// <summary>The feed could not be read (network, malformed manifest, missing asset).</summary>
+    /// <summary>The feed could not be read (network, malformed manifest, missing asset) or is refused (not https).</summary>
     NoManifest,
     /// <summary>The published version is not newer than the running one.</summary>
     UpToDate,
@@ -37,6 +38,8 @@ public enum AgentUpdateAction
     Launched,
     /// <summary>--user-config testing mode: everything was verified but the installer was not started.</summary>
     WouldLaunch,
+    /// <summary>A scheduled update to a release that failed on this device before; it is tried again later (<see cref="AgentUpdater.RetryDelay"/>).</summary>
+    BackedOff,
 }
 
 /// <param name="Action">Outcome of the check or update.</param>
@@ -45,7 +48,13 @@ public enum AgentUpdateAction
 /// <param name="PackageDirectory">Where the package was downloaded and extracted, when it got that far.</param>
 public sealed record AgentUpdateOutcome(AgentUpdateAction Action, string Reason, ReleaseManifest? Manifest = null, string? PackageDirectory = null)
 {
-    public bool UpdateAvailable => Action is AgentUpdateAction.UpdateAvailable or AgentUpdateAction.Launched or AgentUpdateAction.WouldLaunch;
+    /// <summary>With <see cref="AgentUpdateAction.BackedOff"/>: when the schedule tries the release again.</summary>
+    public DateTimeOffset? NotBeforeUtc { get; init; }
+    /// <summary>The failure has been counted and has an event of its own; whoever asked for the update need not report it again.</summary>
+    public bool FailureRecorded { get; init; }
+
+    // Backed off counts: the release is there, and a person may still ask for it.
+    public bool UpdateAvailable => Action is AgentUpdateAction.UpdateAvailable or AgentUpdateAction.Launched or AgentUpdateAction.WouldLaunch or AgentUpdateAction.BackedOff;
     public override string ToString() => $"{Action}: {Reason}";
 }
 
@@ -57,6 +66,28 @@ public sealed class AgentUpdateMarker
     public DateTimeOffset StartedUtc { get; set; }
     public string? PackageDirectory { get; set; }
     public string? Reason { get; set; }
+    /// <summary>
+    /// The installer's process and when it started, added once it runs: with them the attempt is judged as soon as the
+    /// installer has ended. Missing in a marker of an agent up to 1.1.60, or when the service was stopped before it could
+    /// add them; the attempt then counts as under way for half an hour.
+    /// </summary>
+    public int? InstallerProcessId { get; set; }
+    public DateTimeOffset? InstallerStartedUtc { get; set; }
+}
+
+/// <summary>
+/// The release that last failed to install on this device, in <c>update-failure.json</c>: every failed attempt restarts the
+/// service, so neither the count nor the time could be kept in memory.
+/// </summary>
+public sealed class AgentUpdateFailure
+{
+    public required string FromVersion { get; set; }
+    public required string ToVersion { get; set; }
+    public int Failures { get; set; }
+    public DateTimeOffset LastFailedUtc { get; set; }
+    public string? Message { get; set; }
+    /// <summary>False when a command-line run found the failure: it sends no reports, so the service does it.</summary>
+    public bool Reported { get; set; }
 }
 
 public sealed class AgentUpdaterOptions
@@ -68,6 +99,8 @@ public sealed class AgentUpdaterOptions
     public HttpMessageHandler? Handler { get; init; }
     /// <summary>The service's own folder; the tray agent's files are installed next to it (<c>..\Tray</c>).</summary>
     public string ServiceDirectory { get; init; } = AppContext.BaseDirectory;
+    /// <summary>How long the package download may stay silent before the update fails; the scan lock is held meanwhile.</summary>
+    public TimeSpan DownloadIdleTimeout { get; init; } = BodyReader.DefaultIdleTimeout;
 }
 
 /// <summary>
@@ -102,11 +135,14 @@ public interface IAgentSelfUpdate
 public sealed class AgentUpdater : IAgentSelfUpdate
 {
     private const string MarkerFileName = "update-pending.json";
+    private const string FailureFileName = "update-failure.json";
     private const string UpdatesFolderName = "AgentUpdates";
     private const int KeepPackageFolders = 2;
     private static readonly TimeSpan MarkerTimeout = TimeSpan.FromMinutes(30);
     /// <summary>How far ahead of the clock a marker may be and still count: the clock may be corrected while the agent restarts.</summary>
     private static readonly TimeSpan MarkerClockTolerance = TimeSpan.FromMinutes(5);
+    /// <summary>An installer still running after this long hangs, and no longer keeps the next attempt out.</summary>
+    private static readonly TimeSpan InstallerTimeout = TimeSpan.FromHours(24);
 
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     {
@@ -120,6 +156,10 @@ public sealed class AgentUpdater : IAgentSelfUpdate
     private readonly UpdateCoordinator _coordinator;
     private readonly AgentUpdaterOptions _options;
     private readonly SemaphoreSlim _gate = new(1, 1);
+    /// <summary>Held while the last attempt is judged: the sync loop and an update somebody asked for may both do it, and it counts once.</summary>
+    private readonly object _attemptLock = new();
+    /// <summary>The attempt judged last, in case its marker cannot be deleted.</summary>
+    private DateTimeOffset? _judgedStartUtc;
 
     // Last-outcome memory, so a client (tray, admin console) can be told what the updater knows without running a
     // check of its own. Only ever read and written under _statusLock; nothing in the update mechanics depends on it.
@@ -142,11 +182,18 @@ public sealed class AgentUpdater : IAgentSelfUpdate
     /// <summary>Set by the cloud sync service: asks the cloud API for its release mirror when no feed URL is configured.</summary>
     public Func<string, CancellationToken, Task<ReleaseManifest?>>? CloudManifestResolver { get; set; }
 
+    /// <summary>
+    /// False in the command-line modes, set by the cloud sync service: an event recorded there is never sent, so the outcome
+    /// of the last attempt is left for the service to report.
+    /// </summary>
+    public bool ReportsEvents { get; set; } = true;
+
     /// <summary>The running agent's informational version.</summary>
     public string CurrentVersion => UpdateCoordinator.ServiceVersion;
 
     public string UpdatesRoot => Path.Combine(_options.StateDirectory, UpdatesFolderName);
     public string MarkerPath => Path.Combine(_options.StateDirectory, MarkerFileName);
+    public string FailurePath => Path.Combine(_options.StateDirectory, FailureFileName);
 
     /// <summary>
     /// What the last check or update concluded, for the state snapshot the service sends to tray agents and to the
@@ -167,7 +214,7 @@ public sealed class AgentUpdater : IAgentSelfUpdate
                     LastCheckUtc = _lastCheckUtc,
                     // Only the outcomes that mean "the check could not conclude" become an error the user sees; being
                     // pinned, on another channel or simply up to date is not an error.
-                    LastError = _lastOutcome?.Action is AgentUpdateAction.Failed or AgentUpdateAction.NoManifest or AgentUpdateAction.Disabled
+                    LastError = _lastOutcome?.Action is AgentUpdateAction.Failed or AgentUpdateAction.NoManifest or AgentUpdateAction.Disabled or AgentUpdateAction.BackedOff
                         ? _lastOutcome.Reason
                         : null,
                     Enabled = _settings.Current.AgentAutoUpdate,
@@ -206,11 +253,17 @@ public sealed class AgentUpdater : IAgentSelfUpdate
     /// <summary>
     /// Pure policy: does <paramref name="manifest"/> apply to a device running <paramref name="currentVersion"/>?
     /// Channel must match, <paramref name="targetVersion"/> (AgentTargetVersion) is never exceeded, and being below
-    /// <see cref="ReleaseManifest.MinimumSupportedVersion"/> is a warning, not a blocker.
+    /// <see cref="ReleaseManifest.MinimumSupportedVersion"/> is a warning, not a blocker. A manifest whose package is not
+    /// fetched over https is refused here, wherever the manifest came from (feed or cloud API).
     /// </summary>
     public static AgentUpdateOutcome Decide(ReleaseManifest? manifest, string currentVersion, string? targetVersion, string? channel, ILogger? logger = null)
     {
         if (manifest is null) return new AgentUpdateOutcome(AgentUpdateAction.NoManifest, "No release manifest could be resolved");
+        if (!ReleaseFeed.IsHttps(manifest.PackageUrl))
+        {
+            logger?.LogWarning("Agent update: the manifest of {Version} is refused because its packageUrl '{Package}' is not https", manifest.Version, manifest.PackageUrl);
+            return new AgentUpdateOutcome(AgentUpdateAction.NoManifest, $"The release manifest of {manifest.Version} is refused: its packageUrl must be https");
+        }
 
         var wanted = string.IsNullOrWhiteSpace(channel) ? "stable" : channel.Trim();
         var published = string.IsNullOrWhiteSpace(manifest.Channel) ? "stable" : manifest.Channel.Trim();
@@ -276,7 +329,7 @@ public sealed class AgentUpdater : IAgentSelfUpdate
     // Resolve / check / update
     // =================================================================================================================
 
-    /// <summary>Resolves the manifest from the configured feed, or from the cloud API when no feed URL is set.</summary>
+    /// <summary>Resolves the manifest from the configured feed, or from the cloud API's mirror (<see cref="FeedKind.None"/>: the keyword "cloud").</summary>
     public async Task<ReleaseManifest?> ResolveManifestAsync(AgentSettings settings, CancellationToken ct) =>
         (await ResolveManifestWithReasonAsync(settings, ct).ConfigureAwait(false)).Manifest;
 
@@ -284,7 +337,7 @@ public sealed class AgentUpdater : IAgentSelfUpdate
     private async Task<(ReleaseManifest? Manifest, string? Problem)> ResolveManifestWithReasonAsync(AgentSettings settings, CancellationToken ct)
     {
         var channel = string.IsNullOrWhiteSpace(settings.AgentUpdateChannel) ? "stable" : settings.AgentUpdateChannel.Trim();
-        if (!string.IsNullOrWhiteSpace(settings.AgentUpdateFeedUrl))
+        if (ReleaseFeed.Classify(settings.AgentUpdateFeedUrl) != FeedKind.None)
         {
             using var feed = new ReleaseFeed(_logger, _options.Handler, settings.ProxyUrl);
             var manifest = await feed.ResolveAsync(settings.AgentUpdateFeedUrl, ct).ConfigureAwait(false);
@@ -292,7 +345,13 @@ public sealed class AgentUpdater : IAgentSelfUpdate
         }
         if (CloudManifestResolver is not null && settings.CloudConfigured)
         {
-            _logger.LogInformation("Agent update: no AgentUpdateFeedUrl configured; asking the cloud API for the {Channel} release", channel);
+            // The cloud client accepts http for a server on this machine; what the package is taken from may not be, as for a feed.
+            if (!ReleaseFeed.IsHttps(settings.CloudServerUrl))
+            {
+                _logger.LogWarning("Agent update: the cloud API's release mirror at {Url} is not https; not reading it", settings.CloudServerUrl);
+                return (null, $"the cloud API's release mirror is not read because CloudServerUrl '{settings.CloudServerUrl}' is not https");
+            }
+            _logger.LogInformation("Agent update: AgentUpdateFeedUrl is '{Feed}'; asking the cloud API for the {Channel} release", settings.AgentUpdateFeedUrl, channel);
             return (await CloudManifestResolver(channel, ct).ConfigureAwait(false), null);
         }
         return (null, null);
@@ -306,8 +365,9 @@ public sealed class AgentUpdater : IAgentSelfUpdate
     private async Task<AgentUpdateOutcome> CheckCoreAsync(string reason, string? targetVersionOverride, CancellationToken ct)
     {
         var settings = _settings.Current;
-        if (string.IsNullOrWhiteSpace(settings.AgentUpdateFeedUrl) && !(settings.CloudConfigured && CloudManifestResolver is not null))
-            return new AgentUpdateOutcome(AgentUpdateAction.Disabled, "No AgentUpdateFeedUrl is configured and the cloud connection is not available");
+        var fromCloud = ReleaseFeed.Classify(settings.AgentUpdateFeedUrl) == FeedKind.None;
+        if (fromCloud && !(settings.CloudConfigured && CloudManifestResolver is not null))
+            return new AgentUpdateOutcome(AgentUpdateAction.Disabled, "AgentUpdateFeedUrl asks for the cloud API's release mirror, but the cloud connection is not configured");
 
         _logger.LogInformation("Agent update check ({Reason}): running {Current}, channel {Channel}{Target}", reason, CurrentVersion,
             string.IsNullOrWhiteSpace(settings.AgentUpdateChannel) ? "stable" : settings.AgentUpdateChannel,
@@ -322,6 +382,10 @@ public sealed class AgentUpdater : IAgentSelfUpdate
             _logger.LogWarning(ex, "Agent update: could not read the release feed {Url}", settings.AgentUpdateFeedUrl);
             return new AgentUpdateOutcome(AgentUpdateAction.NoManifest, "The release feed could not be read: " + ex.Message);
         }
+        // The API has answered: nobody has published a release there. Unlike a feed that cannot be read, asking again in a
+        // minute, with scans and installs held for it after the start, changes nothing.
+        if (fromCloud && manifest is null && problem is null)
+            return new AgentUpdateOutcome(AgentUpdateAction.Disabled, "The cloud API's release mirror offers no release for this device's channel");
 
         var outcome = Decide(manifest, CurrentVersion, targetVersionOverride ?? settings.AgentTargetVersion, settings.AgentUpdateChannel, _logger);
         // "No release manifest could be resolved" alone sent the user to the service log; the tray shows the reason.
@@ -332,11 +396,26 @@ public sealed class AgentUpdater : IAgentSelfUpdate
     }
 
     /// <summary>
-    /// The full pipeline: resolve, decide, download, verify SHA-256, extract, and hand over to the release's installer.
-    /// Safe to call concurrently - only one run at a time; never throws. Waits for a running scan and keeps scans out
-    /// meanwhile; once the installer is started they stay held until the restart (<see cref="ReplacementUnderway"/>).
+    /// An update somebody asked for (tray, console, command line): the full pipeline, also for a release that has failed
+    /// here before. Safe to call concurrently - only one run at a time; never throws. Waits for a running scan and keeps
+    /// scans out meanwhile; once the installer is started they stay held until the restart (<see cref="ReplacementUnderway"/>).
     /// </summary>
-    public async Task<AgentUpdateOutcome> UpdateAsync(string reason, string? targetVersionOverride, CancellationToken ct)
+    public Task<AgentUpdateOutcome> UpdateAsync(string reason, string? targetVersionOverride, CancellationToken ct) =>
+        UpdateAsync(reason, targetVersionOverride, scheduled: false, installerStarting: null, ct);
+
+    /// <summary>
+    /// As <see cref="UpdateAsync(string, string?, CancellationToken)"/>; <paramref name="installerStarting"/> runs right before
+    /// the installer is started, which may end this process at any moment after that.
+    /// </summary>
+    public Task<AgentUpdateOutcome> UpdateAsync(string reason, string? targetVersionOverride, Action installerStarting, CancellationToken ct) =>
+        UpdateAsync(reason, targetVersionOverride, scheduled: false, installerStarting, ct);
+
+    /// <summary>The update on the timer: leaves a release that failed on this device alone until its waiting time is over (<see cref="HeldUntil"/>).</summary>
+    public Task<AgentUpdateOutcome> UpdateScheduledAsync(CancellationToken ct) =>
+        UpdateAsync("scheduled", null, scheduled: true, installerStarting: null, ct);
+
+    /// <summary>The full pipeline: resolve, decide, download, verify SHA-256, extract, and hand over to the release's installer.</summary>
+    private async Task<AgentUpdateOutcome> UpdateAsync(string reason, string? targetVersionOverride, bool scheduled, Action? installerStarting, CancellationToken ct)
     {
         if (!await _gate.WaitAsync(0, ct).ConfigureAwait(false))
             return new AgentUpdateOutcome(AgentUpdateAction.Blocked, "An agent update is already running");
@@ -346,7 +425,7 @@ public sealed class AgentUpdater : IAgentSelfUpdate
         try
         {
             return Remember(await _coordinator.ExclusiveOfScansAsync($"Agent update ({reason})",
-                () => UpdateCoreAsync(reason, targetVersionOverride, ct), ct).ConfigureAwait(false));
+                () => UpdateCoreAsync(reason, targetVersionOverride, scheduled, installerStarting, ct), ct).ConfigureAwait(false));
         }
         finally
         {
@@ -365,10 +444,12 @@ public sealed class AgentUpdater : IAgentSelfUpdate
         }
     }
 
-    private async Task<AgentUpdateOutcome> UpdateCoreAsync(string reason, string? targetVersionOverride, CancellationToken ct)
+    private async Task<AgentUpdateOutcome> UpdateCoreAsync(string reason, string? targetVersionOverride, bool scheduled, Action? installerStarting, CancellationToken ct)
     {
         try
         {
+            // Before the marker of the last attempt can be overwritten by this one's.
+            SettleLastAttempt();
             var outcome = await CheckCoreAsync(reason, targetVersionOverride, ct).ConfigureAwait(false);
             if (outcome.Action != AgentUpdateAction.UpdateAvailable) return outcome;
             var manifest = outcome.Manifest!;
@@ -380,8 +461,14 @@ public sealed class AgentUpdater : IAgentSelfUpdate
                 _logger.LogInformation("Agent update to {Version} postponed: {App} is being installed", manifest.Version, installing);
                 return outcome with { Action = AgentUpdateAction.Blocked, Reason = $"{installing} is being installed; the agent update is postponed" };
             }
-            if (File.Exists(MarkerPath) && ReadMarker() is { } pending && IsMarkerCurrent(pending.StartedUtc, DateTimeOffset.UtcNow))
+            if (File.Exists(MarkerPath) && ReadMarker() is { } pending && !IsAttemptOver(pending, DateTimeOffset.UtcNow))
                 return outcome with { Action = AgentUpdateAction.Blocked, Reason = $"An update to {pending.ToVersion} started {pending.StartedUtc:u} is still in progress" };
+            if (scheduled && ReadFailure() is { } failure && HeldUntil(failure, CurrentVersion, manifest.Version, DateTimeOffset.UtcNow) is { } until)
+            {
+                var held = $"The update to {manifest.Version} failed {Times(failure.Failures)}, last {failure.LastFailedUtc:u}; it is tried again after {until:u}, or when somebody asks for it";
+                _logger.LogInformation("Agent update: {Reason}", held);
+                return outcome with { Action = AgentUpdateAction.BackedOff, Reason = held, NotBeforeUtc = until };
+            }
 
             // From here the agent is being replaced: clients see "Updating to <this manifest's version>" straight away.
             lock (_statusLock)
@@ -408,7 +495,7 @@ public sealed class AgentUpdater : IAgentSelfUpdate
                         manifest.PackageUrl, manifest.Sha256, sha);
                     package.Dispose();
                     DiscardPackage(directory);
-                    return outcome with { Action = AgentUpdateAction.Failed, Reason = "SHA-256 of the downloaded package does not match the manifest" };
+                    return Fail(outcome, "SHA-256 of the downloaded package does not match the manifest");
                 }
                 _logger.LogInformation("Agent update: downloaded {Package} ({Bytes} bytes) to {Path}; SHA-256 verified",
                     manifest.PackageUrl, package.Length, zipPath);
@@ -421,7 +508,7 @@ public sealed class AgentUpdater : IAgentSelfUpdate
                     _logger.LogError("Agent update: the package {Path} does not contain Install-ArkimentumAppMonitor.ps1 and Service\\Arkimentum.AppMonitor.Service.exe; the update is abandoned", zipPath);
                     package.Dispose();
                     DiscardPackage(directory);
-                    return outcome with { Action = AgentUpdateAction.Failed, Reason = "The release package is not a complete AppMonitor release" };
+                    return Fail(outcome, "The release package is not a complete AppMonitor release");
                 }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { DiscardPackage(directory); throw; }
@@ -443,14 +530,15 @@ public sealed class AgentUpdater : IAgentSelfUpdate
                 return outcome with { Action = AgentUpdateAction.Blocked, Reason = $"{begun} is being installed; the agent update is postponed" };
             }
 
-            WriteMarker(new AgentUpdateMarker
+            var marker = new AgentUpdateMarker
             {
                 FromVersion = CurrentVersion,
                 ToVersion = manifest.Version,
                 StartedUtc = DateTimeOffset.UtcNow,
                 PackageDirectory = directory,
                 Reason = reason,
-            });
+            };
+            WriteMarker(marker);
             CleanOldPackages(directory);
 
             if (_options.DryRun)
@@ -462,11 +550,13 @@ public sealed class AgentUpdater : IAgentSelfUpdate
                 return outcome with { Action = AgentUpdateAction.WouldLaunch, Reason = $"Verified {manifest.Version} in {directory}; the installer is not started in testing mode", PackageDirectory = directory };
             }
 
-            if (!LaunchInstaller(directory, out var error))
+            installerStarting?.Invoke();
+            if (!LaunchInstaller(directory, marker, out var error))
             {
                 TryDelete(MarkerPath);
-                return outcome with { Action = AgentUpdateAction.Failed, Reason = "The installer could not be started: " + error, PackageDirectory = directory };
+                return Fail(outcome, "The installer could not be started: " + error) with { PackageDirectory = directory };
             }
+            WriteMarker(marker);   // now with the installer's process
             _coordinator.RecordEvent(ReportedEventKind.AgentUpdated, null, $"Agent update to {manifest.Version} started ({reason})", CurrentVersion, manifest.Version);
             return outcome with { Action = AgentUpdateAction.Launched, Reason = $"Installer for {manifest.Version} started; the service is about to restart", PackageDirectory = directory };
         }
@@ -514,7 +604,7 @@ public sealed class AgentUpdater : IAgentSelfUpdate
     private async Task DownloadAsync(ReleaseManifest manifest, string zipPath, CancellationToken ct)
     {
         var origin = new Uri(manifest.PackageUrl, UriKind.Absolute).GetLeftPart(UriPartial.Authority);
-        using var client = new CloudClient(_loggerFactory.CreateLogger<CloudClient>(), origin, _settings.Current.ProxyUrl, _options.Handler);
+        using var client = new CloudClient(_loggerFactory.CreateLogger<CloudClient>(), origin, _settings.Current.ProxyUrl, _options.Handler) { DownloadIdleTimeout = _options.DownloadIdleTimeout };
         var progress = new Progress<string>(line => _logger.LogDebug("Agent update: {Line}", line));
         _logger.LogInformation("Agent update: downloading {Package} to {Path}", manifest.PackageUrl, zipPath);
         await client.DownloadAsync(manifest.PackageUrl, zipPath, progress, ct).ConfigureAwait(false);
@@ -533,7 +623,7 @@ public sealed class AgentUpdater : IAgentSelfUpdate
     /// the install folder and starts the service again. cmd.exe only provides the output redirection to install.log -
     /// redirecting the pipes here would break the moment this process is stopped by the script itself.
     /// </summary>
-    private bool LaunchInstaller(string directory, out string? error)
+    private bool LaunchInstaller(string directory, AgentUpdateMarker marker, out string? error)
     {
         var script = Path.Combine(directory, "Install-ArkimentumAppMonitor.ps1");
         var log = Path.Combine(directory, "install.log");
@@ -554,7 +644,12 @@ public sealed class AgentUpdater : IAgentSelfUpdate
             var process = Process.Start(psi);
             _logger.LogWarning("Agent update: started the installer (pid {Pid}) from {Directory}; this service will be stopped and replaced. Output goes to {Log}",
                 process?.Id, directory, log);
-            process?.Dispose();
+            if (process is not null)
+            {
+                try { (marker.InstallerProcessId, marker.InstallerStartedUtc) = (process.Id, process.StartTime.ToUniversalTime()); }
+                catch (Exception ex) { _logger.LogDebug(ex, "Agent update: the installer's process could not be read; its marker counts by age"); }
+                process.Dispose();
+            }
             error = null;
             return true;
         }
@@ -571,42 +666,195 @@ public sealed class AgentUpdater : IAgentSelfUpdate
     // =================================================================================================================
 
     /// <summary>
-    /// Called once at start: reports the outcome of an update that was launched before the last stop. A version that
-    /// moved is logged (and reported) as AgentUpdated; a marker older than 30 minutes with an unchanged version is a
-    /// failed update.
+    /// Called once at start: reports the outcome of an update that was launched before the last stop (see
+    /// <see cref="SettleLastAttempt"/>), or says that it is still in progress.
     /// </summary>
     public void ProcessStartupMarker()
     {
-        var marker = ReadMarker();
-        if (marker is null) return;
+        SettleLastAttempt();
+        if (ReadMarker() is { } marker && ReportsEvents)
+            _logger.LogInformation("Agent update to {To} is still in progress (started {Started:u})", marker.ToVersion, marker.StartedUtc);
+    }
+
+    /// <summary>
+    /// Judges the attempt the marker stands for, once. A version that moved is logged (and reported) as AgentUpdated; an
+    /// attempt that is over (<see cref="IsAttemptOver(AgentUpdateMarker, DateTimeOffset)"/>) with an unchanged version is a
+    /// failed update: counted, reported and backed off from. Nothing happens while it is under way. The cloud sync loop calls
+    /// this on every tick, because an installer that gives up before it stops the service leaves this very process running.
+    /// Returns whether a failure was found.
+    /// </summary>
+    public bool SettleLastAttempt()
+    {
+        bool failed;
+        lock (_attemptLock)
+        {
+            failed = JudgeMarker();
+            if (ReportsEvents) ReportFailure();
+        }
+        if (!failed) return false;
+        bool cleared;
+        lock (_statusLock)
+        {
+            // The installer has ended and this service was not replaced: nothing is in progress any more.
+            cleared = _inProgress && _launchedUtc is not null;
+            if (cleared) (_inProgress, _launchedUtc) = (false, null);
+        }
+        if (cleared) _ = BroadcastStatusAsync();
+        return true;
+    }
+
+    private bool JudgeMarker()
+    {
+        if (!File.Exists(MarkerPath) || ReadMarker() is not { } marker) return false;
+        if (_judgedStartUtc == marker.StartedUtc) return false;   // its file could not be deleted
         // A repair (DecideRepair: the release the service runs, installed again) is done once the tray's files match.
         if (VersionComparer.Compare(marker.FromVersion, marker.ToVersion) == 0
             && VersionComparer.Compare(CurrentVersion, marker.ToVersion) == 0
             && InstalledTrayVersion(_options.ServiceDirectory) is { } tray
             && VersionComparer.Compare(tray, CurrentVersion) == 0)
         {
+            if (!ReportsEvents) return false;
+            _judgedStartUtc = marker.StartedUtc;
             _logger.LogInformation("Agent files repaired: the tray agent is {Version} again, like the service (started {Started:u})", CurrentVersion, marker.StartedUtc);
             _coordinator.RecordEvent(ReportedEventKind.AgentUpdated, null, $"Agent files repaired ({CurrentVersion}): the tray agent had been left on another release", marker.FromVersion, CurrentVersion);
+            TryDelete(FailurePath);
             TryDelete(MarkerPath);
-            return;
+            return false;
         }
         if (VersionComparer.Compare(CurrentVersion, marker.ToVersion) >= 0 && !CurrentVersion.Equals(marker.FromVersion, StringComparison.OrdinalIgnoreCase))
         {
+            if (!ReportsEvents) return false;
+            _judgedStartUtc = marker.StartedUtc;
             _logger.LogInformation("Agent updated: {From} -> {To} (started {Started:u}, {Reason})", marker.FromVersion, CurrentVersion, marker.StartedUtc, marker.Reason ?? "scheduled");
             _coordinator.RecordEvent(ReportedEventKind.AgentUpdated, null, $"Agent updated to {CurrentVersion}", marker.FromVersion, CurrentVersion);
+            TryDelete(FailurePath);
             TryDelete(MarkerPath);
-            return;
+            return false;
         }
-        if (!IsMarkerCurrent(marker.StartedUtc, DateTimeOffset.UtcNow))
+        if (!IsAttemptOver(marker, DateTimeOffset.UtcNow)) return false;
+        _judgedStartUtc = marker.StartedUtc;
+        var log = marker.PackageDirectory is null ? "the AgentUpdates folder" : Path.Combine(marker.PackageDirectory, "install.log");
+        _logger.LogError("Agent update to {To} failed: the installer started {Started:u} has ended or timed out, and the agent is still {Current}. See {Log}",
+            marker.ToVersion, marker.StartedUtc, CurrentVersion, log);
+        CountFailure(marker.ToVersion, $"the installer did not finish; see {log}");
+        TryDelete(MarkerPath);
+        return true;
+    }
+
+    // =================================================================================================================
+    // Failed releases
+    // =================================================================================================================
+
+    /// <summary>
+    /// How long the schedule leaves a release alone that has failed <paramref name="failures"/> times in a row. Every attempt
+    /// downloads the package and most of them stop the service, so the wait grows to a day. Pure.
+    /// </summary>
+    public static TimeSpan RetryDelay(int failures) => TimeSpan.FromHours(failures switch { <= 1 => 1, 2 => 4, 3 => 12, _ => 24 });
+
+    /// <summary>
+    /// Until when the schedule does not try <paramref name="offered"/>, or null when it may. Only the very update that failed is
+    /// held: another release, or the same one from another version (the repair of an update that got halfway), is a new case.
+    /// A failure in the future says nothing, as with a marker (<see cref="IsMarkerCurrent"/>). Pure.
+    /// </summary>
+    public static DateTimeOffset? HeldUntil(AgentUpdateFailure failure, string current, string offered, DateTimeOffset now)
+    {
+        if (VersionComparer.Compare(failure.ToVersion, offered) != 0 || VersionComparer.Compare(failure.FromVersion, current) != 0) return null;
+        if (failure.LastFailedUtc - now > MarkerClockTolerance) return null;
+        var until = failure.LastFailedUtc + RetryDelay(failure.Failures);
+        return until > now ? until : null;
+    }
+
+    private static string Times(int count) => count == 1 ? "once" : $"{count} times";
+
+    /// <summary>An attempt that ended before the installer ran, but would end the same way again: counted and reported like any other.</summary>
+    private AgentUpdateOutcome Fail(AgentUpdateOutcome outcome, string reason)
+    {
+        lock (_attemptLock)
         {
-            _logger.LogError("Agent update to {To} failed: the agent is still {Current} more than {Minutes} minutes after the installer was started ({Started:u}). See {Log}",
-                marker.ToVersion, CurrentVersion, (int)MarkerTimeout.TotalMinutes, marker.StartedUtc,
-                marker.PackageDirectory is null ? "the AgentUpdates folder" : Path.Combine(marker.PackageDirectory, "install.log"));
-            _coordinator.RecordEvent(ReportedEventKind.AgentUpdated, null, $"Agent update to {marker.ToVersion} failed; still running {CurrentVersion}", marker.FromVersion, marker.ToVersion);
-            TryDelete(MarkerPath);
-            return;
+            CountFailure(outcome.Manifest!.Version, reason);
+            if (ReportsEvents) ReportFailure();
         }
-        _logger.LogInformation("Agent update to {To} is still in progress (started {Started:u})", marker.ToVersion, marker.StartedUtc);
+        return outcome with { Action = AgentUpdateAction.Failed, Reason = reason, FailureRecorded = true };
+    }
+
+    private void CountFailure(string version, string message)
+    {
+        var last = ReadFailure();
+        var again = last is not null && VersionComparer.Compare(last.ToVersion, version) == 0 && VersionComparer.Compare(last.FromVersion, CurrentVersion) == 0;
+        var failure = new AgentUpdateFailure
+        {
+            FromVersion = CurrentVersion,
+            ToVersion = version,
+            Failures = again ? last!.Failures + 1 : 1,
+            LastFailedUtc = DateTimeOffset.UtcNow,
+            Message = message,
+        };
+        // A full disk may be why the update failed, and is no reason to keep quiet about it.
+        if (!WriteFailure(failure) && ReportsEvents) RecordFailureEvent(failure);
+    }
+
+    /// <summary>The event for a failure that has none yet. Marked first, so it is never repeated on every tick.</summary>
+    private void ReportFailure()
+    {
+        if (!File.Exists(FailurePath) || ReadFailure() is not { Reported: false } failure) return;
+        failure.Reported = true;
+        if (WriteFailure(failure)) RecordFailureEvent(failure);
+    }
+
+    private void RecordFailureEvent(AgentUpdateFailure failure) =>
+        _coordinator.RecordEvent(ReportedEventKind.AgentUpdated, null,
+            $"Agent update to {failure.ToVersion} failed ({Times(failure.Failures)}): {failure.Message}; still running {CurrentVersion}. The schedule tries it again after {failure.LastFailedUtc + RetryDelay(failure.Failures):u}",
+            failure.FromVersion, failure.ToVersion);
+
+    public AgentUpdateFailure? ReadFailure()
+    {
+        try { return File.Exists(FailurePath) ? JsonSerializer.Deserialize<AgentUpdateFailure>(File.ReadAllText(FailurePath), Json) : null; }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Agent update: {Path} is unreadable and will be ignored", FailurePath);
+            TryDelete(FailurePath);
+            return null;
+        }
+    }
+
+    private bool WriteFailure(AgentUpdateFailure failure)
+    {
+        try
+        {
+            AtomicFile.Write(FailurePath, JsonSerializer.SerializeToUtf8Bytes(failure, Json));
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Agent update: could not write {Path}; the failed release may be tried again without waiting", FailurePath);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Whether the attempt behind <paramref name="marker"/> is over. When its installer is known, that is when the installer has
+    /// ended, however soon or late (a laptop may sleep through half an hour); without one its age decides. Pure.
+    /// </summary>
+    public static bool IsAttemptOver(DateTimeOffset startedUtc, bool? installerRuns, DateTimeOffset now) => installerRuns switch
+    {
+        true => now - startedUtc >= InstallerTimeout,
+        false => true,
+        null => !IsMarkerCurrent(startedUtc, now),
+    };
+
+    private static bool IsAttemptOver(AgentUpdateMarker marker, DateTimeOffset now) => IsAttemptOver(marker.StartedUtc, InstallerRuns(marker), now);
+
+    /// <summary>Whether the marker's installer still runs, or null when the marker does not name it. The start time tells it from a later process with the same id.</summary>
+    private static bool? InstallerRuns(AgentUpdateMarker marker)
+    {
+        if (marker.InstallerProcessId is not { } id || marker.InstallerStartedUtc is not { } started) return null;
+        try
+        {
+            using var process = Process.GetProcessById(id);
+            return (process.StartTime.ToUniversalTime() - started).Duration() < TimeSpan.FromSeconds(1) && !process.HasExited;
+        }
+        catch (System.ComponentModel.Win32Exception) { return true; }   // a process this account may not ask: --check-update without elevation
+        catch (Exception) { return false; }   // no such process, or it has just ended
     }
 
     /// <summary>

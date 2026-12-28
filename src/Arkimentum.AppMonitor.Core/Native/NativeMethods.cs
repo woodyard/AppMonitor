@@ -125,6 +125,23 @@ public static partial class NativeMethods
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool QueryFullProcessImageNameW(IntPtr process, int flags, [Out] char[] exeName, ref int size);
 
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PROCESS_BASIC_INFORMATION
+    {
+        public IntPtr ExitStatus;
+        public IntPtr PebBaseAddress;
+        public IntPtr AffinityMask;
+        public IntPtr BasePriority;
+        public IntPtr UniqueProcessId;
+        public IntPtr InheritedFromUniqueProcessId;
+    }
+
+    /// <summary>ProcessBasicInformation: the only class asked for, for the parent's pid (.NET's own tree kill reads it the same way).</summary>
+    public const int ProcessBasicInformation = 0;
+
+    [LibraryImport("ntdll.dll")]
+    public static partial int NtQueryInformationProcess(IntPtr process, int informationClass, ref PROCESS_BASIC_INFORMATION information, int size, out int returned);
+
     // ------------------------------------------------------------------ helpers
 
     public static int? GetNamedPipeClientSessionId(SafePipeHandle pipe) =>

@@ -434,19 +434,21 @@ public sealed class OrganizationConfigViewModel : ObservableObject
     public string RestoredBadge => Strings.RestoredFromVersion(_restoredFrom ?? string.Empty);
 
     /// <summary>
-    /// Called by the shell before it leaves an organization editor page, signs out or closes. A confirmed leave really
-    /// discards the edits: left in the editor they would go out with a later publish. False keeps the page open.
+    /// Called by the shell before it leaves an organization editor page, signs out or closes, and by the Connect page before
+    /// it leaves the organization. A confirmed leave really discards the edits: left in the editor they would go out with a
+    /// later publish. False keeps the page open. <paramref name="body"/> says what discards them, when that is not leaving
+    /// the page.
     /// </summary>
-    public bool ConfirmLeave()
+    public bool ConfirmLeave(string? body = null)
     {
         if (!Editor.IsDirty) return true;
-        if (!ConfirmDiscard()) return false;
+        if (!ConfirmDiscard(body)) return false;
         DiscardEdits();
         return true;
     }
 
-    private bool ConfirmDiscard() =>
-        _dialogs.Confirm(Strings.ConfirmDiscardTitle, Strings.ConfirmDiscardOrganizationBody, Strings.Discard, Strings.KeepEditing);
+    private bool ConfirmDiscard(string? body = null) =>
+        _dialogs.Confirm(Strings.ConfirmDiscardTitle, body ?? Strings.ConfirmDiscardOrganizationBody, Strings.Discard, Strings.KeepEditing);
 
     // ---------------------------------------------------------------- change tracking
 

@@ -47,7 +47,7 @@ public static class ProvisioningSnippets
         sb.AppendLine("$ErrorActionPreference = 'Stop'");
         sb.AppendLine();
         sb.AppendLine(@"# Re-launch in the 64-bit host when started from a 32-bit agent, so HKLM\SOFTWARE is not redirected to WOW6432Node.");
-        sb.AppendLine("if ($env:PROCESSOR_ARCHITEW6432 -eq 'AMD64' -and [IntPtr]::Size -eq 4) {");
+        sb.AppendLine("if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {");
         sb.AppendLine("    & \"$env:WINDIR\\SysNative\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath `");
         sb.AppendLine("        -CloudServerUrl $CloudServerUrl -CloudOrganizationId $CloudOrganizationId -CloudEnrollmentKey $CloudEnrollmentKey");
         sb.AppendLine("    exit $LASTEXITCODE");
@@ -103,7 +103,12 @@ public static class ProvisioningSnippets
 
     private static string PsRegistryPath() => "HKLM:\\" + RegistryRoot;
 
-    private static string PsEscape(string value) => value.Replace("'", "''");
+    /// <summary>
+    /// Copy of Core's <c>PowerShellLiteral.EscapeSingleQuoted</c>: PowerShell also ends a single-quoted string at the
+    /// typographic quotes U+2018 to U+201B, so those are doubled as well.
+    /// </summary>
+    private static string PsEscape(string value) =>
+        string.Concat(value.Select(c => c is '\'' or '\u2018' or '\u2019' or '\u201A' or '\u201B' ? new string(c, 2) : c.ToString()));
 
     private static string RegEscape(string value) => value.Replace("\\", "\\\\").Replace("\"", "\\\"");
 }

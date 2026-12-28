@@ -51,7 +51,7 @@ public sealed class HeadlessRunner
 
             var directory = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
-            File.WriteAllText(path, text);
+            File.WriteAllText(path, text, SettingsExporter.FileEncoding(format.Value));
 
             _log.LogInformation("Exported the preference layer to {Path} ({Format}, target {Layer}, replaceApps={Replace}).",
                 path, format, options.Policy ? SettingsLayer.Policy : SettingsLayer.Preference, !options.NoReplaceApps);

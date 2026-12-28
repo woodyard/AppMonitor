@@ -1,6 +1,7 @@
 @inherits LayoutComponentBase
 @implements IDisposable
 @inject OrganizationState Organizations
+@inject AdminApiClient Api
 
 @*
     The shell: a header carrying the wordmark, the organization switcher and the signed-in account, a left rail with
@@ -30,7 +31,7 @@
 
         <div class="shell-main">
             <main class="shell-content">
-                @if (Organizations.Error is { } error)
+                @if (Organizations.Error is { } error && !Api.IsSignInExpired)
                 {
                     <Banner Kind="error" Message="@error" />
                 }

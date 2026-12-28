@@ -83,9 +83,10 @@ paths:
       operationId: enrollDevice
       summary: Exchange the organization enrollment key for a per-device key
       description: |
-        Matches on (organizationId, machineGuid) so a re-installed machine re-attaches to its own history. A new
+        Matches on (organizationId, machineGuid) so a re-installed machine re-attaches to its own record. A new
         device key is issued on every call and returned **once**; the previous one stops working immediately.
-        Rate-limited per source address, and per organization once the enrollment key has been verified.
+        Rate-limited per source address, counted before the body is read (so malformed and oversized requests count),
+        and per organization once the enrollment key has been verified. The body may be at most 8 KB.
       security: []
       requestBody:
         required: true
@@ -109,6 +110,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ApiError" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "429":
           description: Too many enrollment attempts.
           headers:
@@ -157,7 +159,8 @@ paths:
       description: |
         The report is authoritative: the installed-application and tracked-update snapshots are replaced wholesale,
         events are appended, and the listed commands are marked acknowledged. The raw body is archived to
-        `reports/{organizationId}/{deviceId}/{yyyy}/{MM}/{timestamp}.json` in Blob Storage.
+        `reports/{organizationId}/{deviceId}/{yyyy}/{MM}/{timestamp}.json` in Blob Storage, where it is kept for 90 days
+        by default. The body may be at most 16 MB.
       security:
         - deviceAuth: []
       requestBody:
@@ -174,10 +177,11 @@ paths:
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/DeviceUnauthorized" }
         "404":
-          description: The device has been deleted.
+          description: The device has been deleted, or is being deleted.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ApiError" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
 
   /api/v1/device/release:
     get:
@@ -258,6 +262,7 @@ paths:
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "409":
           description: Another organization is already mapped to that Entra tenant.
           content:
@@ -319,8 +324,10 @@ paths:
       operationId: deleteDevice
       summary: Remove a device
       description: |
-        Soft-deletes the device (so a machine that re-enrolls re-attaches to its history), revokes its device key
-        and drops its inventory snapshot immediately.
+        Revokes the device key and deletes everything the device has reported: inventory, tracked updates, events,
+        commands and the archived reports. A row without personal data remains, so a machine that enrolls again gets
+        the same device id; the audit log keeps the device name. Can be repeated: deleting a device that is already
+        deleted cleans up whatever is left of it and answers 204.
       security:
         - bearerAuth: []
       parameters:
@@ -331,6 +338,13 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
+        "503":
+          description: |
+            `deletion_incomplete`: some of its data could not be deleted. The device key no longer works, the device is
+            still listed; send the request again to finish.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiError" }
 
   /api/v1/admin/organizations/{organizationId}/devices/{deviceId}/commands:
     post:
@@ -357,6 +371,7 @@ paths:
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "404": { $ref: "#/components/responses/NotFound" }
 
   /api/v1/admin/organizations/{organizationId}/inventory:
@@ -451,6 +466,7 @@ paths:
               schema: { $ref: "#/components/schemas/ApiError" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "409":
           description: Somebody else saved a newer version.
           content:
@@ -603,6 +619,7 @@ paths:
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
 
   /api/v1/admin/organizations/{organizationId}/events:
     get:
@@ -707,6 +724,12 @@ components:
       content:
         application/json:
           schema: { $ref: "#/components/schemas/ApiError" }
+    PayloadTooLarge:
+      description: |
+        The request body is larger than accepted here (`payload_too_large`). Admin requests may be at most 4 MB.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ApiError" }
 
   schemas:
     # ------------------------------------------------------------------------------------------------- enums
@@ -738,7 +761,8 @@ components:
           type: string
           description: |
             Stable machine-readable code. One of: bad_request, unauthorized, forbidden, not_found, conflict,
-            validation_failed, rate_limited, invalid_enrollment_key, organization_inactive, internal_error.
+            validation_failed, rate_limited, invalid_enrollment_key, organization_inactive, payload_too_large,
+            deletion_incomplete, internal_error.
           example: validation_failed
         message:
           type: string

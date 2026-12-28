@@ -47,13 +47,13 @@ public sealed record BlockingProcessSummary(bool IsElevated, bool IsInAnotherSes
         string.Equals(ProcessHelper.Normalize(a), ProcessHelper.Normalize(b), StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
-    /// The process names the dialog should list for an update: the ones actually seen running, else the configured
+    /// The process names the dialog should list for an update: the ones actually seen running, else what is in its way (<see cref="PendingUpdate.ProcessesToClose"/>), normally the configured
     /// set (which is what an older service, or a prompt built before the first detection, leaves us with).
     /// </summary>
     public static IReadOnlyList<string> NamesFor(PendingUpdate? update) =>
         update?.BlockingProcesses is { Count: > 0 } running
             ? [.. running.Where(n => !string.IsNullOrWhiteSpace(n))]
-            : [.. (update?.ProcessNames ?? []).Where(n => !string.IsNullOrWhiteSpace(n)).Select(ProcessSelector.DisplayName)
+            : [.. (update?.ProcessesToClose() ?? []).Where(n => !string.IsNullOrWhiteSpace(n)).Select(ProcessSelector.DisplayName)
                 .Distinct(StringComparer.OrdinalIgnoreCase)];
 
     /// <summary>

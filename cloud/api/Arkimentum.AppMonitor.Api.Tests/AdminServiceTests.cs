@@ -347,7 +347,9 @@ public sealed class AdminServiceTests : IDisposable
         Assert.Empty(_harness.Db.DeviceApps);
         Assert.Null(await _harness.Authenticator.AuthenticateAsync($"Device {deviceId}:{enrollment.Value.DeviceKey}", default));
         Assert.Equal(404, (await _harness.Admin.GetDeviceAsync(TestHarness.CustomerAdmin, contoso.Id, deviceId, default)).Status);
-        Assert.Equal(404, (await _harness.Admin.DeleteDeviceAsync(TestHarness.CustomerAdmin, contoso.Id, deviceId, default)).Status);
+        // Repeating it is allowed (that is how an incomplete deletion is finished); a device that never existed is not found.
+        Assert.Equal(204, (await _harness.Admin.DeleteDeviceAsync(TestHarness.CustomerAdmin, contoso.Id, deviceId, default)).Status);
+        Assert.Equal(404, (await _harness.Admin.DeleteDeviceAsync(TestHarness.CustomerAdmin, contoso.Id, Guid.NewGuid(), default)).Status);
     }
 
     [Fact]

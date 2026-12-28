@@ -1,0 +1,81 @@
+@inject AdminApiClient Api
+@inject ConfigWorkspace Workspace
+@inject OrganizationState Organizations
+@inject NavigationManager Navigation
+@implements IDisposable
+
+@*
+    The way out when the sign-in has run out: every request fails with 401 until the administrator has been to Entra ID
+    again. It is a button and not a redirect of its own, because the redirect leaves the page - and would come round
+    again and again if the server refused the new token as well. Unpublished changes are stored first and are back
+    afterwards (ConfigWorkspace.PrepareForSignInAsync).
+
+    One of the notifications at the top right (PublishFooter), in sight however far the page is scrolled.
+*@
+
+@if (Api.IsSignInExpired)
+{
+    <div class="toast toast-error" role="alert">
+        <div class="toast-body">
+            <div class="toast-title">Your sign-in has expired</div>
+            <div>Sign in again to continue.@(Workspace.IsDirty ? " Your unpublished changes are kept." : "")</div>
+            <div class="toast-actions">
+                <button type="button" class="btn btn-primary" disabled="@_leaving" @onclick="SignInAsync">Sign in again</button>
+            </div>
+        </div>
+    </div>
+}
+
+<ConfirmDialog IsOpen="_confirmLoss"
+               Title="Discard unpublished changes?"
+               Body="@($"The configuration of {Organizations.OrganizationName} has changes that are not published, and this browser does not let the console store them. Signing in again discards them.")"
+               Detail="Nothing can be published until you have signed in again."
+               ConfirmText="Discard and sign in" Danger="true"
+               OnConfirm="DiscardAndSignInAsync" OnCancel="() => _confirmLoss = false" />
+
+@code {
+    private bool _leaving;
+    private bool _confirmLoss;
+
+    protected override void OnInitialized()
+    {
+        Api.SignInExpiredChanged += OnChanged;
+        Workspace.Changed += OnChanged;
+    }
+
+    private void OnChanged() => _ = InvokeAsync(StateHasChanged);
+
+    private async Task SignInAsync()
+    {
+        _leaving = true;
+        if (await Workspace.PrepareForSignInAsync()) BeginSignIn();
+        else _confirmLoss = true;
+        _leaving = false;
+    }
+
+    private async Task DiscardAndSignInAsync()
+    {
+        _confirmLoss = false;
+        Workspace.Discard();
+        await Workspace.PrepareForSignInAsync();
+        BeginSignIn();
+    }
+
+    private void BeginSignIn()
+    {
+        var options = new InteractiveRequestOptions
+        {
+            Interaction = InteractionType.SignIn,
+            ReturnUrl = Navigation.Uri,
+        };
+        // The same account again: the changes come back to it only.
+        if (Organizations.Me?.UserPrincipalName is { Length: > 0 } account) options.TryAddAdditionalParameter("loginHint", account);
+        Navigation.NavigateToLogin("authentication/login", options);
+    }
+
+    public void Dispose()
+    {
+        Api.SignInExpiredChanged -= OnChanged;
+        Workspace.Changed -= OnChanged;
+    }
+}

@@ -634,6 +634,8 @@ public static class Strings
     public const string PublishCommentTitle = "Publish the organization configuration";
     public const string ConfirmDiscardOrganizationBody =
         "The organization configuration has unsaved changes. Leaving this page discards them.";
+    public const string ConfirmDiscardSwitchBody =
+        "The organization configuration has changes that are not published. Signing out, or going to another organization or server, discards them.";
     public const string ConfirmReloadOrganizationBody =
         "The organization configuration has unsaved changes. Loading the published version again discards them.";
 

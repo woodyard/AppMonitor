@@ -33,7 +33,27 @@ public sealed class DeviceService(
 
     // ------------------------------------------------------------------------------------------------ enrollment
 
-    public async Task<ApiOutcome<EnrollResponse>> EnrollAsync(EnrollRequest? request, string clientIp, CancellationToken ct)
+    /// <summary>
+    /// Enrollment as an anonymous caller reaches it: the attempt is counted against the address first, and only then is the
+    /// body read (<paramref name="readRequest"/>). So a caller over the limit costs nothing but the answer, and a body that is
+    /// too large or no JSON uses up an attempt like a wrong key does.
+    /// </summary>
+    public async Task<ApiOutcome<EnrollResponse>> EnrollAsync(
+        string clientIp, Func<CancellationToken, Task<ApiOutcome<EnrollRequest>>> readRequest, CancellationToken ct)
+    {
+        if (!rateLimiter.TryAcquireAddress(clientIp, out var retryAfter)) return RateLimited(clientIp, null, retryAfter);
+
+        var request = await readRequest(ct);
+        return request.Error is null
+            ? await EnrollCountedAsync(request.Value, clientIp, ct)
+            : new ApiOutcome<EnrollResponse>(request.Status, null, request.Error);
+    }
+
+    /// <summary>The same for a request that is already at hand.</summary>
+    public Task<ApiOutcome<EnrollResponse>> EnrollAsync(EnrollRequest? request, string clientIp, CancellationToken ct) =>
+        EnrollAsync(clientIp, _ => Task.FromResult(new ApiOutcome<EnrollRequest>((int)HttpStatusCode.OK, request)), ct);
+
+    private async Task<ApiOutcome<EnrollResponse>> EnrollCountedAsync(EnrollRequest? request, string clientIp, CancellationToken ct)
     {
         if (request is null) return ApiOutcome<EnrollResponse>.BadRequest("A JSON body is required.");
         if (request.OrganizationId == Guid.Empty) return ApiOutcome<EnrollResponse>.BadRequest("organizationId is required.");
@@ -41,10 +61,8 @@ public sealed class DeviceService(
         if (string.IsNullOrWhiteSpace(request.MachineGuid)) return ApiOutcome<EnrollResponse>.BadRequest("machineGuid is required.");
         if (string.IsNullOrWhiteSpace(request.DeviceName)) return ApiOutcome<EnrollResponse>.BadRequest("deviceName is required.");
 
-        // Per address before anything is looked up; per organization only for callers that hold its key (below), so requests
-        // that merely name an organization cannot use up what its own devices need.
-        if (!rateLimiter.TryAcquireAddress(clientIp, out var retryAfter)) return RateLimited(clientIp, request.OrganizationId, retryAfter);
-
+        // The address was counted before the body was read; the organization is only counted for callers that hold its key
+        // (below), so requests that merely name an organization cannot use up what its own devices need.
         var organization = await db.Organizations.FirstOrDefaultAsync(o => o.Id == request.OrganizationId, ct);
 
         // Always run the comparison, even for an unknown organization, so a caller cannot distinguish
@@ -58,7 +76,7 @@ public sealed class DeviceService(
         }
         if (!organization.IsActive)
             return ApiOutcome<EnrollResponse>.Failure(HttpStatusCode.Forbidden, ErrorCodes.OrganizationInactive, "The organization is not active.");
-        if (!rateLimiter.TryAcquireOrganization(organization.Id, out retryAfter)) return RateLimited(clientIp, organization.Id, retryAfter);
+        if (!rateLimiter.TryAcquireOrganization(organization.Id, out var retryAfter)) return RateLimited(clientIp, organization.Id, retryAfter);
 
         var machineGuid = Normalize(request.MachineGuid)!;
         var now = _time.GetUtcNow();
@@ -119,9 +137,10 @@ public sealed class DeviceService(
         });
     }
 
-    private ApiOutcome<EnrollResponse> RateLimited(string clientIp, Guid organizationId, int retryAfterSeconds)
+    private ApiOutcome<EnrollResponse> RateLimited(string clientIp, Guid? organizationId, int retryAfterSeconds)
     {
-        logger.LogWarning("Enrollment rate limit hit from {ClientIp} for organization {OrganizationId}", clientIp, organizationId);
+        if (organizationId is null) logger.LogWarning("Enrollment rate limit hit from {ClientIp}", clientIp);
+        else logger.LogWarning("Enrollment rate limit hit from {ClientIp} for organization {OrganizationId}", clientIp, organizationId);
         return ApiOutcome<EnrollResponse>.Failure(HttpStatusCode.TooManyRequests, ErrorCodes.RateLimited,
             "Too many enrollment attempts. Try again later.", retryAfterSeconds);
     }
@@ -196,12 +215,22 @@ public sealed class DeviceService(
 
         // One transaction: a report that fails half-way leaves the previous snapshot in place instead of an empty device. The
         // execution strategy (Azure SQL: retry on transient errors) has to wrap the whole transaction, and may run it again.
-        var version = await db.Database.CreateExecutionStrategy()
+        var stored = await db.Database.CreateExecutionStrategy()
             .ExecuteAsync(token => StoreReportAsync(identity, report, token), ct);
-        if (version is null) return ApiOutcome<ReportResponse>.NotFound("The device no longer exists.");
+        if (stored is null) return ApiOutcome<ReportResponse>.NotFound("The device no longer exists.");
+        var version = stored.ConfigVersion;
 
         await PruneEventsAsync(identity.DeviceId, ct);
         await archive.ArchiveAsync(identity.OrganizationId, identity.DeviceId, report.ReportedUtc, rawJson, ct);
+
+        // An administrator may delete the device while its report is being archived. Deleting revokes the credential before it
+        // lists the archive, so either the list has this report or the credential is gone by now: then it is taken away here.
+        // Not cancellable: the caller hanging up must not leave the report behind.
+        if (!await db.Devices.AsNoTracking().AnyAsync(d => d.Id == identity.DeviceId && !d.IsDeleted && d.DeviceKeyHash == stored.DeviceKeyHash, CancellationToken.None))
+        {
+            await archive.RemoveAsync(identity.OrganizationId, identity.DeviceId, report.ReportedUtc, CancellationToken.None);
+            return ApiOutcome<ReportResponse>.NotFound("The device no longer exists.");
+        }
 
         return ApiOutcome<ReportResponse>.Ok(new ReportResponse
         {
@@ -212,10 +241,10 @@ public sealed class DeviceService(
     }
 
     /// <summary>
-    /// Stores one report in one transaction and returns the organization's current configuration version, or null when the
-    /// device no longer exists. Safe to run again from the start: the snapshot is replaced, stored events are recognised.
+    /// Stores one report in one transaction and returns the organization's current configuration version and the credential
+    /// the device had, or null when the device no longer exists or is being deleted (its credential is revoked first). Safe to run again from the start: the snapshot is replaced, stored events are recognised.
     /// </summary>
-    private async Task<string?> StoreReportAsync(DeviceIdentity identity, DeviceReport report, CancellationToken ct)
+    private async Task<StoredReport?> StoreReportAsync(DeviceIdentity identity, DeviceReport report, CancellationToken ct)
     {
         // A retry starts from nothing: whatever the previous attempt added to the context must not be saved twice.
         db.ChangeTracker.Clear();
@@ -225,7 +254,8 @@ public sealed class DeviceService(
         // sends a report again when it did not get the answer) are applied one after the other, and the second one sees
         // the events the first one stored. Everything below is read after that.
         var now = _time.GetUtcNow();
-        if (await db.Devices.Where(d => d.Id == identity.DeviceId).ExecuteUpdateAsync(s => s.SetProperty(d => d.LastSeenUtc, now), ct) == 0)
+        var revoked = Secrets.RevokedHash;
+        if (await db.Devices.Where(d => d.Id == identity.DeviceId && !d.IsDeleted && d.DeviceKeyHash != revoked).ExecuteUpdateAsync(s => s.SetProperty(d => d.LastSeenUtc, now), ct) == 0)
             return null;
         var device = await db.Devices.FirstAsync(d => d.Id == identity.DeviceId, ct);
 
@@ -324,8 +354,10 @@ public sealed class DeviceService(
 
         await db.SaveChangesAsync(ct);
         await transaction.CommitAsync(ct);
-        return version;
+        return new StoredReport(version, device.DeviceKeyHash);
     }
+
+    private sealed record StoredReport(string ConfigVersion, byte[] DeviceKeyHash);
 
     // ------------------------------------------------------------------------------------------------ release mirror
 
@@ -357,7 +389,7 @@ public sealed class DeviceService(
     }
 
     private Task TouchLastSeenAsync(Guid deviceId, DateTimeOffset now, CancellationToken ct) =>
-        db.Devices.Where(d => d.Id == deviceId)
+        db.Devices.Where(d => d.Id == deviceId && !d.IsDeleted)
             .ExecuteUpdateAsync(s => s.SetProperty(d => d.LastSeenUtc, now), ct);
 
     private async Task PruneEventsAsync(Guid deviceId, CancellationToken ct)

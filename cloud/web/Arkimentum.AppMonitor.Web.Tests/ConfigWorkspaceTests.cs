@@ -28,7 +28,7 @@ public sealed class ConfigWorkspaceTests
         var http = new HttpClient(_server) { BaseAddress = new Uri("https://api.example/") };
         var api = new AdminApiClient(http);
         _organizations = new OrganizationState(api, new NoStorage());
-        _workspace = new ConfigWorkspace(api, _organizations, new CatalogService(http));
+        _workspace = new ConfigWorkspace(api, _organizations, new CatalogService(http), new DraftStore(new NoStorage()));
     }
 
     [Fact]
@@ -87,7 +87,7 @@ public sealed class ConfigWorkspaceTests
         ConfigWorkspace? workspace = null;
         Task load = Task.CompletedTask;
         organizations.Changed += () => load = workspace?.EnsureLoadedAsync() ?? Task.CompletedTask;
-        workspace = new ConfigWorkspace(api, organizations, new CatalogService(http));
+        workspace = new ConfigWorkspace(api, organizations, new CatalogService(http), new DraftStore(new NoStorage()));
 
         await organizations.EnsureLoadedAsync();
         await load;
@@ -203,6 +203,30 @@ public sealed class ConfigWorkspaceTests
     }
 
     [Fact]
+    public async Task Restoring_an_old_version_does_not_replace_unpublished_changes_unasked()
+    {
+        await LoadAsync();
+        Interval.TextValue = "60";
+        Assert.False(await _workspace.RestoreAsync(7));
+        Assert.Equal("60", Interval.TextValue);
+        Assert.Null(_workspace.RestoredFrom);
+
+        Assert.True(await _workspace.RestoreAsync(7, discardChanges: true));
+        Assert.Equal("30", Interval.TextValue);
+        Assert.Equal("7-restored", _workspace.RestoredFrom);
+    }
+
+    [Fact]
+    public async Task Restoring_an_old_version_into_an_untouched_editor_asks_nothing()
+    {
+        await LoadAsync();
+        Assert.True(await _workspace.RestoreAsync(7));
+        Assert.Equal("30", Interval.TextValue);
+        Assert.True(_workspace.IsDirty);
+        Assert.Empty(_server.Puts);
+    }
+
+    [Fact]
     public async Task Re_reading_the_account_keeps_the_selected_organization()
     {
         await _organizations.EnsureLoadedAsync();
@@ -228,13 +252,18 @@ public sealed class ConfigWorkspaceTests
     }
 
     /// <summary>The two organizations' configurations, with answers that can be held back.</summary>
-    private sealed class Server : HttpMessageHandler
+    internal sealed class Server : HttpMessageHandler
     {
         private readonly Dictionary<Guid, int> _versions = new() { [A] = 1, [B] = 1 };
         private readonly Dictionary<(string, Guid), TaskCompletionSource> _held = [];
 
         public Dictionary<Guid, SettingsDocument> Stored { get; } = [];
         public List<(Guid Organization, int Minutes)> Puts { get; } = [];
+
+        /// <summary>What the browser finds instead of an access token, or the server's refusal of the one it has.</summary>
+        public Func<HttpResponseMessage>? NoToken { get; set; }
+
+        public string User { get; set; } = "admin@contoso.example";
 
         public string Version(Guid organization) => $"{_versions[organization]}-{organization.ToString("N")[..8]}";
 
@@ -252,13 +281,16 @@ public sealed class ConfigWorkspaceTests
         {
             var path = request.RequestUri!.AbsolutePath;
             if (path.EndsWith("/catalog.json", StringComparison.Ordinal)) return new HttpResponseMessage(HttpStatusCode.NotFound);
+            if (NoToken is { } refuse) return refuse();
             if (path.EndsWith("/admin/me", StringComparison.Ordinal))
                 return Json(new AdminMeResponse
                 {
                     TenantId = "11111111-0000-0000-0000-000000000000",
-                    UserPrincipalName = "admin@contoso.example",
+                    UserPrincipalName = User,
                     Organizations = [new OrganizationSummary { OrganizationId = A, Name = "A" }, new OrganizationSummary { OrganizationId = B, Name = "B" }],
                 });
+            if (path.EndsWith("/history/7", StringComparison.Ordinal))
+                return Json(new OrganizationConfigResponse { OrganizationId = A, ConfigVersion = "7-restored", Settings = Doc(30) });
             if (path.Contains("history", StringComparison.Ordinal)) return Json(new PagedResult<ConfigHistoryEntry> { Items = [] });
 
             var organization = path.Contains(A.ToString(), StringComparison.OrdinalIgnoreCase) ? A : B;
@@ -275,7 +307,7 @@ public sealed class ConfigWorkspaceTests
             return Json(new OrganizationConfigResponse { OrganizationId = organization, ConfigVersion = Version(organization), Settings = Stored[organization] });
         }
 
-        private static HttpResponseMessage Json<T>(T value, HttpStatusCode status = HttpStatusCode.OK) =>
+        internal static HttpResponseMessage Json<T>(T value, HttpStatusCode status = HttpStatusCode.OK) =>
             new(status) { Content = new StringContent(JsonSerializer.Serialize(value, CloudJson.Options), Encoding.UTF8, "application/json") };
     }
 

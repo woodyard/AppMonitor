@@ -111,7 +111,7 @@ public sealed class SettingsDocument
     private static string NoValue(string label) => $"'{label}' has no value (null).";
     private static string NoSettings(string appId) => $"App '{appId}' has no settings (null).";
 
-    /// <summary>Returns validation problems (unknown names, null values, out-of-range numbers, invalid choices and patterns). Empty = valid.</summary>
+    /// <summary>Returns validation problems (unknown names, null values, out-of-range numbers, invalid choices, patterns and addresses). Empty = valid.</summary>
     public IReadOnlyList<string> Validate()
     {
         var problems = new List<string>(_dropped);
@@ -142,6 +142,12 @@ public sealed class SettingsDocument
         {
             case SettingKind.String when def.Name.EndsWith("Regex", StringComparison.Ordinal):
                 if (PatternProblem(value.AsString()) is { } problem) yield return $"'{label}' {problem}";
+                break;
+            case SettingKind.String when def.Name == "ProxyUrl":
+                if (ProxyProblem(value.AsString()) is { } proxyProblem) yield return $"'{label}' {proxyProblem}";
+                break;
+            case SettingKind.String when def.Name == "AgentUpdateFeedUrl":
+                if (FeedProblem(value.AsString()) is { } feedProblem) yield return $"'{label}' {feedProblem}";
                 break;
             case SettingKind.Int:
                 if (value.AsInt() is not { } i) yield return $"'{label}' must be a whole number.";
@@ -175,6 +181,33 @@ public sealed class SettingsDocument
         catch (RegexParseException ex) { return $"is not a valid regular expression (see position {ex.Offset})."; }
         catch (ArgumentException) { return "is not a valid regular expression."; }
     }
+
+    /// <summary>
+    /// Whether the agent can use a proxy address; it ignores one it cannot use. The value is not repeated, because it may
+    /// contain a password. Blank = the system proxy.
+    /// </summary>
+    private static string? ProxyProblem(string? value) =>
+        string.IsNullOrWhiteSpace(value) || IsUsableProxy(value) ? null
+            : "is not a usable proxy address: enter one proxy, for example http://proxy.contoso.com:8080 (not a list, and not the form http=proxy:8080), or leave it empty for the system proxy.";
+
+    /// <summary>Copy of Core's ProxyAddress.Parse (Networking/ProxyAddress.cs): the addresses the agent's HTTP client accepts for a proxy.</summary>
+    private static bool IsUsableProxy(string value)
+    {
+        var text = value.Trim();
+        if (!text.Contains("://", StringComparison.Ordinal)) text = "http://" + text;
+        return Uri.TryCreate(text, UriKind.Absolute, out var uri)
+               && uri.Scheme is "http" or "https" or "socks4" or "socks4a" or "socks5"
+               && uri.Host.Length > 0 && uri.Port > 0;   // socks has no default port
+    }
+
+    /// <summary>
+    /// The agent reads its update feed over https only: the manifest names the package and its hash, and the package runs as
+    /// SYSTEM. Blank or "cloud" = the cloud API's release mirror.
+    /// </summary>
+    private static string? FeedProblem(string? value) =>
+        string.IsNullOrWhiteSpace(value) || value.Trim().Equals("cloud", StringComparison.OrdinalIgnoreCase)
+        || (Uri.TryCreate(value.Trim(), UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps) ? null
+            : "must be an https address (a manifest.json or a GitHub releases API URL), 'cloud', or empty.";
 }
 
 /// <summary>A single setting value with lenient conversions between the JSON and text representations.</summary>

@@ -3,6 +3,7 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Arkimentum.AppMonitor.Api.Contracts;
+using Microsoft.AspNetCore.Components.WebAssembly.Authentication;
 
 namespace Arkimentum.AppMonitor.Web.Services;
 
@@ -30,6 +31,15 @@ public sealed class AdminApiClient
     private readonly HttpClient _http;
 
     public AdminApiClient(HttpClient http) => _http = http;
+
+    /// <summary>
+    /// The last request was refused for want of a valid sign-in; the shell offers to sign in again. A request that gets
+    /// through takes it back: the browser may only have been unable to renew the token for a moment.
+    /// </summary>
+    public bool IsSignInExpired { get; private set; }
+
+    /// <summary>Raised when <see cref="IsSignInExpired"/> changed.</summary>
+    public event Action? SignInExpiredChanged;
 
     // ---------------------------------------------------------------- identity and organizations
 
@@ -78,7 +88,7 @@ public sealed class AdminApiClient
     public async Task<ConfigFetch> GetConfigAsync(Guid organizationId, CancellationToken ct = default)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, Relative(Org(organizationId, "/config")));
-        using var response = await _http.SendAsync(request, ct).ConfigureAwait(false);
+        using var response = await SendAsync(request, ct).ConfigureAwait(false);
         var config = await ReadAsync<OrganizationConfigResponse>(response, ct).ConfigureAwait(false);
         config.Settings.Normalize();
         return new ConfigFetch(config, Unquote(response.Headers.ETag?.Tag));
@@ -104,7 +114,7 @@ public sealed class AdminApiClient
         if (!string.IsNullOrEmpty(baseConfigVersion))
             request.Headers.IfMatch.Add(new EntityTagHeaderValue(Quote(baseConfigVersion)));
 
-        using var response = await _http.SendAsync(request, ct).ConfigureAwait(false);
+        using var response = await SendAsync(request, ct).ConfigureAwait(false);
         var config = await ReadAsync<OrganizationConfigResponse>(response, ct).ConfigureAwait(false);
         config.Settings.Normalize();
         return new ConfigFetch(config, Unquote(response.Headers.ETag?.Tag));
@@ -152,11 +162,39 @@ public sealed class AdminApiClient
 
     private static string? Blank(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
 
+    /// <summary>
+    /// The one way out for every request, so an expired sign-in is noticed in one place - whether the browser has no
+    /// token to send any more (the handler throws, and nothing is sent) or the server refuses the one it was sent.
+    /// Both reach the caller as a 401.
+    /// </summary>
+    private async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+    {
+        HttpResponseMessage response;
+        try
+        {
+            response = await _http.SendAsync(request, ct).ConfigureAwait(false);
+        }
+        catch (AccessTokenNotAvailableException)
+        {
+            SetSignInExpired(true);
+            throw new ApiException(HttpStatusCode.Unauthorized, "sign_in_expired", "The browser has no valid access token.");
+        }
+        SetSignInExpired(response.StatusCode == HttpStatusCode.Unauthorized);
+        return response;
+    }
+
+    private void SetSignInExpired(bool expired)
+    {
+        if (IsSignInExpired == expired) return;
+        IsSignInExpired = expired;
+        SignInExpiredChanged?.Invoke();
+    }
+
     private async Task<T> SendAsync<T>(HttpMethod method, string route, object? body = null, CancellationToken ct = default)
     {
         using var request = new HttpRequestMessage(method, Relative(route));
         if (body is not null) request.Content = JsonContent.Create(body, body.GetType(), options: CloudJson.Options);
-        using var response = await _http.SendAsync(request, ct).ConfigureAwait(false);
+        using var response = await SendAsync(request, ct).ConfigureAwait(false);
         return await ReadAsync<T>(response, ct).ConfigureAwait(false);
     }
 
@@ -164,7 +202,7 @@ public sealed class AdminApiClient
     {
         using var request = new HttpRequestMessage(method, Relative(route));
         if (body is not null) request.Content = JsonContent.Create(body, body.GetType(), options: CloudJson.Options);
-        using var response = await _http.SendAsync(request, ct).ConfigureAwait(false);
+        using var response = await SendAsync(request, ct).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode) throw await ErrorAsync(response, ct).ConfigureAwait(false);
     }
 

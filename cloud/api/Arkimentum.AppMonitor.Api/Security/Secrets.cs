@@ -41,6 +41,12 @@ public static class Secrets
         return CryptographicOperations.FixedTimeEquals(presented, storedHash);
     }
 
+    /// <summary>
+    /// What a device row holds in place of a key hash once its credential is revoked. No key hashes to it, so nothing
+    /// authenticates against it.
+    /// </summary>
+    public static byte[] RevokedHash => new byte[32];
+
     /// <summary>Short, stable fingerprint of a configuration document; the tail of a ConfigVersion.</summary>
     public static string ShortHash(string text)
     {

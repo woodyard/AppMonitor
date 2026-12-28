@@ -3,7 +3,9 @@ using Arkimentum.AppMonitor.Configuration;
 using Arkimentum.AppMonitor.Install;
 using Arkimentum.AppMonitor.Inventory;
 using Arkimentum.AppMonitor.Models;
+using Arkimentum.AppMonitor.Networking;
 using Arkimentum.AppMonitor.Providers;
+using Arkimentum.AppMonitor.Service.Policy;
 using Arkimentum.AppMonitor.Service.Update;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -72,6 +74,8 @@ public sealed class CloudSyncService : BackgroundService
     private volatile bool _reportRequested;
 
     private readonly ProcessedCommands _processedCommands;
+    private readonly WaitingUpdateCommands _waitingUpdate;
+    private DateTimeOffset _nextUpdateCommandTryUtc = DateTimeOffset.MinValue;
     private readonly ReportBacklog<Guid> _pendingAcks = new(MaxAcksPerReport, ProcessedCommands.Capacity);
     private readonly ReportBacklog<ReportedEvent> _pendingEvents = new(MaxEventsPerReport, MaxPendingEvents);
     private DateTimeOffset? _discoveryStamp;
@@ -94,7 +98,9 @@ public sealed class CloudSyncService : BackgroundService
         _statusFile = new CloudStatusFile(logger, options.StateDirectory);
         _status = _statusFile.Load() ?? new CloudStatus();
         _processedCommands = new ProcessedCommands(logger, options.StateDirectory);
+        _waitingUpdate = new WaitingUpdateCommands(logger, options.StateDirectory);
         _updater.CloudManifestResolver = GetCloudReleaseAsync;
+        _updater.ReportsEvents = !options.CliOnly;   // a command-line run ends before any report is sent
         _coordinator.CloudStatusSource = () => _status;
         // The updater depends on the coordinator, so the coordinator gets it from here - the one place that holds
         // both - and only then can a tray agent or the admin console ask the agent to update itself.
@@ -168,6 +174,12 @@ public sealed class CloudSyncService : BackgroundService
     {
         var settings = _settings.Current;
         var now = DateTimeOffset.UtcNow;
+        if (_updater.SettleLastAttempt())
+        {
+            // An installer that gave up without stopping this service: say so now, and let the check below set the next attempt.
+            _reportRequested = true;
+            _nextAgentCheckUtc = DateTimeOffset.MinValue;
+        }
         CollectEvents(settings);
 
         if (settings.CloudConfigured)
@@ -187,6 +199,8 @@ public sealed class CloudSyncService : BackgroundService
             _loggedDisabled = true;
             _logger.LogInformation("Cloud sync is idle: CloudServerUrl/CloudOrganizationId are not configured");
         }
+
+        await RunWaitingUpdateCommandAsync(ct).ConfigureAwait(false);
 
         // After the configuration poll (it may pin AgentTargetVersion) and before the report: the first scan waits for
         // this check, so a device that is behind updates the agent before it looks for application updates.
@@ -256,8 +270,10 @@ public sealed class CloudSyncService : BackgroundService
         var settled = true;
         try
         {
-            var outcome = await _updater.UpdateAsync("scheduled", null, ct).ConfigureAwait(false);
+            var outcome = await _updater.UpdateScheduledAsync(ct).ConfigureAwait(false);
             settled = SettlesFirstAgentCheck(outcome.Action, firstCheckPending);
+            // A release that failed here is due again before the next regular check; that one still finds a newer release in time.
+            if (outcome.NotBeforeUtc is { } notBefore && notBefore < _nextAgentCheckUtc) _nextAgentCheckUtc = notBefore;
             if (AgentCheckRetry(outcome.Action, outcome.Manifest is not null, firstCheckPending) is { } retry)
             {
                 _nextAgentCheckUtc = DateTimeOffset.UtcNow + retry;
@@ -377,7 +393,7 @@ public sealed class CloudSyncService : BackgroundService
         _client?.Dispose();
         _client = new CloudClient(_loggerFactory.CreateLogger<CloudClient>(), url, settings.ProxyUrl);
         _clientUrl = url;
-        _logger.LogInformation("Cloud API client targeting {Url}{Proxy}", url, string.IsNullOrWhiteSpace(settings.ProxyUrl) ? "" : $" through proxy {settings.ProxyUrl}");
+        _logger.LogInformation("Cloud API client targeting {Url}{Proxy}", url, ProxyAddress.Parse(settings.ProxyUrl) is null ? "" : $" through proxy {ProxyAddress.Describe(settings.ProxyUrl)}");
     }
 
     private static bool SameUrl(string? a, string? b) =>
@@ -455,6 +471,26 @@ public sealed class CloudSyncService : BackgroundService
     {
         foreach (var command in commands)
         {
+            // Not acknowledged while it waits, so the console keeps showing it as pending and the server keeps sending it.
+            if (_waitingUpdate.Current?.CommandId == command.CommandId)
+            {
+                _processedCommands.Add(command.CommandId);   // in case the service ended before it could
+                continue;
+            }
+            // Kept before it counts as processed: a service that ends in between gets the command again, not a lost one.
+            if (command.Kind == DeviceCommandKind.UpdateAgent && !_processedCommands.Contains(command.CommandId))
+            {
+                // Two clicks in the console are one update: the latest command, with its target version, is the one carried out.
+                if (_waitingUpdate.Keep(new WaitingUpdateCommand
+                    {
+                        CommandId = command.CommandId, TargetVersion = command.Argument, IssuedBy = command.IssuedBy, ReceivedUtc = DateTimeOffset.UtcNow,
+                    }) is { } superseded)
+                {
+                    _logger.LogInformation("Cloud command UpdateAgent ({CommandId}) is replaced by a newer one", superseded.CommandId);
+                    _pendingAcks.Add([superseded.CommandId]);
+                }
+                _nextUpdateCommandTryUtc = DateTimeOffset.MinValue;
+            }
             if (!_processedCommands.Add(command.CommandId))
             {
                 // Done before, possibly by the service before its restart, and the server has no acknowledgement of it yet.
@@ -475,8 +511,7 @@ public sealed class CloudSyncService : BackgroundService
                         _ = Task.Run(() => _coordinator.EnsurePrerequisitesAsync($"cloud command {command.CommandId}", force: true, CancellationToken.None), CancellationToken.None);
                         break;
                     case DeviceCommandKind.UpdateAgent:
-                        _ = Task.Run(() => _updater.UpdateAsync($"cloud command {command.CommandId}", command.Argument, CancellationToken.None), CancellationToken.None);
-                        break;
+                        continue;   // carried out by the loop (RunWaitingUpdateCommandAsync), and acknowledged then
                     case DeviceCommandKind.ReportNow:
                         _reportRequested = true;
                         break;
@@ -492,6 +527,60 @@ public sealed class CloudSyncService : BackgroundService
             _pendingAcks.Add([command.CommandId]);
         }
         await Task.CompletedTask;
+    }
+
+    /// <summary>How long an "Update agent" command may be kept from starting before it is given up, counted from when the device got it.</summary>
+    public static readonly TimeSpan UpdateCommandLifetime = TimeSpan.FromHours(24);
+
+    /// <summary>
+    /// Whether an "Update agent" command waits for another try: only while something on the device stands in its way (an
+    /// install, another agent update), and only for <see cref="UpdateCommandLifetime"/>. Every other outcome ends it. Pure.
+    /// </summary>
+    public static bool KeepsWaiting(AgentUpdateAction action, DateTimeOffset receivedUtc, DateTimeOffset now) =>
+        action == AgentUpdateAction.Blocked && now - receivedUtc < UpdateCommandLifetime;
+
+    /// <summary>
+    /// Why an "Update agent" command that ended with <paramref name="outcome"/> did not update the agent, for the event the
+    /// console shows; null when it did, when the agent is current, or when the updater has reported the failure itself. Pure.
+    /// </summary>
+    public static string? UpdateCommandProblem(AgentUpdateOutcome outcome) => outcome.Action switch
+    {
+        AgentUpdateAction.Launched or AgentUpdateAction.WouldLaunch or AgentUpdateAction.UpToDate => null,
+        AgentUpdateAction.Failed when outcome.FailureRecorded => null,
+        AgentUpdateAction.Blocked => $"given up after {UpdateCommandLifetime.TotalHours:0} hours: {outcome.Reason}",
+        _ => outcome.Reason,
+    };
+
+    /// <summary>
+    /// Carries out the "Update agent" command that waits, if any. Like the scheduled check it never waits for a scan here, and
+    /// one that is kept out is tried again a few minutes later, also by the service after a restart. It leaves the waiting
+    /// list right before the installer starts: from then on it has been carried out, whatever becomes of the installer.
+    /// </summary>
+    public async Task RunWaitingUpdateCommandAsync(CancellationToken ct)
+    {
+        if (_waitingUpdate.Current is not { } command || DateTimeOffset.UtcNow < _nextUpdateCommandTryUtc || _coordinator.ScanInProgress) return;
+
+        var outcome = await _updater.UpdateAsync($"cloud command {command.CommandId}", command.TargetVersion,
+            installerStarting: () => _waitingUpdate.Remove(command.CommandId), ct).ConfigureAwait(false);
+        if (ct.IsCancellationRequested) return;   // the service is stopping; the next one carries it out
+        if (KeepsWaiting(outcome.Action, command.ReceivedUtc, DateTimeOffset.UtcNow))
+        {
+            _nextUpdateCommandTryUtc = DateTimeOffset.UtcNow + AgentCheckRetryAfterBlocked;
+            _logger.LogInformation("Cloud command UpdateAgent ({CommandId}) waits and is tried again at {Time}: {Reason}",
+                command.CommandId, _nextUpdateCommandTryUtc.ToLocalTime().ToString("t"), outcome.Reason);
+            return;
+        }
+
+        _logger.LogInformation("Cloud command UpdateAgent ({CommandId}) ended: {Outcome}", command.CommandId, outcome);
+        if (UpdateCommandProblem(outcome) is { } problem)
+            _coordinator.RecordEvent(ReportedEventKind.AgentUpdated, null,
+                $"The agent update asked for{(string.IsNullOrWhiteSpace(command.IssuedBy) ? "" : $" by {command.IssuedBy}")} was not carried out: {problem}",
+                UpdateCoordinator.ServiceVersion, outcome.Manifest?.Version ?? command.TargetVersion);
+        _waitingUpdate.Remove(command.CommandId);
+        await _pollLock.WaitAsync(ct).ConfigureAwait(false);
+        try { if (!_pendingAcks.Contains(command.CommandId)) _pendingAcks.Add([command.CommandId]); }
+        finally { _pollLock.Release(); }
+        _reportRequested = true;
     }
 
     // =================================================================================================================
@@ -583,7 +672,8 @@ public sealed class CloudSyncService : BackgroundService
             {
                 AppId = u.AppId,
                 DisplayName = u.DisplayName,
-                InstalledVersion = u.InstalledVersion,
+                // Removed by the take-over and not installed again yet: no version, and the error says so.
+                InstalledVersion = u.ReinstallOwed is not null && u.State != UpdateState.Installing ? null : u.InstalledVersion,
                 AvailableVersion = u.AvailableVersion,
                 State = u.State,
                 Context = u.Context,
@@ -593,7 +683,7 @@ public sealed class CloudSyncService : BackgroundService
                 DeferralCount = u.DeferralCount,
                 FirstDetectedUtc = u.FirstDetectedUtc,
                 InstalledAtUtc = u.InstalledAtUtc,
-                LastError = u.LastError,
+                LastError = OwedReinstalls.ReportedError(u),
             }).ToList(),
             Events = _pendingEvents.Next(),
             AcknowledgedCommands = _pendingAcks.Next(),
@@ -688,17 +778,31 @@ public sealed class CloudSyncService : BackgroundService
         finally { _gate.Release(); }
     }
 
-    /// <summary>The cloud API's release mirror, used by the self-updater when no AgentUpdateFeedUrl is configured.</summary>
+    /// <summary>The cloud API's release mirror, used by the self-updater when AgentUpdateFeedUrl is "cloud". Null = the API offers no release for the channel.</summary>
     private async Task<Arkimentum.AppMonitor.Cloud.ReleaseManifest?> GetCloudReleaseAsync(string channel, CancellationToken ct)
     {
         var settings = _settings.Current;
-        if (!settings.CloudConfigured) return null;
-        if (!await EnsureEnrolledAsync(settings, ct).ConfigureAwait(false)) return null;
-        _logger.LogInformation("Asking {Url}{Route} for the {Channel} agent release", _credential!.ServerUrl, CloudRoutes.Release, channel);
-        var manifest = await _client!.GetReleaseAsync(_credential, channel, ct).ConfigureAwait(false);
-        if (manifest is null) _logger.LogInformation("The cloud API does not mirror a {Channel} release", channel);
-        else _logger.LogInformation("The cloud API offers agent {Version} ({Channel}) at {Url}", manifest.Version, manifest.Channel, manifest.PackageUrl);
-        return manifest;
+        // The credential and the client are the loop's; an update a tray agent asks for comes from another thread.
+        await _pollLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            // While the loop backs off from a failed enrollment, asking for a release must not enroll in its place.
+            var mayEnroll = DateTimeOffset.UtcNow >= _retryAfterUtc;
+            if (!settings.CloudConfigured || (!mayEnroll && (_forceEnroll || (_credential ?? _credentials.Load()) is null))
+                || !await EnsureEnrolledAsync(settings, ct).ConfigureAwait(false))
+                throw new CloudException("the device is not enrolled with the cloud API, which holds the release mirror");
+            _logger.LogInformation("Asking {Url}{Route} for the {Channel} agent release", _credential!.ServerUrl, CloudRoutes.Release, channel);
+            var manifest = await _client!.GetReleaseAsync(_credential, channel, ct).ConfigureAwait(false);
+            if (manifest is null) _logger.LogInformation("The cloud API does not mirror a {Channel} release", channel);
+            else _logger.LogInformation("The cloud API offers agent {Version} ({Channel}) at {Url}", manifest.Version, manifest.Channel, manifest.PackageUrl);
+            return manifest;
+        }
+        catch (CloudException ex) when (ex.IsUnauthorized)
+        {
+            _forceEnroll = true;   // as when the configuration poll is refused
+            throw;
+        }
+        finally { _pollLock.Release(); }
     }
 
     // =================================================================================================================

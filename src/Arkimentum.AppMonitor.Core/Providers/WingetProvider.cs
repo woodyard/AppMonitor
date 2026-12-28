@@ -74,7 +74,7 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
 
     /// <summary>
     /// Replaces the HTTP reads of <see cref="CheckInstallerVersionAsync"/> (see <see cref="InstallerVersionProbe.RangeReader"/>).
-    /// Tests serve installer bytes through it; null (the default) downloads, and only then are readings cached.
+    /// Tests serve installer bytes through it; null (the default) downloads.
     /// </summary>
     internal InstallerVersionProbe.RangeReader? InstallerRangeReader { get; init; }
 
@@ -283,8 +283,8 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
         }
         else if (VersionComparer.IsUnknown(installedVersion))
         {
-            // winget prints "Unknown" for packages whose installed version it cannot determine. Acting on those is
-            // opt-in, because "upgrading" them can reinstall an unrelated build.
+            // winget prints "Unknown" (in every language) for packages whose installed version it cannot determine. Acting on
+            // those is opt-in, because "upgrading" them can reinstall an unrelated build.
             updateAvailable = _options.WingetIncludeUnknown;
             _logger.LogDebug("{AppId}: installed version is unknown ('{Installed}'); UpdateAvailable={Flag} (WingetIncludeUnknown).",
                 app.AppId, installedVersion ?? "<empty>", updateAvailable);
@@ -466,7 +466,8 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
     /// <summary>
     /// <c>winget show --id X --exact [--source S] --installer-type msix --accept-source-agreements --disable-interactivity</c>
     /// for the scan, cached per id, source and context. No scope filter: an MSIX installer declares none. "No applicable
-    /// installer" (winget 1.30 prints it and still exits 0) and an unknown package are "no MSIX installer".
+    /// installer" (winget 1.30 prints it and still exits 0, so in another language it is an installer section that names
+    /// none) and an unknown package are "no MSIX installer".
     /// </summary>
     private async Task<MsixInstallerLookup> ShowMsixInstallerAsync(string winget, string id, string? sourceName, ExecutionContextInfo context, CancellationToken ct)
     {
@@ -488,7 +489,12 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
             else if (run.TimedOut) lookup = new MsixInstallerLookup(null, null, $"winget show timed out after {_options.CheckTimeout.TotalSeconds:0} seconds");
             else if (IsNoApplicableInstaller(run.ExitCode, run.CombinedOutput) || IsUnknownPackage(run.ExitCode, run.CombinedOutput)) lookup = new MsixInstallerLookup(false, null, null);
             else if (run.ExitCode != 0) lookup = new MsixInstallerLookup(null, null, $"winget show exited with 0x{run.ExitCode:X8}: {run.LastLines(2)}");
-            else lookup = new MsixInstallerLookup(true, ParseShowVersion(run.CombinedOutput), null);
+            // Exit 0 is no proof either way: in the user's language only the installer section tells whether one was selected.
+            else if (!NamesInstaller(run.CombinedOutput))
+                lookup = InstallerSection(run.CombinedOutput).Count > 0
+                    ? new MsixInstallerLookup(false, null, null)
+                    : new MsixInstallerLookup(null, null, $"winget show named no installer: {run.LastLines(2)}");
+            else lookup = new MsixInstallerLookup(true, ParseShowVersion(run.CombinedOutput) ?? WingetOutputParser.VersionBelowHeader(run.CombinedOutput, id), null);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
@@ -696,6 +702,13 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
         if (update.WingetUncorrelated)
             return await InstallUncorrelatedAsync(app, update, context, winget, candidates[0], sourceName, progress, ct).ConfigureAwait(false);
 
+        // An earlier take-over removed the application and could not install the new version: there is nothing to upgrade.
+        if (update.ReinstallOwed is { } owed)
+        {
+            var owedId = string.IsNullOrWhiteSpace(owed.WingetId) ? candidates[0] : owed.WingetId;
+            return await InstallOwedAsync(app, update, owed, context, winget, owedId, sourceName, progress, ct).ConfigureAwait(false);
+        }
+
         var fallbackRan = false;
         var result = await RunCandidatesAsync(
             candidates,
@@ -797,7 +810,9 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
     /// listed under both Mozilla.Firefox and Mozilla.Firefox.MSIX; the first id refuses and its fallback would run the
     /// machine-wide nullsoft installer, while the second id upgrades the MSIX silently. An id winget does not list as
     /// installed (<see cref="UpgradeOutcome.IdNotInstalled"/>) is skipped and gets no fallback; when no id got further
-    /// than that, the first such answer is the result.
+    /// than that, the first such answer is the result. A fallback that left the application removed
+    /// (<see cref="InstallResult.ReinstallOwed"/>) is final whatever its exit code: another id must not remove or install
+    /// anything on top of that.
     /// </summary>
     internal static async Task<InstallResult> RunCandidatesAsync(IReadOnlyList<string> candidates,
         Func<string, Task<UpgradeOutcome>> upgrade, Func<UpgradeRefusal, Task<InstallResult?>> fallback)
@@ -819,7 +834,7 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
         {
             var result = await fallback(refusal).ConfigureAwait(false);
             if (result is null) continue;
-            if (result.Success || result.ExitCode != WingetOutputParser.ExitNoApplicableInstaller) return result;
+            if (result.Success || result.ReinstallOwed is not null || result.ExitCode != WingetOutputParser.ExitNoApplicableInstaller) return result;
             firstNoInstaller ??= result;
         }
         return firstNoInstaller ?? refusals[^1].PlainResult;
@@ -830,6 +845,8 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
     {
         var extraArgs = update.WingetExtraArgs ?? app.WingetExtraArgs;
         var skipDependencies = await SkipDependenciesArgumentAsync(app, winget, wingetId, sourceName, ScopeArgument(context), extraArgs, context, ct).ConfigureAwait(false);
+        var includeUnknown = _options.WingetIncludeUnknown && VersionComparer.IsUnknown(update.InstalledVersion) ? IncludeUnknownArgument(extraArgs) : string.Empty;
+        var unknownIncluded = includeUnknown.Length > 0 || PassesIncludeUnknown(extraArgs);
         var log = NewInstallerLog(app, wingetId, null, extraArgs);
         var args = new StringBuilder()
             .Append("upgrade --id ").Append(Quote(wingetId))
@@ -837,6 +854,7 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
         AppendSource(args, sourceName);
         args.Append(" --silent --accept-package-agreements --accept-source-agreements --disable-interactivity")
             .Append(ScopeArgument(context))
+            .Append(includeUnknown)
             .Append(LogArgument(log))
             .Append(skipDependencies);
         AppendExtra(args, extraArgs);
@@ -900,7 +918,10 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
 
         // A refusal while the product is still outdated (or its version is unknown) is not final: the caller tries the
         // other configured ids first and only then the fallbacks (take-over, "install --force"), see RunCandidatesAsync.
-        if (IsRefusal(run.ExitCode) && (stillOutdated || newVersion is null))
+        // A version winget itself calls unknown is below every available one to it, so with --include-unknown "no applicable
+        // upgrade" is about the installers, never about being up to date.
+        var versionUnknown = newVersion is not null && VersionComparer.IsUnknown(newVersion);
+        if (IsRefusal(run.ExitCode) && (stillOutdated || newVersion is null || (versionUnknown && unknownIncluded)))
         {
             InstallResult plain;
             if (run.ExitCode == WingetOutputParser.ExitNoApplicableUpgrade)
@@ -923,6 +944,15 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
             var message = $"winget does not list '{wingetId}' as installed in the {context.Context} scope (exit 0x{run.ExitCode:X8}).";
             _logger.LogInformation("{AppId}: {Message} Trying the next id, if any.", app.AppId, message);
             return UpgradeOutcome.NotInstalled(InstallResult.Fail(message, run.ExitCode));
+        }
+
+        if (run.ExitCode == WingetOutputParser.ExitNoApplicableUpgrade && versionUnknown)
+        {
+            // Without --include-unknown winget answers this for every package of unknown version, before it looks at any
+            // installer: the setting was switched off since the scan, or the service is too old to pass it on.
+            var message = $"winget cannot tell the installed version of '{wingetId}' and left it alone; nothing was installed. Such packages are only upgraded with WingetIncludeUnknown.";
+            _logger.LogInformation("{AppId}: {Message}", app.AppId, message);
+            return UpgradeOutcome.Final(InstallResult.Ok(message, run.ExitCode) with { InstalledVersion = newVersion, NothingInstalled = true });
         }
 
         if (run.ExitCode == WingetOutputParser.ExitNoApplicableUpgrade)
@@ -964,8 +994,29 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
 
         _logger.LogInformation("{AppId}: winget upgrade finished (exit 0x{Hex}){Reboot}; installed version now {Version}.", app.AppId, run.ExitCode.ToString("X8"),
             result.RebootRequired ? ", reboot required" : string.Empty, newVersion ?? update.AvailableVersion);
-        return UpgradeOutcome.Final(result with { InstalledVersion = newVersion ?? update.AvailableVersion });
+        return UpgradeOutcome.Final(SayUnverified(result, update, wingetId, newVersion) with { InstalledVersion = newVersion ?? update.AvailableVersion });
     }
+
+    /// <summary>Whether the configured arguments already carry winget's flag for upgrading packages of unknown version, under any of its names.</summary>
+    private bool PassesIncludeUnknown(string? extraArgs) =>
+        HasArgument(extraArgs, "--include-unknown", "--unknown", "-u") || HasArgument(_options.WingetGlobalArgs, "--include-unknown", "--unknown", "-u");
+
+    /// <summary>
+    /// " --include-unknown", or empty when the configured arguments pass it already. Without it <c>winget upgrade</c> leaves a
+    /// package of unknown version out of its listing and refuses to upgrade it with "no applicable upgrade" (0x8A15002B),
+    /// whatever installers it has (winget-cli 1.30, SelectLatestApplicableVersion). Only <c>winget upgrade</c> knows it.
+    /// </summary>
+    private string IncludeUnknownArgument(string? extraArgs) => PassesIncludeUnknown(extraArgs) ? string.Empty : " --include-unknown";
+
+    /// <summary>
+    /// The message of a successful install when winget still cannot tell the product's version: its exit code is then all there
+    /// is, so the result says that the version was not verified (and <see cref="InstallResult.InstalledVersion"/> stays
+    /// "Unknown" - the available version would count as read back from the device). Any other result is returned as it is.
+    /// </summary>
+    internal static InstallResult SayUnverified(InstallResult result, PendingUpdate update, string wingetId, string? versionAfter) =>
+        !result.Success || result.RebootRequired || versionAfter is null || !VersionComparer.IsUnknown(versionAfter)
+            ? result
+            : result with { Message = $"winget reports that {update.AvailableVersion} was installed, but it cannot tell the installed version of '{wingetId}', so this could not be verified." };
 
     /// <summary>
     /// Whether a plain <c>winget upgrade</c> exit code is a refusal that sends the install on to the next configured id
@@ -1269,7 +1320,7 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
 
         _logger.LogInformation("{AppId}: 'winget install --force' finished (exit 0x{Hex}){Reboot}; installed version now {Version}.", app.AppId, run.ExitCode.ToString("X8"),
             result.RebootRequired ? ", reboot required" : string.Empty, newVersion ?? update.AvailableVersion);
-        return result with { InstalledVersion = newVersion ?? update.AvailableVersion };
+        return SayUnverified(result, update, wingetId, newVersion) with { InstalledVersion = newVersion ?? update.AvailableVersion };
     }
 
     /// <summary>How much of the service's reply text goes into the result: that text is the only evidence that reaches the cloud.</summary>
@@ -1540,8 +1591,11 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
         return result;
     }
 
-    /// <summary>Installer versions already read, by installer URL: a corrected manifest points at another URL, so a reading never goes stale.</summary>
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string?> InstallerVersions = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>
+    /// Where <see cref="CheckInstallerVersionAsync"/> remembers what it read. Null (the default): the process's own cache, or
+    /// none in a test that serves the installer bytes itself (<see cref="InstallerRangeReader"/>).
+    /// </summary>
+    internal InstallerVersionCache? InstallerVersions { get; init; }
 
     /// <summary>
     /// The check at an install turn, before anything is closed or started: which exe installer winget would run for the
@@ -1552,7 +1606,10 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
     /// both contexts: <c>show</c> does not depend on what is installed, and <c>--scope user</c> selects the installer the
     /// user's session would. Null when there is nothing to judge - not a winget update, an uncorrelated install, no exe
     /// installer, the package shown is another version, no version resource, any failure - and the install goes ahead as
-    /// before. Never throws, except for cancellation by <paramref name="ct"/>.
+    /// before. What was read within the last hours is used again (<see cref="InstallerVersionCache"/>), except after the
+    /// user's own "Install now" since then, and except for a version that would hold the update back: that one is always read
+    /// afresh, so the attempt after the hold sees the file as it is now (it follows a hold of two hours, so such reads stay
+    /// rare). Never throws, except for cancellation by <paramref name="ct"/>.
     /// </summary>
     public async Task<InstallerVersionCheck?> CheckInstallerVersionAsync(AppPolicy app, PendingUpdate update, CancellationToken ct)
     {
@@ -1574,13 +1631,15 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
             var url = ParseInstallerUrl(show.CombinedOutput);
             if (url is null || !InstallerVersionProbe.IsExeUrl(url, out _)) return null;
 
-            string? version;
-            if (InstallerRangeReader is null && InstallerVersions.TryGetValue(url, out var cached)) version = cached;
-            else
+            var cache = InstallerVersions ?? (InstallerRangeReader is null ? InstallerVersionCache.Shared : new InstallerVersionCache());
+            if (!cache.TryGet(url, out var version, out var readAtUtc) || readAtUtc < update.PrioritizedUtc
+                || InstallerVersionProbe.IsMislabeled(version, update.InstalledVersion, update.AvailableVersion))
             {
-                version = await InstallerVersionProbe.ReadVersionAsync(url, _options.DownloadDirectory,
+                var read = await InstallerVersionProbe.ReadVersionAsync(url, _options.DownloadDirectory,
                     InstallerRangeReader ?? InstallerVersionProbe.CreateReader(_options.ProxyUrl), ct).ConfigureAwait(false);
-                if (InstallerRangeReader is null && InstallerVersions.Count < 500) InstallerVersions[url] = version;
+                cache.Set(url, read);
+                // A server that does not answer now says nothing against the version read a short while ago.
+                version = read ?? version;
             }
             if (version is null) return null;
 
@@ -1643,7 +1702,10 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
     /// <c>winget install --force</c> would only add the new package next to the old one, so this does literally what
     /// winget's own message asks: uninstall the current package, then install the new one. The order is therefore
     /// fixed - uninstall first - and that is exactly the risk the setting opts into: between the two steps the
-    /// application is not installed, and if the install fails it stays that way until the next scan. When several
+    /// application is not installed. The current install is therefore only removed once winget has named the installer that
+    /// replaces it and that installer has been downloaded (or, where winget cannot download it ahead, was asked for; see
+    /// <see cref="SecureReplacementAsync"/>), and an install that fails all the same leaves a record by which the
+    /// application is installed again (<see cref="InstallResult.ReinstallOwed"/>, <see cref="InstallOwedAsync"/>). When several
     /// versions of the package are registered and winget refuses to choose (0x8A150016) the uninstall is run once more
     /// with <c>--all-versions</c>, because replacing every registered version is what the take-over is for. Whether the
     /// removal worked is judged by what winget lists afterwards rather than by its exit code, because winget reports the
@@ -1651,9 +1713,9 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
     /// is judged only by the version winget reports afterwards, never by the exit code. When the listing still shows the
     /// old version the resisting registration is looked at: a Windows Installer entry whose product Windows Installer
     /// does not have any more can only be cleared by deleting the Uninstall key, which the agent then does itself (see
-    /// <see cref="RemoveStaleMsiRegistrations"/>) before it asks winget once more. In the user context the take-over
-    /// first checks with <c>winget show</c> that a per-user or MSIX installer exists and does not uninstall anything
-    /// when there is none, because the install step never starts a machine-wide installer there.
+    /// <see cref="RemoveStaleMsiRegistrations"/>) before it asks winget once more. In both contexts <c>winget show</c> is
+    /// asked first, with the install step's own filter, and nothing is uninstalled unless it names an installer - in the
+    /// user context a per-user or MSIX one, because the install step never starts a machine-wide installer there.
     /// </summary>
     private async Task<InstallResult> ReplaceAsync(AppPolicy app, PendingUpdate update, ExecutionContextInfo context, string winget,
         string wingetId, string sourceName, int refusalExitCode, IProgress<string>? progress, CancellationToken ct)
@@ -1666,9 +1728,12 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
         // An MSIX copy is only ever replaced by an MSIX package: removing it to install a classic build is not a take-over
         // this agent makes on its own (see ReadMsixCopyAsync).
         var installedAsMsix = MsixCopyCheck(app, context, winget, wingetId, sourceName, update.InstalledVersion, ct);
+        string filter = ScopeArgument(context), shown = string.Empty;
         if (!context.IsSystem)
         {
-            var availability = await CheckPerUserInstallerAsync(app, winget, wingetId, sourceName, context, ct, installedAsMsix).ConfigureAwait(false);
+            var check = await CheckPerUserInstallerAsync(app, winget, wingetId, sourceName, context, ct, installedAsMsix).ConfigureAwait(false);
+            var availability = check.Availability;
+            (filter, shown) = (check.Filter, check.Show);
             if (availability != InstallerAvailability.Available)
             {
                 // Only asked when an installer of another type was found, so a value means that one was not counted.
@@ -1677,28 +1742,35 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
                     ? $"{prefix} {name} is installed as an MSIX package; winget offers no MSIX update for it. The current install was left in place."
                     : availability == InstallerAvailability.None
                     ? $"{prefix} {MachineOnlyMessage(wingetId)} The current install was left in place."
-                    : $"{prefix} Whether winget has a per-user or MSIX installer for '{wingetId}' could not be confirmed, so the current install was left in place (the take-over never removes what it may not be able to reinstall).";
+                    : $"{prefix} Whether winget has a per-user or MSIX installer for '{wingetId}' could not be confirmed{NetworkReason(check.NetworkError)}, so the current install was left in place (the take-over never removes what it may not be able to reinstall).";
                 _logger.LogWarning("{AppId}: {Message}", app.AppId, message);
-                return InstallResult.Fail(message, availability == InstallerAvailability.None ? WingetOutputParser.ExitNoApplicableInstaller : -1);
+                return InstallResult.Fail(message, availability == InstallerAvailability.None ? WingetOutputParser.ExitNoApplicableInstaller : -1)
+                    with { NetworkUnavailable = availability == InstallerAvailability.Unknown && check.NetworkError is not null };
             }
         }
 
         // ---- 0. as LocalSystem: which installer would the machine-scope install select? None at all: nothing is removed.
         // An MSIX installer (PowerShell 7.7, whose manifest has nothing else and declares no scope): the install step asks for
         // it explicitly, so winget cannot pick anything else, and the package is staged and provisioned for all users.
+        // Neither when winget gave no answer: without one nobody knows whether the install step will find an installer.
         string? systemInstallerType = null;
         if (context.IsSystem)
         {
-            var show = await RunShowAsync(winget, wingetId, sourceName, context, ScopeArgument(context), ct).ConfigureAwait(false);
-            var plan = PlanSystemTakeOver(show.Started && !show.TimedOut, show.ExitCode, show.CombinedOutput);
+            var show = await RunShowAsync(winget, wingetId, sourceName, context, filter, ct).ConfigureAwait(false);
+            shown = show.CombinedOutput;
+            var answered = show.Started && !show.TimedOut;
+            var plan = PlanSystemTakeOver(answered, show.ExitCode, shown);
             if (!plan.Proceed)
             {
-                var none = IsNoApplicableInstaller(show.ExitCode, show.CombinedOutput);
+                var none = answered && IsNoApplicableInstaller(show.ExitCode, shown);
+                int? network = answered && !none ? InstallFailureClassifier.NetworkErrorCode(show.ExitCode, shown) : null;
+                var why = !show.Started ? $" ({show.StartFailure})" : show.TimedOut ? " (winget show timed out)"
+                    : network is not null ? NetworkReason(network) : show.ExitCode != 0 ? $" (winget show exited with 0x{show.ExitCode:X8})" : string.Empty;
                 var message = none
                     ? $"{prefix} winget has no installer for '{wingetId}' in the machine scope, so the current install was left in place."
-                    : $"{prefix} winget did not name an installer for '{wingetId}' in the machine scope, so the current install was left in place (the take-over never removes what it may not be able to reinstall).";
+                    : $"{prefix} winget did not name an installer for '{wingetId}' in the machine scope{why}, so the current install was left in place (the take-over never removes what it may not be able to reinstall).";
                 _logger.LogWarning("{AppId}: {Message}", app.AppId, message);
-                return InstallResult.Fail(message, none ? WingetOutputParser.ExitNoApplicableInstaller : -1);
+                return InstallResult.Fail(message, none ? WingetOutputParser.ExitNoApplicableInstaller : -1) with { NetworkUnavailable = network is not null };
             }
             systemInstallerType = plan.InstallerType;
             if (systemInstallerType is not null)
@@ -1706,9 +1778,42 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
                     app.AppId, wingetId, systemInstallerType);
         }
 
-        // ---- 1. remove the current install.
+        // ---- 0. both: fetch the replacement while the current install is still there.
+        var secured = await SecureReplacementAsync(app, update, context, winget, wingetId, sourceName, filter, shown, prefix, progress, ct).ConfigureAwait(false);
+        if (secured.Stop is not null) return secured.Stop;
+
         _logger.LogInformation("{AppId}: winget refused to upgrade '{WingetId}' (install technology mismatch, 0x{Code:X8}) and WingetReplaceOnMismatch is set; removing the current install in the {Context} context.",
             app.AppId, wingetId, refusalExitCode, context.Context);
+        var owed = new OwedReinstall
+        {
+            WingetId = wingetId,
+            // The user context's second filter is the MSIX one, whose answer need not name the type.
+            InstallerType = systemInstallerType is not null || (!context.IsSystem && (filter == UserContextInstallFilter(1) || IsMsixInstallerType(ParseInstallerType(shown)))) ? "msix" : null,
+        };
+        try
+        {
+            return await RemoveAndInstallAsync(app, update, context, winget, wingetId, sourceName, prefix, owed, installedAsMsix, systemInstallerType, progress, ct).ConfigureAwait(false);
+        }
+        finally { DiscardReplacementDownload(app, secured.Downloaded); }
+    }
+
+    /// <summary>", because the network was unavailable (…)" for a <c>winget show</c> that failed with a network error; empty otherwise.</summary>
+    private static string NetworkReason(int? networkError) =>
+        networkError is { } code ? $" because the network was unavailable ({InstallFailureClassifier.DescribeNetworkError(code)})" : string.Empty;
+
+    /// <summary>
+    /// The take-over's two steps, once the replacement is known to be there (see <see cref="ReplaceAsync"/>). From right
+    /// before the uninstall <paramref name="owed"/> is on record (<see cref="ProviderOptions.ReinstallOwedChanged"/>); it is
+    /// taken back when winget still lists the current install, and goes with every result that leaves the application
+    /// missing, or may have.
+    /// </summary>
+    private async Task<InstallResult> RemoveAndInstallAsync(AppPolicy app, PendingUpdate update, ExecutionContextInfo context, string winget, string wingetId,
+        string sourceName, string prefix, OwedReinstall owed, Lazy<Task<bool>> installedAsMsix, string? systemInstallerType, IProgress<string>? progress, CancellationToken ct)
+    {
+        var name = string.IsNullOrWhiteSpace(app.DisplayName) ? app.AppId : app.DisplayName;
+
+        // ---- 1. remove the current install.
+        await TellReinstallOwedAsync(app, owed).ConfigureAwait(false);
         progress?.Report($"Removing the current install of {name} via winget...");
 
         var uninstall = await RunUninstallAsync(app, winget, wingetId, sourceName, context, allVersions: false, progress, ct).ConfigureAwait(false);
@@ -1729,11 +1834,20 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
         {
             var message = $"{prefix} Removing the current install was refused because another installation is in progress ({step} exited with 0x{uninstall.ExitCode:X8}); the current install was left in place.";
             _logger.LogWarning("{AppId}: {Message}", app.AppId, message);
+            await TellReinstallOwedAsync(app, null).ConfigureAwait(false);
             return InstallResult.Busy(message, uninstall.ExitCode);
         }
+        // Whether the current install is known to be there still, should the removal count as failed.
+        var stillInstalled = !uninstall.Started;
         string? uninstallFailure = null;
         if (!uninstall.Started) uninstallFailure = uninstall.StartFailure;
-        else if (uninstall.TimedOut) uninstallFailure = $"{step} timed out after {_options.InstallTimeout.TotalMinutes:0} minutes and was terminated.";
+        else if (uninstall.TimedOut)
+        {
+            uninstallFailure = $"{step} timed out after {_options.InstallTimeout.TotalMinutes:0} minutes and was terminated.";
+            // The uninstaller may have got anywhere by then.
+            var afterTimeout = await ReadInstalledAfterAsync(app, context, winget, wingetId, sourceName, ct).ConfigureAwait(false);
+            stillInstalled = !string.IsNullOrWhiteSpace(afterTimeout?.Row?.Version);
+        }
         else if (uninstall.ExitCode != 0) uninstallFailure = $"{step} exited with 0x{uninstall.ExitCode:X8}. {uninstall.LastLines()}".TrimEnd();
 
         if (uninstall.Started && !uninstall.TimedOut && uninstallFailure is not null)
@@ -1742,6 +1856,7 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
             // them resists, so ask what is actually installed now.
             var after = await ReadInstalledAfterAsync(app, context, winget, wingetId, sourceName, ct).ConfigureAwait(false);
             var versionAfter = string.IsNullOrWhiteSpace(after?.Row?.Version) ? null : after!.Row!.Version;
+            stillInstalled = versionAfter is not null;
             var notInstalledAfter = after?.NotInstalled == true;
             var listing = after is null
                 ? "the installed state could not be re-read afterwards"
@@ -1808,103 +1923,50 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
                 : string.Empty;
             var message = $"{prefix} Removing the current install with winget failed:{retryNote} {uninstallFailure}";
             _logger.LogError("{AppId}: {Message}", app.AppId, message);
-            return InstallResult.Fail(message, uninstall.Started && !uninstall.TimedOut ? uninstall.ExitCode : -1);
+            if (stillInstalled) await TellReinstallOwedAsync(app, null).ConfigureAwait(false);
+            // Not known to be there: owed. The next attempt looks first and installs only what is really missing.
+            return InstallResult.Fail(message, uninstall.Started && !uninstall.TimedOut ? uninstall.ExitCode : -1) with { ReinstallOwed = stillInstalled ? null : owed };
         }
 
-        // ---- 2. install the new package: --scope machine as LocalSystem; in the user context --scope user first and
-        // --installer-type msix second (an MSIX installer declares no scope, so "--scope user" alone would miss it),
-        // never unfiltered, so a machine-wide installer is never started in the user's session.
+        // ---- 2. install the new package (see InstallOverNothingAsync for the filters).
         _logger.LogInformation("{AppId}: the previous install of '{WingetId}' was removed; installing {Version} with winget in the {Context} context.",
             app.AppId, wingetId, update.AvailableVersion, context.Context);
         progress?.Report($"Installing {name} {update.AvailableVersion} via winget...");
 
-        var installStep = await RunInstallStepAsync(app, update, context, winget, wingetId, sourceName, force: false, systemScope: true, progress, ct,
-            installedAsMsix, systemInstallerType).ConfigureAwait(false);
-        var install = installStep.Run;
-        if (install.Started && !install.TimedOut && installStep.NoPerUserInstaller)
-        {
-            // The pre-check found an installer, so this should not happen. Deliberately not reported as "no applicable
-            // installer": the old install is gone, so no further fallback may run for another id.
-            var message = $"{prefix} The previous install was removed; {MachineOnlyMessage(wingetId)} The application may now be missing on this device.";
-            _logger.LogError("{AppId}: {Message}", app.AppId, message);
-            return InstallResult.Fail(message, -1);
-        }
-        if (!install.Started)
-        {
-            var message = $"{prefix} The previous install was removed; installing {update.AvailableVersion} with winget failed: {install.StartFailure}. The application may now be missing on this device.";
-            _logger.LogError("{AppId}: {Message}", app.AppId, message);
-            return InstallResult.Fail(message, -1);
-        }
-        if (install.TimedOut)
-        {
-            var message = $"{prefix} The previous install was removed; installing {update.AvailableVersion} with winget failed: winget install timed out after {_options.InstallTimeout.TotalMinutes:0} minutes and was terminated. The application may now be missing on this device.";
-            _logger.LogError("{AppId}: {Message}", app.AppId, message);
-            return InstallResult.Fail(message, -1);
-        }
+        var outcome = await InstallOverNothingAsync(app, update, context, winget, wingetId, sourceName, installedAsMsix, systemInstallerType, progress, ct).ConfigureAwait(false);
+        var result = outcome.Result;
 
-        var result = InterpretWingetExitCode(install.ExitCode, install);
-        var newVersion = await ReadVersionAfterAsync(app, context, winget, wingetId, sourceName, ct).ConfigureAwait(false);
-        var stillOutdated = IsStillOutdated(newVersion, update.AvailableVersion);
-
-        // An MSIX package provisioned as LocalSystem: SYSTEM's winget listing may not show it (it is registered for nobody
-        // yet), so the package registrations on the device decide then. The family is what the signed-in users' tray agents
-        // register right away (InstallResult.ProvisionedPackageFamilyName).
-        string? provisionedFamily = null;
-        if (context.IsSystem && systemInstallerType is not null && result.Success)
+        // Judged by the version read back. A refusal because Windows Installer was busy, or a lost network, is deliberately
+        // reported as a plain failure here, not as a hold: the application is now missing, which the user must hear about.
+        if (outcome.Failure is not null || (IsStillOutdated(outcome.Version, update.AvailableVersion) && !result.RebootRequired))
         {
-            var msix = await ReadProvisionedMsixAsync(app, winget, wingetId, sourceName, update.AvailableVersion, ct).ConfigureAwait(false);
-            provisionedFamily = msix.Family;
-            // The package registrations win over SYSTEM's listing even when that shows a version: as SYSTEM winget lists a
-            // provisioned bundle with the bundle's own version (PowerShell 7.7: "MSIX\Microsoft.PowerShell_2026.1110.418.0_
-            // neutral_~_8wekyb3d8bbwe", 2026.1110.418.0 for package 7.7.0.0, CPC-hsk-HSNE00X 2026-11-12).
-            if (msix.Version is not null && newVersion is not null && !stillOutdated
-                && !string.Equals(newVersion, msix.Version, StringComparison.OrdinalIgnoreCase))
-            {
-                _logger.LogInformation("{AppId}: winget's machine-scope listing shows {Listed} for '{WingetId}' (a provisioned bundle's own version); the MSIX package {Family} is {Version}, which is recorded.",
-                    app.AppId, newVersion, wingetId, msix.Family, msix.Version);
-                newVersion = msix.Version;
-            }
-            else if ((newVersion is null || stillOutdated) && msix.Version is not null)
-            {
-                _logger.LogInformation("{AppId}: winget's machine-scope listing shows {Listed} for '{WingetId}', but the MSIX package {Family} {Version} is on the device; the take-over took.",
-                    app.AppId, newVersion ?? "nothing", wingetId, msix.Family, msix.Version);
-                newVersion = msix.Version;
-                stillOutdated = false;
-            }
-        }
-
-        // Stricter than the other paths: the old install is gone, so "winget says success but no version can be read"
-        // is not good enough to record a success - the next scan settles what is really on the device. A refusal because
-        // Windows Installer was busy is deliberately reported as a plain failure here, not as InstallerBusy: the
-        // application is now missing, which the user must hear about, and a later "upgrade" would find nothing to upgrade.
-        if (!result.Success || newVersion is null || (stillOutdated && !result.RebootRequired))
-        {
-            var detail = !result.Success ? result.Message
-                : newVersion is null ? $"winget reported success (exit 0x{install.ExitCode:X8}) but the installed version could not be verified"
-                : $"winget reported success (exit 0x{install.ExitCode:X8}) but the installed version is still {newVersion}, expected {update.AvailableVersion}";
-            var message = $"{prefix} The previous install was removed; installing {update.AvailableVersion} with winget failed: {detail}. The application may now be missing on this device.";
+            var detail = outcome.Failure ?? $"winget reported success (exit 0x{result.ExitCode:X8}) but the installed version is still {outcome.Version}, expected {update.AvailableVersion}";
+            // winget lists a version: whatever went wrong, the application is there, and the next scan reads it.
+            var missing = outcome.Version is null;
+            var message = $"{prefix} The previous install was removed; installing {update.AvailableVersion} with winget failed: {detail.TrimEnd('.')}."
+                          + (missing ? " The application may now be missing on this device; it will be installed again." : string.Empty);
             _logger.LogError("{AppId}: {Message}", app.AppId, message);
-            return InstallResult.Fail(message, install.ExitCode);
+            if (!missing) await TellReinstallOwedAsync(app, null).ConfigureAwait(false);
+            return InstallResult.Fail(message, result.ExitCode) with { ReinstallOwed = missing ? owed : null };
         }
 
         _logger.LogInformation("{AppId}: replaced '{WingetId}' via winget uninstall + install (exit 0x{Hex}){Reboot}; installed version now {Version}.", app.AppId, wingetId,
-            install.ExitCode.ToString("X8"), result.RebootRequired ? ", reboot required" : string.Empty, newVersion ?? update.AvailableVersion);
-        return result with { InstalledVersion = newVersion ?? update.AvailableVersion, ProvisionedPackageFamilyName = provisionedFamily };
+            result.ExitCode.ToString("X8"), result.RebootRequired ? ", reboot required" : string.Empty, outcome.Version);
+        return result with { InstalledVersion = outcome.Version, ProvisionedPackageFamilyName = outcome.ProvisionedFamily };
     }
 
     /// <summary>
     /// What the take-over as LocalSystem does, from <c>winget show --scope machine</c> for the package. Pure, so the rule is
-    /// testable. No answer (not started, timed out) or any other failure: go ahead as before, with no installer type.
-    /// "No applicable installer": stop before anything is uninstalled - the install step would find nothing either. The same
-    /// for an answer with exit 0 that names no installer (<see cref="NamesInstaller"/>): that is how the same message looks
-    /// in another language. An MSIX installer: go ahead with <c>--installer-type msix</c>.
+    /// testable. It goes ahead only when winget answered with exit 0 and named an installer (<see cref="NamesInstaller"/>;
+    /// "no applicable installer" exits 0 as well, and in another language only the missing installer tells). Everything else
+    /// - that message, a failure, no answer at all - stops it before anything is uninstalled: until 1.1.60 it went ahead when
+    /// winget did not answer, and a device whose winget was in that state could not install the new version either. An MSIX
+    /// installer: go ahead with <c>--installer-type msix</c>.
     /// </summary>
     internal static (bool Proceed, string? InstallerType) PlanSystemTakeOver(bool answered, int exitCode, string? showOutput)
     {
-        if (!answered) return (true, null);
-        if (IsNoApplicableInstaller(exitCode, showOutput)) return (false, null);
-        if (exitCode == 0 && !NamesInstaller(showOutput)) return (false, null);
-        return exitCode == 0 && IsMsixInstallerType(ParseInstallerType(showOutput)) ? (true, "msix") : (true, null);
+        if (!answered || exitCode != 0 || IsNoApplicableInstaller(exitCode, showOutput) || !NamesInstaller(showOutput)) return (false, null);
+        return (true, IsMsixInstallerType(ParseInstallerType(showOutput)) ? "msix" : null);
     }
 
     /// <summary>
@@ -2325,16 +2387,23 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
     private enum InstallerAvailability { Available, None, Unknown }
 
     /// <summary>
+    /// The answer of <see cref="CheckPerUserInstallerAsync"/>: when available, the filter that found the installer and
+    /// winget's output for it; when unknown, the network error a <c>winget show</c> ended with, if that was the reason.
+    /// </summary>
+    private sealed record PerUserInstaller(InstallerAvailability Availability, string Filter = "", string Show = "", int? NetworkError = null);
+
+    /// <summary>
     /// Asks <c>winget show</c> whether the package has a per-user or an MSIX installer, with the same two filters the
     /// install step uses. Available when either answers with a manifest that is not a portable package; None when both
     /// say "no applicable installer" or name a portable package (which the install step never runs, see
     /// <see cref="RunInstallStepAsync"/>); Unknown otherwise (winget failed for another reason, or named no installer), in which case the
     /// take-over does not uninstall either. With <paramref name="installedAsMsix"/> only an MSIX installer counts.
     /// </summary>
-    private async Task<InstallerAvailability> CheckPerUserInstallerAsync(AppPolicy app, string winget, string wingetId, string sourceName,
+    private async Task<PerUserInstaller> CheckPerUserInstallerAsync(AppPolicy app, string winget, string wingetId, string sourceName,
         ExecutionContextInfo context, CancellationToken ct, Lazy<Task<bool>>? installedAsMsix = null)
     {
         var none = 0;
+        int? networkError = null;
         for (var attempt = 0; attempt < UserContextInstallAttempts; attempt++)
         {
             var filter = UserContextInstallFilter(attempt);
@@ -2372,12 +2441,13 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
             if (run.ExitCode == 0)
             {
                 _logger.LogDebug("{AppId}: winget has an installer for '{WingetId}' matching '{Filter}'.", app.AppId, wingetId, filter.Trim());
-                return InstallerAvailability.Available;
+                return new PerUserInstaller(InstallerAvailability.Available, filter, run.CombinedOutput);
             }
+            networkError ??= InstallFailureClassifier.NetworkErrorCode(run.ExitCode, run.CombinedOutput);
             _logger.LogWarning("{AppId}: 'winget show' for '{WingetId}' ({Filter}) exited with 0x{Code:X8}: {Tail}", app.AppId, wingetId, filter.Trim(),
                 run.ExitCode, run.LastLines(2));
         }
-        return none == UserContextInstallAttempts ? InstallerAvailability.None : InstallerAvailability.Unknown;
+        return new PerUserInstaller(none == UserContextInstallAttempts ? InstallerAvailability.None : InstallerAvailability.Unknown, NetworkError: networkError);
     }
 
     /// <summary>
@@ -2973,6 +3043,8 @@ public sealed partial class WingetProvider : IUpdateProvider, IScanSnapshotProvi
                 var args = new StringBuilder().Append("upgrade");
                 AppendSource(args, sourceName);
                 args.Append(" --accept-source-agreements --disable-interactivity").Append(ScopeArgument(context));
+                // "winget list" names the available version of a package of unknown version; this listing leaves the package out.
+                if (_options.WingetIncludeUnknown) args.Append(IncludeUnknownArgument(null));
                 AppendExtra(args, _options.WingetGlobalArgs);
                 var run = await RunLookupAsync(winget, args.ToString(), _options.CheckTimeout, context, ct).ConfigureAwait(false);
                 if (run.Started && !run.TimedOut)

@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
+using Arkimentum.AppMonitor.Networking;
 using Microsoft.Extensions.Logging;
 
 namespace Arkimentum.AppMonitor.Cloud;
@@ -42,20 +43,25 @@ public sealed class CloudClient : IDisposable
         if (_baseUri.Scheme != Uri.UriSchemeHttps && !_baseUri.IsLoopback)
             throw new ArgumentException("The cloud server URL must use https.", nameof(serverUrl));
 
-        handler ??= new SocketsHttpHandler
-        {
-            AutomaticDecompression = DecompressionMethods.All,
-            PooledConnectionLifetime = TimeSpan.FromMinutes(10),
-            // Explicit proxy when configured; otherwise the system proxy (UseProxy=true with Proxy=null).
-            Proxy = string.IsNullOrWhiteSpace(proxyUrl) ? null : new WebProxy(proxyUrl),
-            UseProxy = true,
-        };
-        _http = new HttpClient(handler, disposeHandler: true) { BaseAddress = _baseUri, Timeout = TimeSpan.FromSeconds(60) };
+        _http = new HttpClient(handler ?? CreateHandler(logger, proxyUrl), disposeHandler: true) { BaseAddress = _baseUri, Timeout = TimeSpan.FromSeconds(60) };
         _http.DefaultRequestHeaders.UserAgent.ParseAdd(UserAgent);
         _http.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
     }
 
+    /// <summary>The handler of a client that is given none. It follows redirects, but as .NET does it: never from https to http.</summary>
+    internal static SocketsHttpHandler CreateHandler(ILogger logger, string? proxyUrl) => new()
+    {
+        AutomaticDecompression = DecompressionMethods.All,
+        PooledConnectionLifetime = TimeSpan.FromMinutes(10),
+        // Explicit proxy when configured; otherwise the system proxy (UseProxy=true with Proxy=null).
+        Proxy = ProxyAddress.Create(proxyUrl, logger),
+        UseProxy = true,
+    };
+
     public Uri BaseUri => _baseUri;
+
+    /// <summary>How long <see cref="DownloadAsync"/> waits for the next piece of a download; shortened by the tests.</summary>
+    public TimeSpan DownloadIdleTimeout { get; init; } = BodyReader.DefaultIdleTimeout;
 
     // ------------------------------------------------------------------------------------------ device endpoints
 
@@ -118,7 +124,11 @@ public sealed class CloudClient : IDisposable
         return await ReadAsync<T>(response, ct).ConfigureAwait(false);
     }
 
-    /// <summary>Downloads a release package to <paramref name="destinationPath"/> and returns its SHA-256 (lower-case hex).</summary>
+    /// <summary>
+    /// Downloads a release package to <paramref name="destinationPath"/> and returns its SHA-256 (lower-case hex). Throws
+    /// <see cref="TimeoutException"/> when the connection goes silent (<see cref="DownloadIdleTimeout"/>); what arrived until
+    /// then stays in the file, for the caller to remove.
+    /// </summary>
     public async Task<string> DownloadAsync(string url, string destinationPath, IProgress<string>? progress, CancellationToken ct)
     {
         using var response = await _http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
@@ -129,7 +139,7 @@ public sealed class CloudClient : IDisposable
         using var sha = System.Security.Cryptography.SHA256.Create();
         var buffer = new byte[1 << 17];
         long total = response.Content.Headers.ContentLength ?? -1, done = 0; int read, lastPct = -1;
-        while ((read = await source.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+        while ((read = await BodyReader.ReadAsync(source, buffer, DownloadIdleTimeout, ct).ConfigureAwait(false)) > 0)
         {
             await target.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
             sha.TransformBlock(buffer, 0, read, null, 0);

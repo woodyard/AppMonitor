@@ -6,6 +6,9 @@ namespace Arkimentum.AppMonitor.Models;
 /// </summary>
 public sealed class PendingUpdate
 {
+    /// <summary>How many failures in a row are retried automatically; after that only the user's own Update tries again.</summary>
+    public const int MaxAutomaticRetries = 3;
+
     public required string AppId { get; set; }
     public string DisplayName { get; set; } = string.Empty;
     public string? InstalledVersion { get; set; }
@@ -25,12 +28,27 @@ public sealed class PendingUpdate
     /// <summary>When set, blocking processes will be terminated at this time.</summary>
     public DateTimeOffset? ForceCloseAtUtc { get; set; }
     /// <summary>
+    /// When the countdown to <see cref="ForceCloseAtUtc"/> began, which is when the user was told of it; means nothing without
+    /// that time. The service honours a countdown only when it was awake for all of it
+    /// (<c>PolicyEngine.ClearLostCountdown</c>). Added after 1.1.60; a countdown without it is announced again.
+    /// </summary>
+    public DateTimeOffset? ForceCloseSinceUtc { get; set; }
+    /// <summary>
     /// Set when a user pressed "Close apps and update" (added after 1.1.1; older state files simply lack it).
     /// The tray closes and then kills what it can reach in its own session; whatever still blocks is elevated or
     /// in another session, so the service - running as LocalSystem - terminates it instead of prompting again,
     /// which is what used to make the dialog reappear forever. Cleared when the install finishes or fails.
+    /// The time is the user's click, and it covers only the processes that were running then
+    /// (<see cref="Native.CloseRequestScope"/>): when one started since is in the way, the user is asked again and this is cleared.
     /// </summary>
     public DateTimeOffset? ForceCloseRequestedUtc { get; set; }
+    /// <summary>
+    /// When the user was last asked again because a process started after their "Close apps and update" was in the way. A
+    /// renewed click that is overtaken the same way ends the attempt instead of asking forever (see
+    /// <c>PolicyEngine.IsCloseRequestOvertakenAgain</c>, which also says when this no longer counts). Added after 1.1.60; a
+    /// state file or an IPC message without it means the user was not asked again.
+    /// </summary>
+    public DateTimeOffset? CloseAskedAgainUtc { get; set; }
     public DateTimeOffset? InstalledAtUtc { get; set; }
 
     /// <summary>
@@ -116,6 +134,15 @@ public sealed class PendingUpdate
     public DateTimeOffset? InstallerBusyUntilUtc { get; set; }
 
     /// <summary>
+    /// When the current run of attempts that found Windows Installer busy began (see <see cref="InstallerBusyUntilUtc"/>);
+    /// null when there is none. Added after 1.1.60, like <see cref="InstallerBusyRefusals"/>.
+    /// </summary>
+    public DateTimeOffset? InstallerBusySinceUtc { get; set; }
+
+    /// <summary>How many attempts in a row found Windows Installer busy (see <see cref="InstallerBusyUntilUtc"/>).</summary>
+    public int InstallerBusyRefusals { get; set; }
+
+    /// <summary>
     /// The check at the last install turn found winget's package mislabeled: the installer it would run carries
     /// <see cref="MislabeledInstallerVersion"/>, the installed version, not <see cref="AvailableVersion"/>
     /// (Microsoft.VisualStudioCode 1.142.0 with the 1.141.2 installers, October 2026). Nothing was closed or started; no
@@ -179,6 +206,41 @@ public sealed class PendingUpdate
     /// button still tries. Cleared by a newer available version and an installed update. Added after 1.1.58.
     /// </summary>
     public string? UninstallFailedVersion { get; set; }
+
+    /// <summary>
+    /// The application was removed by the take-over and is still to be installed again (see <see cref="OwedReinstall"/>):
+    /// <see cref="InstalledVersion"/> is then the version that was there before. A scan that finds nothing installed keeps the
+    /// update, and every attempt is a plain <c>winget install</c>. Ends when the application is installed again or some days
+    /// later (<c>OwedReinstalls</c>). Added after 1.1.60; a state file or an IPC message without it means nothing is owed.
+    /// </summary>
+    public OwedReinstall? ReinstallOwed { get; set; }
+
+    // ---- a per-user install whose outcome the service did not hear (added after 1.1.60; a state file or an IPC message
+    // without them means none was interrupted) ----
+
+    /// <summary>
+    /// The request (<c>RunUserInstallMessage.RequestId</c>) of the last install the user's tray agent was asked for, kept
+    /// until its outcome is known: a result that arrives after the connection was lost is recognised by it.
+    /// </summary>
+    public string? UserInstallRequestId { get; set; }
+
+    /// <summary>
+    /// The tray agent went away during the install (sign-out, crash, a lost connection), so it may have finished or not. No
+    /// automatic install, close prompt or forced close until a check begun after this time has looked
+    /// (<c>PolicyEngine.Merge</c>), or the agent has delivered its result after all. Not a failure; "Update" and a newer
+    /// version clear it.
+    /// </summary>
+    public DateTimeOffset? InterruptedAtUtc { get; set; }
+
+    /// <summary>How many installs were interrupted like that since the last one that ended (<c>PolicyEngine.HoldsForInterruption</c>).</summary>
+    public int Interruptions { get; set; }
+
+    /// <summary>
+    /// What has to be closed before this update installs: <see cref="ProcessNames"/>, or - while the application is removed
+    /// (<see cref="ReinstallOwed"/>) and so nothing of it is in the way - only the executables an installer itself refused to
+    /// run beside (<see cref="InUseProcessPaths"/>).
+    /// </summary>
+    public IReadOnlyList<string> ProcessesToClose() => ReinstallOwed is null ? ProcessNames : InUseProcessPaths;
 
     /// <summary>
     /// Set while this update holds the install turn and waits for another installation to release Windows Installer,
@@ -288,6 +350,12 @@ public sealed class PendingUpdate
 
     /// <summary>True while an automatic install waits after an installer refused for processes in use (see <see cref="InUseRetryUtc"/>).</summary>
     public bool IsHeldForProcessesInUse(DateTimeOffset now) => InUseRetryUtc is { } u && now < u;
+
+    /// <summary>
+    /// True while nobody knows whether an interrupted install finished (see <see cref="InterruptedAtUtc"/>). A time in the
+    /// future does not hold: the clock was set back, and no check would count as begun after it.
+    /// </summary>
+    public bool IsHeldAsInterrupted(DateTimeOffset now) => InterruptedAtUtc is { } at && at <= now;
 
     /// <summary>
     /// True while the installed version is the one whose uninstaller failed (see <see cref="UninstallFailedVersion"/>):

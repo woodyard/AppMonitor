@@ -1,3 +1,4 @@
+using System.Net;
 using System.Text.Json;
 using Arkimentum.AppMonitor.Api.Contracts;
 using Arkimentum.AppMonitor.Api.Data;
@@ -15,6 +16,7 @@ namespace Arkimentum.AppMonitor.Api.Services;
 public sealed class AdminService(
     AppMonitorDbContext db,
     ServerOptions options,
+    IReportArchive archive,
     ILogger<AdminService> logger,
     TimeProvider? timeProvider = null)
 {
@@ -199,25 +201,92 @@ public sealed class AdminService(
         });
     }
 
+    /// <summary>
+    /// Deletes everything a device has reported: snapshot, events, commands and the archived reports. What stays is a row
+    /// without personal data (ids, MachineGuid, enrollment date) by which the machine gets the same device id if it enrolls
+    /// again, and the audit log. Can be repeated: a device whose clean-up failed, or one deleted by an older version that
+    /// kept its events and reports, is cleaned by deleting it again.
+    /// </summary>
     public async Task<ApiOutcome<object>> DeleteDeviceAsync(AdminPrincipal principal, Guid organizationId, Guid deviceId, CancellationToken ct)
     {
         var access = await ResolveAsync<object>(principal, organizationId, ct);
         if (access.Error is { } error) return error;
 
-        var device = await db.Devices.FirstOrDefaultAsync(d => d.Id == deviceId && d.OrganizationId == organizationId, ct);
-        if (device is null || device.IsDeleted) return ApiOutcome<object>.NotFound("No such device.");
+        var name = await db.Devices.AsNoTracking()
+            .Where(d => d.Id == deviceId && d.OrganizationId == organizationId).Select(d => d.DeviceName).FirstOrDefaultAsync(ct);
+        if (name is null) return ApiOutcome<object>.NotFound("No such device.");
+        if (name.Length == 0) name = "(deleted before)";
 
-        // Soft-delete the row (so a re-enrolling machine re-attaches to its own history) but drop the snapshot
-        // tables immediately - they are the bulk of the data and are rebuilt by the next report.
-        device.IsDeleted = true;
-        device.DeviceKeyHash = new byte[32];
+        // The order matters. Without its credential the device can store nothing more, and a report under way takes its own
+        // archive copy back (DeviceService.ReportAsync). Then the archive, which is the part that can fail: until it is
+        // empty the device stays in the list, so the console never says that data is gone while it is not. The row last.
+        // An agent whose credential is refused enrolls again by itself; if it does so meanwhile, start over.
+        var revoked = Secrets.RevokedHash;
+        for (var attempt = 0; attempt < MaxDeleteAttempts; attempt++)
+        {
+            await db.Devices.Where(d => d.Id == deviceId).ExecuteUpdateAsync(s => s.SetProperty(d => d.DeviceKeyHash, revoked), ct);
+            try
+            {
+                await archive.DeleteDeviceAsync(organizationId, deviceId, ct);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                logger.LogError(ex, "Could not delete the archived reports of device {DeviceId}", deviceId);
+                return await IncompleteAsync("not all of its archived reports could be deleted");
+            }
+            if (await db.Database.CreateExecutionStrategy().ExecuteAsync(token => EraseDeviceAsync(principal, organizationId, deviceId, name, token), ct))
+                return ApiOutcome<object>.NoContent();
+        }
+        return await IncompleteAsync("the device enrolled again meanwhile");
+
+        async Task<ApiOutcome<object>> IncompleteAsync(string reason)
+        {
+            db.ChangeTracker.Clear();
+            Audit(organizationId, principal, "device.delete_incomplete", "Device", deviceId.ToString(), $"{name}: {reason}");
+            await db.SaveChangesAsync(ct);
+            return ApiOutcome<object>.Failure(HttpStatusCode.ServiceUnavailable, ErrorCodes.DeletionIncomplete,
+                $"The device was not deleted completely: {reason}. Its credential no longer works. Delete it again to finish.");
+        }
+    }
+
+    private const int MaxDeleteAttempts = 3;
+
+    /// <summary>
+    /// The database part of a deletion, in one transaction that may run again from the start. False, and nothing changed,
+    /// when the device has a credential again.
+    /// </summary>
+    private async Task<bool> EraseDeviceAsync(AdminPrincipal principal, Guid organizationId, Guid deviceId, string name, CancellationToken ct)
+    {
+        db.ChangeTracker.Clear();
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+
+        // The device row first, as a report does it, so the two wait for each other instead of deadlocking.
+        var revoked = Secrets.RevokedHash;
+        if (await db.Devices.Where(d => d.Id == deviceId && d.DeviceKeyHash == revoked).ExecuteUpdateAsync(s => s
+                .SetProperty(d => d.IsDeleted, true)
+                .SetProperty(d => d.DeviceName, string.Empty)
+                .SetProperty(d => d.EntraTenantId, (string?)null)
+                .SetProperty(d => d.EntraDeviceId, (string?)null)
+                .SetProperty(d => d.OsVersion, (string?)null)
+                .SetProperty(d => d.AgentVersion, (string?)null)
+                .SetProperty(d => d.LastSeenUtc, (DateTimeOffset?)null)
+                .SetProperty(d => d.LastScanUtc, (DateTimeOffset?)null)
+                .SetProperty(d => d.ConfigVersionApplied, (string?)null)
+                .SetProperty(d => d.LastLogonUser, (string?)null)
+                .SetProperty(d => d.PrerequisitesJson, (string?)null)
+                .SetProperty(d => d.PendingUpdateCount, 0)
+                .SetProperty(d => d.FailedUpdateCount, 0), ct) == 0)
+            return false;
+
         await db.DeviceApps.Where(a => a.DeviceId == deviceId).ExecuteDeleteAsync(ct);
         await db.DeviceUpdates.Where(u => u.DeviceId == deviceId).ExecuteDeleteAsync(ct);
-        await db.DeviceCommands.Where(c => c.DeviceId == deviceId && c.AcknowledgedUtc == null).ExecuteDeleteAsync(ct);
+        await db.DeviceEvents.Where(e => e.DeviceId == deviceId).ExecuteDeleteAsync(ct);
+        await db.DeviceCommands.Where(c => c.DeviceId == deviceId).ExecuteDeleteAsync(ct);
 
-        Audit(organizationId, principal, "device.deleted", "Device", deviceId.ToString(), device.DeviceName);
+        Audit(organizationId, principal, "device.deleted", "Device", deviceId.ToString(), name);
         await db.SaveChangesAsync(ct);
-        return ApiOutcome<object>.NoContent();
+        await transaction.CommitAsync(ct);
+        return true;
     }
 
     public async Task<ApiOutcome<DeviceCommand>> CreateCommandAsync(

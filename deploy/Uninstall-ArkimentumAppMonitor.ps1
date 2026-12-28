@@ -56,23 +56,71 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
+# These three functions are the same in Install-ArkimentumAppMonitor.ps1: each script has to work on its own.
+function ConvertTo-CommandLine {
+    <#
+        Joins arguments the way Windows programs take them apart again. Windows PowerShell does not do that for an argument
+        with quotes of its own (the quotes around the service path were lost, and the path was registered without them), nor
+        for an empty one, which it leaves out.
+    #>
+    param([Parameter(Mandatory)][AllowEmptyString()][string[]]$Arguments)
+    $quoted = foreach ($argument in $Arguments) {
+        if ($argument -and $argument -notmatch '[\s"]') { $argument; continue }
+        # Backslashes count double only in front of a quote, the closing one included.
+        '"' + (($argument -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"'
+    }
+    return ($quoted -join ' ')
+}
+
+function Get-ForwardedArgument {
+    <# The parameters this script was given, as arguments for "powershell.exe -File". Switches only when they were given. #>
+    param([Parameter(Mandatory)][System.Collections.IDictionary]$Parameters)
+    foreach ($entry in $Parameters.GetEnumerator()) {
+        $value = [string]$entry.Value
+        if ($entry.Value -is [System.Management.Automation.SwitchParameter]) {
+            if ($entry.Value.IsPresent) { '-{0}' -f $entry.Key }
+        }
+        elseif ($value -match '^[-\u2013\u2014\u2015]') {
+            # As an argument of its own, a value with a dash in front would be taken for a parameter name.
+            '-{0}:{1}' -f $entry.Key, $value
+        }
+        else {
+            '-{0}' -f $entry.Key
+            $value   # also when it is empty: '' un-configures a cloud value, leaving it out keeps it
+        }
+    }
+}
+
+function Invoke-NativeHost {
+    <#
+        Runs a script in the PowerShell at -HostPath with the given parameters and returns its exit code. The console, the
+        redirected output and the current folder (relative paths) are the ones of this process.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$HostPath,
+        [Parameter(Mandatory)][string]$ScriptPath,
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Parameters
+    )
+    $start = New-Object System.Diagnostics.ProcessStartInfo
+    $start.FileName = $HostPath
+    $start.Arguments = ConvertTo-CommandLine (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $ScriptPath) + @(Get-ForwardedArgument $Parameters))
+    $start.WorkingDirectory = (Get-Location -PSProvider FileSystem).ProviderPath
+    $start.UseShellExecute = $false
+    # The module folders of PowerShell 7 are of no use to Windows PowerShell; without the variable it finds its own.
+    if ($PSVersionTable.PSVersion.Major -gt 5) { $start.EnvironmentVariables.Remove('PSModulePath') }
+    $process = [System.Diagnostics.Process]::Start($start)
+    try {
+        $process.WaitForExit()
+        return $process.ExitCode
+    } finally { $process.Dispose() }
+}
+
 # Re-launch in the native 64-bit host when started as a 32-bit process (Intune Management Extension, RMM agents):
 # there HKLM\SOFTWARE is redirected to WOW6432Node and the configuration keys below would be missed.
 if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
     $nativeHost = Join-Path $env:WINDIR 'SysNative\WindowsPowerShell\v1.0\powershell.exe'
     if (Test-Path -LiteralPath $nativeHost) {
-        $forwarded = @()
-        foreach ($entry in $PSBoundParameters.GetEnumerator()) {
-            if ($entry.Value -is [System.Management.Automation.SwitchParameter]) {
-                if ($entry.Value.IsPresent) { $forwarded += ('-{0}' -f $entry.Key) }
-            }
-            else {
-                $forwarded += ('-{0}' -f $entry.Key)
-                $forwarded += [string]$entry.Value
-            }
-        }
-        & $nativeHost -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath @forwarded
-        exit $LASTEXITCODE
+        exit (Invoke-NativeHost -HostPath $nativeHost -ScriptPath $PSCommandPath -Parameters $PSBoundParameters)
     }
 }
 

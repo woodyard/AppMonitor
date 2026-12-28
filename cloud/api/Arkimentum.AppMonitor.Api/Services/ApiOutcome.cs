@@ -15,6 +15,8 @@ public static class ErrorCodes
     public const string RateLimited = "rate_limited";
     public const string InvalidEnrollmentKey = "invalid_enrollment_key";
     public const string OrganizationInactive = "organization_inactive";
+    public const string PayloadTooLarge = "payload_too_large";
+    public const string DeletionIncomplete = "deletion_incomplete";
     public const string Internal = "internal_error";
 }
 

@@ -57,6 +57,7 @@ public sealed class CloudConnectViewModel : ObservableObject
     private readonly RelayCommand _createCommand;
     private readonly RelayCommand _openWebConsoleCommand;
     private readonly OrganizationEnrollmentViewModel _enrollment;
+    private readonly OrganizationLeaveGuard _leaving;
 
     private string _serverUrl;
     private bool _isBusy;
@@ -66,13 +67,14 @@ public sealed class CloudConnectViewModel : ObservableObject
     private OrganizationRowViewModel? _selected;
 
     public CloudConnectViewModel(ILogger<CloudConnectViewModel> log, CloudSession session, AdminPreferences preferences,
-        IDialogService dialogs, OrganizationEnrollmentViewModel enrollment)
+        IDialogService dialogs, OrganizationEnrollmentViewModel enrollment, OrganizationConfigViewModel organization)
     {
         _log = log;
         _session = session;
         _preferences = preferences;
         _dialogs = dialogs;
         _enrollment = enrollment;
+        _leaving = new OrganizationLeaveGuard(session, () => organization.ConfirmLeave(Strings.ConfirmDiscardSwitchBody));
         _serverUrl = preferences.InitialServerUrl();
 
         _connectCommand = new RelayCommand(Connect, () => !_isBusy && _serverUrl.Trim().Length > 0);
@@ -245,6 +247,7 @@ public sealed class CloudConnectViewModel : ObservableObject
 
     private async void Connect()
     {
+        if (!_leaving.MayConnect(ServerUrl)) return;
         IsBusy = true;
         Error = null;
         SetStatus(Strings.ConnectWorking);
@@ -271,6 +274,7 @@ public sealed class CloudConnectViewModel : ObservableObject
     /// </summary>
     private async void SignIn()
     {
+        if (!_leaving.MayConnect(ServerUrl)) return;
         using var signIn = new CancellationTokenSource();
         SetSignIn(signIn);
         IsBusy = true;
@@ -281,16 +285,20 @@ public sealed class CloudConnectViewModel : ObservableObject
             if (_session.AuthConfig is null || !string.Equals(_session.ServerUrl, CloudSession.Normalise(ServerUrl), StringComparison.OrdinalIgnoreCase))
                 await _session.ConnectAsync(ServerUrl, signIn.Token).ConfigureAwait(true);
 
+            AdminMeResponse me;
             try
             {
-                await _session.SignInAsync(allowInteractive: false, signIn.Token).ConfigureAwait(true);
+                me = await _session.SignInAsync(allowInteractive: false, signIn.Token).ConfigureAwait(true);
             }
             catch (AuthenticationRequiredException)
             {
                 _log.LogInformation("No usable cached token; opening the system browser for an interactive sign-in.");
                 SetStatus(Strings.ConnectBrowser);
-                await _session.SignInAsync(allowInteractive: true, signIn.Token).ConfigureAwait(true);
+                me = await _session.SignInAsync(allowInteractive: true, signIn.Token).ConfigureAwait(true);
             }
+            // Another account, whose only organization is not the one being managed.
+            if (me.Organizations is [var only] && _session.LeavesOrganization(only.OrganizationId) && _leaving.MaySelect(only.OrganizationId))
+                _session.SelectOrganization(only);
             SetStatus(Strings.ConnectedTo(_session.ServerUrl ?? string.Empty));
         }
         catch (Exception) when (signIn.IsCancellationRequested)
@@ -325,6 +333,7 @@ public sealed class CloudConnectViewModel : ObservableObject
 
     private async void SignOut()
     {
+        if (!_leaving.MaySignOut()) return;
         IsBusy = true;
         Error = null;
         try
@@ -373,7 +382,7 @@ public sealed class CloudConnectViewModel : ObservableObject
 
     private void UseSelected()
     {
-        if (_selected is null) return;
+        if (_selected is null || !_leaving.MaySelect(_selected.Summary.OrganizationId)) return;
         _session.SelectOrganization(_selected.Summary);
         _log.LogInformation("Managing organization {Name} ({Id}).", _selected.Summary.Name, _selected.Summary.OrganizationId);
         OrganizationChosen?.Invoke();
@@ -387,7 +396,7 @@ public sealed class CloudConnectViewModel : ObservableObject
     {
         var input = new TextInputViewModel(Strings.CreateOrganizationTitle, Strings.CreateOrganizationPrompt,
             string.Empty, Strings.ButtonCreate, text => text.Trim().Length == 0 ? Strings.CreateOrganizationEmpty : null);
-        if (!_dialogs.ShowDialog(input)) return;
+        if (!_dialogs.ShowDialog(input) || !_leaving.MayCreate()) return;
 
         IsBusy = true;
         Error = null;

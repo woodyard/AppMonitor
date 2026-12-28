@@ -267,12 +267,12 @@ admin console).
 
 1. Read the manifest from `AgentUpdateFeedUrl` - a GitHub releases API URL (`.../releases/latest` or
    `.../releases/tags/v1.2.0`, public repositories only) or a direct `manifest.json` - or from the cloud
-   API's mirror (`/api/v1/device/release`) when the value is empty.
+   API's mirror (`/api/v1/device/release`) when the value is `cloud`.
 2. Compare `channel` with `AgentUpdateChannel`, and `version` with the running version and
    `AgentTargetVersion` (a ceiling: anything newer is skipped). `minimumSupportedVersion` is advisory -
    an agent below it logs a warning and updates.
-3. Postpone while an application install is running, or while a previous agent update started less
-   than 30 minutes ago.
+3. Postpone while an application install is running, or while the installer of a previous agent update
+   still runs. The schedule leaves a release that failed on this device alone for 1, 4, 12, then 24 hours.
 4. Download `packageUrl` to a new folder `%ProgramData%\Arkimentum\AppMonitor\AgentUpdates\<version>-<random>\`,
    hash the file and compare with `sha256`. A mismatch deletes the folder and abandons the update.
 5. Extract, check the package really contains `Install-ArkimentumAppMonitor.ps1` and
@@ -280,12 +280,13 @@ admin console).
    `Install-ArkimentumAppMonitor.ps1 -SourceRoot <extracted> -NoSampleApps -SkipPrerequisites`
    **detached as SYSTEM**, output redirected to `install.log` in the same folder - detached because the
    installer stops the service that started it.
-6. The installer mirrors the binaries, reconfigures the service in place and starts it again. Configuration,
+6. The installer copies the binaries next to the installed ones, stops the service, swaps the folders by renaming,
+   reconfigures the service in place and starts it again. Configuration,
    `state.json`, `device.credential` and `cloud-config.json` live outside the install folder and are
    untouched.
 7. On the next start the service reads `update-pending.json`: a changed version is logged as *Agent
-   updated* and reported as an `AgentUpdated` event; an unchanged version after 30 minutes is logged as
-   a failed update. The two most recent package folders are kept.
+   updated* and reported as an `AgentUpdated` event; an unchanged version once the installer has
+   ended is a failed update, reported once per attempt (`update-failure.json`). The two most recent package folders are kept.
 
 Releases come from `.github/workflows/release.yml` on a `v*` tag; see [`SelfUpdate.md`](SelfUpdate.md).
 
@@ -343,6 +344,9 @@ stateDiagram-v2
     WaitingForClose --> Deferred: user defers (still allowed)
     Installing --> Installed: installer succeeded
     Installing --> Failed: installer failed or timed out
+    Installing --> Available: the user's tray agent went away (interrupted, held for the next check)
+    Scheduled --> Available: a newer version replaces the one asked for
+    WaitingForClose --> Available: a newer version replaces the one asked for
     Failed --> Available: next scan still sees the update
     Installed --> [*]
 ```
@@ -355,17 +359,20 @@ Rules encoded in the model (`PendingUpdate`):
 | Deadline | Only mandatory updates have one: `DeadlineUtc = FirstDetectedUtc + DeadlineHours`. `DeadlineHours = 0` means no deadline, so a mandatory update waits for the user but can no longer be deferred once deferrals run out. |
 | Past deadline | `Mandatory` and `now >= DeadlineUtc`: deferral is refused and the install is forced. |
 | Blocking processes | The `ProcessNames` of the application that are currently running. For user-context updates only processes in that user's session count. |
-| Forced close | When the deadline has passed and `ForceCloseAtDeadline = 1`, the user is warned and `ForceCloseAtUtc = now + CloseGracePeriodMinutes`. From then on, when the update's install turn comes, the tray agent asks the windows to close (`WM_CLOSE`), waits the graceful period, and kills what is left; the service then terminates every survivor in every session. With `ForceCloseAtDeadline = 0` the update simply waits. |
-| Close apps and update | The user pressing the button on the close-apps prompt (or on the update's card in the tray window, which does the same) sets `ForceCloseRequestedUtc`, which lets the service terminate blocking processes for the next hour - see "Closing blocking applications" below. |
+| Forced close | When the deadline has passed and `ForceCloseAtDeadline = 1`, the user is warned and `ForceCloseAtUtc = now + CloseGracePeriodMinutes`. From then on, when the update's install turn comes, the tray agent asks the windows to close (`WM_CLOSE`), waits the graceful period, and kills what is left; the service then terminates every survivor in every session. With `ForceCloseAtDeadline = 0` the update simply waits. The countdown only runs while the service does - see "The grace period is time the device was awake" below. |
+| Install now | `InstallRequested` and `PrioritizedUtc` (its place in the queue) belong to the version they were given for. When that update is installed, by the agent or outside of it, and when a newer version replaces it while the request still waits, both end (`PolicyEngine.Merge`): the newer version is offered like any other, and nobody is asked to close an application for a version they did not ask for. An update that installs by itself (`AutoInstall`, past its deadline, still to be installed again) goes on by itself with the newer version. |
+| Close apps and update | The user pressing the button on the close-apps prompt (or on the update's card in the tray window, which does the same) sets `ForceCloseRequestedUtc`, which for the next hour lets the service terminate the blocking processes that were already running at the click; one started since is asked about again - see "Closing blocking applications" below. |
 | Auto install | `AutoInstall = 1` installs without asking as soon as no blocking process is running - no notification other than the optional "installed" toast (`ShowInstalledNotifications`, off by default). |
 | Notification style | `NotificationMode` (global, per-app override). `Quiet` (default) announces an update once - `PendingUpdate.Announced` records it - and afterwards only notifies about a deadline approaching, applications to close, or a failed install; there is no "installing" toast. `Reminders` is the pre-1.2 behaviour: one reminder per `NotificationIntervalMinutes` for as long as the update is pending. |
 | Dismiss | A non-mandatory update the user dismissed is re-announced after `NotificationIntervalMinutes` in `Reminders` mode; in `Quiet` mode it stays dismissed until a new version appears or a deadline approaches. |
 | Failure | `FailureCount` and `LastError` are kept; the update reappears in the next scan and is retried. |
-| Windows Installer busy | An attempt refused because another installation held Windows Installer (MSI 1618, winget 0x8A150102; `InstallResult.InstallerBusy`), or whose wait at the turn ran out (below), is no failure: `PolicyEngine.MarkInstallerBusy` puts the update back to `Available` with `InstallerBusyUntilUtc = now + 10 min`, before which `Decide` neither installs, prompts nor force-closes for it. `FailureCount`, the deferrals and `InstallRequested` are untouched; *Install now* and a newer version clear it. |
+| Windows Installer busy | An attempt refused because another installation held Windows Installer (MSI 1618, winget 0x8A150102; `InstallResult.InstallerBusy`), or whose wait at the turn ran out (below), is no failure: `PolicyEngine.MarkInstallerBusy` puts the update back to `Available` with `InstallerBusyUntilUtc = now + 10 min`, before which `Decide` neither installs, prompts nor force-closes for it. `FailureCount`, the deferrals and `InstallRequested` are untouched; *Install now* and a newer version clear it. Not forever: once at least 6 attempts in a row found it busy and the first of them is 24 hours old (`InstallerBusyRefusals`, `InstallerBusySinceUtc`, `PolicyEngine.HoldsForInstaller`), the next one is an ordinary failure - retry count, history, cloud event, toast - that names who holds Windows Installer as far as that is known. An install, a failure and a newer version end the count; *Install now* does not. |
 | Network unavailable | An attempt that could not reach the download server (a WinINet/WinHTTP/Winsock connectivity code as winget's exit code or in its output, `InstallFailureClassifier.NetworkErrors`; `InstallResult.NetworkUnavailable`, also from the tray) is no failure: `PolicyEngine.MarkNetworkUnavailable` puts the update back to `Available` with the reason as `LastError` and `NetworkRetryUtc = now + 30 min`, before which `Decide` neither installs, prompts nor force-closes. *Update* and a newer version clear it. After 6 refusals in a row whose first is a day old (`HoldsForNetwork`), the next is a normal failure. |
+| Interrupted | The user's tray agent went away during a per-user install (sign-out, crash, a lost connection), or the service stopped during one. The install may have finished all the same, so this is no failure: `PolicyEngine.MarkInterrupted` puts the update back to `Available` with `InterruptedAtUtc`, and `Decide` neither installs, prompts nor force-closes for it until a scan **begun after that** has looked, which the service asks for as soon as the user's agent is back. The scan either finds the new version (recorded as an install, history and cloud event included) or lets the update be tried again; *Update* and a newer version end the hold, too. `FailureCount`, deferrals, `InstallRequested` and `ReinstallOwed` are untouched. After 3 interruptions in a row (`Interruptions`, `HoldsForInterruption`) the next is a normal failure that says so. See [Installs and the tray's connection](#installs-and-the-trays-connection). |
 | Processes in use | The installer refused to run while processes used its files and named them (Git for Windows' Inno message *The following process(es) use …: grep (PID n) …*, from winget's output or the end of the installer log; `InstallResult.ProcessesInUse`) is no failure: `PolicyEngine.MarkProcessesInUse` adds the named executables still running outside session 0 to `ProcessNames` as full paths (`InUseProcessPaths`; `ProcessSelector` matches those by image path, for detection and closing alike), clears a *Close apps and update* given for the old list, and holds the automatic install (not the close prompt) until `InUseRetryUtc = now + 10 min`. After 3 such refusals in a row the next is a normal failure. A newer version or an install forgets the paths. |
 | Uninstaller of the installed version fails | winget's 0x8A150030 (*Uninstall failed with exit code …*, from `UpgradeBehavior: uninstallPrevious`; `InstallResult.PreviousUninstallFailed`) is a failure, and `PolicyEngine.MarkPreviousUninstallFailed` records the installed version (`UninstallFailedVersion`): while it is still installed, `Merge` does not retry it automatically and the service refuses it in *Update all* (an `InstallNow` that does not pick it; the tray leaves it out too). The card's own *Update* tries; a newer available version gets one attempt. |
 | Installer type changed | winget's refusal *the install technology is different* (0x8A15008E) with no take-over run (`WingetReplaceOnMismatch` off; `InstallResult.TechnologyMismatch`, also from the tray) is no failure: `PolicyEngine.MarkTechnologyMismatch` puts the update back to `Available` with `TechnologyMismatchVersion = AvailableVersion` and the reason as `LastError`, and `Decide` neither installs, prompts nor force-closes for that version - without a time limit - until a newer version is offered, the take-over is switched on (the policy tick copies the setting from the configuration), or the user picks *Update*. No failure count, history entry, cloud event or toast. |
+| Removed, still to be installed again | The take-over (`WingetReplaceOnMismatch`) uninstalled the application and the new version did not install. It removes nothing before `winget show` named the new installer and that installer was downloaded (MSIX: its server was asked). Right before the uninstall the provider reports it (`ProviderOptions.ReinstallOwedChanged`; from the tray `UserInstallProgressMessage.RemovingInstall`) and the service saves `PendingUpdate.ReinstallOwed`, so a stop or crash in between is covered; a failed result says it again (`InstallResult.ReinstallOwed`). While it stands (`OwedReinstalls`): a scan that finds nothing installed keeps the update; it installs by itself even without `AutoInstall` (a deferral and the holds above still apply), with the usual retry interval and limit, and *Install* on the card always tries; the attempt is a plain `winget install` in the update's own scope, asks nobody to close the configured processes, and skips the mislabeled check. It ends when the application is installed (at any version), when a scan begun afterwards finds it, when it leaves the configuration, or 7 days after the removal. The device report shows no installed version and says so in the error. |
 | Partial upgrade | winget exited with success and the version read back is above the one before but below the target (it installs the latest version that has an installer of the installed copy's type: PowerShell 7.6.9 -> 7.6.10 MSI while 7.7.0 is MSIX only; `InstallResult.PartialUpgrade`). Recorded as an install of the version reached (history, cloud event, toast); `PolicyEngine.MarkPartiallyInstalled` keeps the update for the target `Available` with the new installed version - no `InstalledAtUtc`, so no post-install grace, and no failure counted. |
 
 Pending state is persisted to `state.json` so deferrals, deadlines and deferral counts survive a
@@ -400,8 +407,14 @@ other installs run, and nothing is killed long before its install begins.
 **Windows Installer first.** Before anything else at its turn - before the blocking check, so nobody is asked
 to close an application only to wait - the update looks whether Windows Installer is busy with someone else's
 installation (Windows Update, Intune): Windows Installer holds the mutex `Global\_MSIExecute` while an
-installation's transaction runs, and an MSI-based installer started meanwhile is refused with 1618. While it
-is busy the update keeps the turn (the installs behind it would hit the same wall), looks again every 10 s
+installation's transaction runs, and an MSI-based installer started meanwhile is refused with 1618. Any
+program can create a mutex of that name, without any rights, so it counts only while an `msiexec.exe` from
+the Windows system folder runs in session 0, where the Windows Installer service does its work
+(`WindowsInstallerActivity.IsBusy`; processes that cannot be read count as busy), and only when its owner is
+SYSTEM or BUILTIN\Administrators (`MayBeInstallers`), which a program without administrator rights cannot give
+an object. A mutex a user's program made first stays that user's, also when Windows Installer then uses it: the
+check says "free", and an installer that is refused is handled as described below. A mutex whose owner SYSTEM may
+not read is not the system's either; an agent in test mode, which may not look, counts it. While it is busy the update keeps the turn (the installs behind it would hit the same wall), looks again every 10 s
 for up to 15 min (`WindowsInstallerWait`), and carries `WaitingForInstallerSinceUtc`, so the tray's card and
 banner say "Waiting for another installation to finish". The service logs the msiexec.exe processes other
 than the Windows Installer service (`msiexec.exe /V`) with session, command line and parent. No "Installing"
@@ -488,12 +501,14 @@ The flow when the user presses **Close apps and update** (on the prompt, or on t
 
 1. The tray sends `WM_CLOSE` to every blocking process in its own session and waits 30 seconds, so an
    application with unsaved work still gets its say.
-2. Whatever ignored that is killed - the button says what it does, and the prompt warns beforehand
-   that unsaved changes may be lost. A console process such as `pwsh` in Windows Terminal has no main
+2. Whatever ignored that is killed: the very processes that were asked, not others of the same name
+   (`ProcessHelper.CloseAsync` does both steps on the instances it found at the start; an update that waits
+   for `C:\Program Files\Git\usr\bin\bash.exe` leaves MSYS2's `bash` alone). The button says what it does,
+   and the prompt warns beforehand that unsaved changes may be lost. A console process such as `pwsh` in Windows Terminal has no main
    window at all, so this is the only step that ever ends it.
-3. The tray sends `installNow` with `CloseBlockingProcesses = true`; the prompt is already gone. It does
-   not ask again for something it can never close.
-4. The service records `PendingUpdate.ForceCloseRequestedUtc`. On its blocking re-check just before the
+3. The tray sends `installNow` with `CloseBlockingProcesses = true` and `CloseRequestedUtc`, the time of the
+   click; the prompt is already gone. It does not ask again for something it can never close.
+4. The service records the click's time as `PendingUpdate.ForceCloseRequestedUtc`. On its blocking re-check just before the
    install (`UpdateCoordinator.InstallAsync`), `PolicyEngine.MayServiceForceClose` is now true, so it
    terminates the remaining processes with their process trees - in every session for a machine-wide
    update - logs each one as `Terminated pwsh (pid 4242, session 3, H-SURFACELAP5\bob, elevated)`,
@@ -511,19 +526,47 @@ The flow when the user presses **Close apps and update** (on the prompt, or on t
    `pwsh` it actually is.
 
 `MayServiceForceClose` is the single decision point and only two things satisfy it: a user request
-that is less than `PolicyEngine.ForceCloseRequestWindow` (one hour) old, or deadline enforcement with
-`ForceCloseAtDeadline = 1` whose grace period has expired. Deferring or dismissing withdraws the
+that is less than `PolicyEngine.ForceCloseRequestWindow` (one hour) old and covers everything that is in
+the way, or deadline enforcement with `ForceCloseAtDeadline = 1` whose grace period has expired. Deferring or dismissing withdraws the
 request, and it is cleared when the install finishes or fails. Both belong to one update cycle: a new
 cycle, or a newer version superseding a pending one, clears `ForceCloseRequestedUtc` and
 `ForceCloseAtUtc`, and a timestamp older than `FirstDetectedUtc` (a state file from an older agent) is
 never honoured.
 
+**What a click covers** (`CloseRequestScope`). An install can wait many minutes for its turn, and the user may
+open the application again meanwhile. The click covers the processes that started no later than it, and the
+descendants of those (the tabs of a browser the tray could not close). A process started later, or whose start
+time cannot be read, is not covered: nothing is closed, and the user is asked again (`TurnAction.PromptClose`),
+which ends the old request. A new click covers what runs then. When that second click within the hour is
+overtaken as well (`PendingUpdate.CloseAskedAgainUtc`), something starts the application by itself, and the
+install fails with the "started again" message of step 6 (`TurnAction.StartedAgain`) instead of asking forever;
+nothing is killed. The tray applies the same rule when it closes. A request dated in the future (the clock was
+set back) is void. Deadline enforcement, which announces its time, still covers whatever runs when it ends.
+
 `PendingUpdate.BlockingDetails` carries what the service could read about each running instance - pid,
-session, owner, elevation - so the tray's prompt can mark the ones it cannot close itself
+session, start time, parent pid, owner, elevation - so the tray's prompt can mark the ones it cannot close itself
 ("pwsh (elevated)", "pwsh (another session (H-SURFACELAP5\bob))") and explain that the service will
 close those. `BlockingProcessInfo` also has an optional `ExecutablePath` and `Reason`, filled in only
 for processes that survived or restarted a forced close. All of these are optional and additive: an
 older tray or an older service simply does not see them.
+
+**The grace period is time the device was awake.** A countdown to a forced close promises the user time to save
+their work, so it only counts while the service runs. `ServiceHeartbeat` beats every 5 seconds on a timer of its
+own (the policy tick is configured in minutes and stands still during a scan) and takes more than 30 seconds
+between two beats for a break: the device slept, or its clock was set forward, which looks the same. A countdown
+announced before the last break (`ForceCloseSinceUtc`, `PolicyEngine.ClearLostCountdown`) is dropped, by the policy
+tick and by an install turn that was waiting meanwhile, and the user is asked again with a whole new grace period.
+A restarted service drops every countdown it loads, and one whose prompt reached no tray agent does not run at
+all. This has no upper limit, on purpose: a device that is never awake for one whole `CloseGracePeriodMinutes` is
+asked each time and never closes anything by force. The update still installs as soon as the application is closed.
+
+**The turn looks again before it closes.** A turn belongs to the version it was queued for. Between the start of a
+turn and its close prompt lie the package check, the wait for Windows Installer and the download, any of which can
+take minutes; after each of them, and last right before it decides, the turn reads the update again
+(`UpdateCoordinator.ReadAtTurnAsync`). When a scan has dropped the update, or found another version, or the user has
+deferred it, the turn ends there: nothing is asked or closed, and a newer version is evaluated as an update of its
+own. Only when the update changes while its application is already being closed does the turn go on, with the version
+offered by then, rather than ask for the same application to be closed twice.
 
 #### The close-apps prompt is a toast
 
@@ -603,11 +646,11 @@ the client carries on.
 | `hello` | `HelloMessage` | `SessionId`, `UserSid`, `UserName`, `AgentVersion`, `ClientKind` | Sent on every (re)connect. The server uses the values it read from the client process for identity. |
 | `getState` | `GetStateMessage` | - | Ask for a fresh snapshot. |
 | `requestScan` | `RequestScanMessage` | - | User pressed "Check for updates". |
-| `installNow` | `InstallNowMessage` | `UpdateKey`, `CloseBlockingProcesses` (optional) | Install this update now. `CloseBlockingProcesses` is set by the close-apps prompt's **Close apps and update**: the tray has already closed and killed what it could reach in its own session, so the service may terminate the rest (elevated processes, other sessions). An older tray omits it and the service keeps prompting. |
+| `installNow` | `InstallNowMessage` | `UpdateKey`, `CloseBlockingProcesses` (optional), `CloseRequestedUtc` (optional: when the user clicked; without it the time the message arrives counts) | Install this update now. `CloseBlockingProcesses` is set by the close-apps prompt's **Close apps and update**: the tray has already closed and killed what it could reach in its own session, so the service may terminate the rest (elevated processes, other sessions). An older tray omits it and the service keeps prompting. |
 | `defer` | `DeferMessage` | `UpdateKey`, `Minutes` | Postpone by the chosen number of minutes. |
 | `dismiss` | `DismissMessage` | `UpdateKey` | Hide a non-mandatory update until the next notification interval. |
-| `userInstallProgress` | `UserInstallProgressMessage` | `UpdateKey`, `Status` | Progress text from a user-context install. |
-| `userInstallResult` | `UserInstallResultMessage` | `UpdateKey`, `Result` (`InstallResult`) | Outcome of a user-context install. |
+| `userInstallProgress` | `UserInstallProgressMessage` | `UpdateKey`, `Status`, `StillRunningRequestId` (optional) | Progress text from a user-context install. With `StillRunningRequestId`: sent after a reconnect for an install that still runs, so the service waits for its result instead of going by a scan in the middle of it. |
+| `userInstallResult` | `UserInstallResultMessage` | `UpdateKey`, `Result` (`InstallResult`), `RequestId` (optional) | Outcome of a user-context install. `RequestId` repeats the one of the `runUserInstall` it answers; without it (an older tray) the result only counts for the install waiting on this very connection. |
 | `userScanResult` | `UserScanResultMessage` | `ScanId`, `Results` (`UpdateCheckResult[]`) | Outcome of a user-context scan. |
 | `userPackageListResult` | `UserPackageListResultMessage` | `ListId`, `Rows` (`UserPackageRow[]`: `Name`, `Id`, `Version`, `Available`, `Source`, `IsTruncated`), `Error` (optional) | The packages `winget list --scope user` knows about in that user's session. `Rows` is empty and `Error` set when winget is missing or failed. |
 | `processesClosed` | `ProcessesClosedMessage` | `UpdateKey`, `StillRunning`, `Declined` | Result of a close request. |
@@ -622,7 +665,7 @@ the client carries on.
 | `state` | `StateMessage` | `Updates`, `LastScanUtc`, `NextScanUtc`, `ScanInProgress`, `ServiceVersion`, `Settings` (`SettingsSummary`, including `CloudConfigured`, `CloudEnrolled` and `OrganizationName` so the tray can show which organization manages the device; `MonitoredApps`/`MonitoredAppCount`, which are **per session** - see below - and the optional `ConfiguredAppCount`, the whole enabled set, 0 from a service older than 1.2), `AgentUpdate` (optional `AgentUpdateStatus`: `RunningVersion`, `LatestVersion`, `UpdateAvailable`, `InProgress`, `LastCheckUtc`, `LastError`, `Enabled`; null from a service that predates client-initiated self-update) | Snapshot of the updates relevant to that session: machine-wide updates plus that user's own. |
 | `notify` | `NotifyMessage` | `Kind` (`NotificationKind`), `Title`, `Body`, `Update` | Show a toast. |
 | `promptClose` | `PromptCloseMessage` | `Update` (including the optional `BlockingDetails`: pid, session, owner and elevation per running instance) | Blocking processes are running; ask the user to close them (with the forced-close countdown when one applies). |
-| `runUserInstall` | `RunUserInstallMessage` | `Update`, `TimeoutMinutes`, `DetectDisplayNameRegex`, `DetectPublisherRegex` (optional) | Install this update in the user's session. The detection rule is used to verify an install winget cannot see (`Update.WingetUncorrelated`) against the user's Uninstall entries; an older service leaves it out. |
+| `runUserInstall` | `RunUserInstallMessage` | `Update`, `TimeoutMinutes`, `ProxyUrl`, `WingetGlobalArgs`, `WingetIncludeUnknown`, `DetectDisplayNameRegex`, `DetectPublisherRegex` (optional), `RequestId` (optional) | Install this update in the user's session. The detection rule is used to verify an install winget cannot see (`Update.WingetUncorrelated`) against the user's Uninstall entries; an older service leaves it out. |
 | `runUserScan` | `RunUserScanMessage` | `ScanId`, `Apps`, `WingetEnabled`, `WebSourcesEnabled`, `ProxyUrl`, `WingetGlobalArgs`, `WingetIncludeUnknown` | Check these applications in user context. |
 | `runUserPackageList` | `RunUserPackageListMessage` | `ListId`, `WingetPath` (optional) | Run `winget list --scope user` in the user's session and answer with `userPackageListResult`. An older tray does not know the discriminator, logs the line as a bad message and never answers; the service falls back to its timeout. |
 | `closeProcesses` | `CloseProcessesMessage` | `UpdateKey`, `ProcessNames`, `Force`, `GracefulWaitSeconds` | Close (or with `Force`, kill) those processes in the user's session. |
@@ -630,6 +673,27 @@ the client carries on.
 | `systemInstallResult` | `SystemInstallResultMessage` | `InReplyTo`, `UpdateKey`, `Ok`, `Message`, `ExitCode`, `MachinePackageVersion` | The outcome of a `requestSystemInstall`: winget's exit code and the package family's registrations after and before (the `Message`), and the highest package version of the family on the machine afterwards. |
 
 Every message carries a `MessageId` and `SentUtc`.
+
+### Installs and the tray's connection
+
+An install in the user's session outlives the connection it was asked for on, so each `runUserInstall` carries a
+`RequestId` (saved as `PendingUpdate.UserInstallRequestId`) and its result comes back with it:
+
+- **The connection drops:** the service stops waiting at once and holds the update as *Interrupted* (see the rules
+  above). The tray agent goes on installing.
+- **The agent is back while the install runs:** it says so (`StillRunningRequestId`), scans leave that update alone,
+  and the result settles it. Asked again for the version it is installing, the agent does not run it twice; both
+  requests get the one result.
+- **The agent is back with a result it could not send:** it sends it then, and the service records it as if nothing
+  had happened - for exactly that request. A result of an attempt that has been replaced or recorded settles nothing;
+  a success among those only starts a scan.
+- **The agent itself was gone** (sign-out): the scan at its return shows whether the install finished.
+- **An install the service does for all users** (`requestSystemInstall`) goes on without the agent; the update is held
+  until it is done, and a scan begun afterwards settles it.
+
+An older tray sends no id: its results count only on the connection the install was sent to, and late ones are left to
+the scan. An older service sends none: the tray then does not keep a result it cannot deliver, since that service
+would take it for the outcome of whatever attempt it is waiting for by then.
 
 ### Monitored applications are per session
 
@@ -737,7 +801,10 @@ Notes:
 | `%ProgramData%\Arkimentum\AppMonitor\cloud-config.json` | service | The last organization configuration fetched, with its `configVersion`. Read on every configuration resolve, so it keeps working offline. Used only while the configured server and organization, the device credential and this file agree. |
 | `%ProgramData%\Arkimentum\AppMonitor\cloud-status.json` | service | `serverUrl`, `organizationName`, `deviceId`, `enrolledUtc`, `lastConfigVersion`, `lastConfigUtc`, `lastReportUtc`, `lastError`. Also printed by `--cloud-status`. |
 | `%ProgramData%\Arkimentum\AppMonitor\AgentUpdates\<version>-<random>\` | service | The downloaded release package, the extracted payload, and `install.log` from the installer run. The two most recent versions are kept. |
-| `%ProgramData%\Arkimentum\AppMonitor\update-pending.json` | service | Written before the self-updater hands over; read on the next start to report the outcome. |
+| `%ProgramData%\Arkimentum\AppMonitor\update-pending.json` | service | Written before the self-updater hands over; read on the next start, and while the service runs, to report the outcome. |
+| `%ProgramData%\Arkimentum\AppMonitor\update-failure.json` | service | The agent release that last failed to install here, how often and when; the schedule waits accordingly. Removed by a successful update. |
+| `%ProgramData%\Arkimentum\AppMonitor\cloud-commands.json` | service | Ids of the cloud commands already received, so none runs twice. |
+| `%ProgramData%\Arkimentum\AppMonitor\cloud-update-command.json` | service | An *Update agent* command that waits until the device can carry it out. |
 | `%ProgramData%\Arkimentum\AppMonitor\SetAside\` | service, installer | What was in the data folder but had, or could have, been written by another account (see below). Administrators only. |
 | `%LOCALAPPDATA%\Arkimentum\AppMonitor\Logs\Arkimentum.AppMonitor.Tray_yyyyMMdd.log` | tray agent | One log per user. |
 | `%LOCALAPPDATA%\Arkimentum\AppMonitor\Logs\Installers\` | winget / installers (tray) | Installer logs of the user-context winget runs; same names and retention as the service's. |

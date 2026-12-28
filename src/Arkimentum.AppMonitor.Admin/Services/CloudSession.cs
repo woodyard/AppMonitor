@@ -1,9 +1,9 @@
 using System.Net.Http;
 using System.Net;
-using System.Windows.Threading;
 using Arkimentum.AppMonitor.Admin.Infrastructure;
 using Arkimentum.AppMonitor.Cloud;
 using Arkimentum.AppMonitor.Configuration;
+using Arkimentum.AppMonitor.Networking;
 using Microsoft.Extensions.Logging;
 
 namespace Arkimentum.AppMonitor.Admin.Services;
@@ -17,6 +17,13 @@ namespace Arkimentum.AppMonitor.Admin.Services;
 /// is about to expire) and logs the method, the absolute URL and the outcome at Information — so the console's log
 /// answers "what did it ask the server, and what did the server say?" without a debugger.
 /// </para>
+///
+/// <para>
+/// Everything that belongs to one server - its sign-in configuration, the token, the administrator - lives in one
+/// <see cref="ServerConnection"/>, and pointing the session at another server starts a new, empty one. An operation keeps
+/// the connection it started with, so an answer that arrives late lands in the connection it was asked for, which nobody
+/// reads any more, and a token can only travel to the server it was acquired for.
+/// </para>
 /// </summary>
 public sealed class CloudSession : IDisposable
 {
@@ -26,21 +33,17 @@ public sealed class CloudSession : IDisposable
     private readonly ILogger<CloudSession> _log;
     private readonly ICloudClientFactory _clients;
     private readonly IAuthenticator _authenticator;
-    private readonly AdminPreferences _preferences;
-    private readonly Dispatcher _dispatcher;
+    private readonly ICloudSessionHost _host;
 
-    private CloudClient? _client;
-    private string? _clientUrl;
-    private readonly List<CloudClient> _retired = [];
-    private AuthToken? _token;
+    private readonly List<CloudClient> _created = [];
+    private volatile ServerConnection? _connection;
 
-    public CloudSession(ILogger<CloudSession> log, ICloudClientFactory clients, IAuthenticator authenticator, AdminPreferences preferences, Dispatcher dispatcher)
+    public CloudSession(ILogger<CloudSession> log, ICloudClientFactory clients, IAuthenticator authenticator, ICloudSessionHost host)
     {
         _log = log;
         _clients = clients;
         _authenticator = authenticator;
-        _preferences = preferences;
-        _dispatcher = dispatcher;
+        _host = host;
     }
 
     /// <summary>
@@ -50,21 +53,18 @@ public sealed class CloudSession : IDisposable
     /// </summary>
     public event Action? Changed;
 
-    private void RaiseChanged()
-    {
-        if (_dispatcher.CheckAccess()) Changed?.Invoke();
-        else _dispatcher.BeginInvoke(() => Changed?.Invoke());
-    }
+    private void RaiseChanged() => _host.OnUiThread(() => Changed?.Invoke());
 
-    public string? ServerUrl { get; private set; }
+    public string? ServerUrl => _connection?.Url;
 
-    public AuthConfigResponse? AuthConfig { get; private set; }
+    /// <summary>The sign-in configuration of <see cref="ServerUrl"/>; null until that server has given it.</summary>
+    public AuthConfigResponse? AuthConfig => _connection?.AuthConfig;
 
-    public AdminMeResponse? Me { get; private set; }
+    public AdminMeResponse? Me => _connection?.Me;
 
-    public OrganizationSummary? Organization { get; private set; }
+    public OrganizationSummary? Organization => _connection?.Organization;
 
-    public bool IsSignedIn => Me is not null && _token is not null;
+    public bool IsSignedIn => _connection is { Me: not null, Token: not null };
 
     public string? SignedInAccount => Me?.UserPrincipalName ?? _authenticator.SignedInAccount;
 
@@ -77,29 +77,49 @@ public sealed class CloudSession : IDisposable
     // ---------------------------------------------------------------- connect / sign in / sign out
 
     /// <summary>
-    /// Points the session at a server and reads its unauthenticated sign-in configuration. Signs the current
-    /// administrator out first when the URL changes, so a token for one deployment can never leak into another.
+    /// True when <see cref="ConnectAsync"/> with this URL would leave the server the session is on, and with it the
+    /// organization - from the moment it is called, also when the new server never answers.
+    /// </summary>
+    public bool LeavesServer(string serverUrl) =>
+        _connection is { } connection && !string.Equals(Normalise(serverUrl), connection.Url, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>True when <see cref="SelectOrganization"/> with this organization would leave the one selected now.</summary>
+    public bool LeavesOrganization(Guid organizationId) => OrganizationId is { } current && current != organizationId;
+
+    /// <summary>
+    /// Points the session at a server and reads its unauthenticated sign-in configuration. When the URL changes, nothing of
+    /// the previous server is kept - not its sign-in configuration either, also when the new one does not answer - so a token
+    /// for one deployment can never leak into another. Throws <see cref="OperationCanceledException"/> when the session was
+    /// pointed at yet another server before the answer came.
     /// </summary>
     public async Task<AuthConfigResponse> ConnectAsync(string serverUrl, CancellationToken ct)
     {
         var normalised = Normalise(serverUrl);
-        if (!string.Equals(normalised, ServerUrl, StringComparison.OrdinalIgnoreCase)) ResetSession();
+        if (_connection is not { } connection || LeavesServer(serverUrl))
+        {
+            var switched = _connection is not null;
+            _connection = connection = new ServerConnection(normalised);
+            // The pages drop what they show of the previous server now, not when the new one has answered.
+            if (switched) RaiseChanged();
+        }
 
-        ServerUrl = normalised;
-        var client = Client();
-        _log.LogInformation("Cloud GET {Url}", Absolute(CloudRoutes.AuthConfig));
+        var client = Client(connection);
+        var url = connection.Absolute(CloudRoutes.AuthConfig);
+        _log.LogInformation("Cloud GET {Url}", url);
         try
         {
-            AuthConfig = await client.GetAuthConfigAsync(ct).ConfigureAwait(false);
+            var config = await client.GetAuthConfigAsync(ct).ConfigureAwait(false);
             _log.LogInformation("Cloud GET {Url} -> 200; clientId={ClientId} authority={Authority} scope={Scope}",
-                Absolute(CloudRoutes.AuthConfig), AuthConfig.ClientId, AuthConfig.Authority, AuthConfig.Scope);
-            _preferences.Remember(normalised);
+                url, config.ClientId, config.Authority, config.Scope);
+            connection.AuthConfig = config;
+            ThrowIfLeft(connection);
+            _host.RememberServer(normalised);
             RaiseChanged();
-            return AuthConfig;
+            return config;
         }
         catch (CloudException ex)
         {
-            _log.LogInformation("Cloud GET {Url} -> {Status} {Code}", Absolute(CloudRoutes.AuthConfig), (int?)ex.Status ?? 0, ex.Code);
+            _log.LogInformation("Cloud GET {Url} -> {Status} {Code}", url, (int?)ex.Status ?? 0, ex.Code);
             throw;
         }
     }
@@ -110,22 +130,28 @@ public sealed class CloudSession : IDisposable
     /// </summary>
     public async Task<AdminMeResponse> SignInAsync(bool allowInteractive, CancellationToken ct)
     {
-        var config = AuthConfig ?? throw new InvalidOperationException("Connect to a server before signing in.");
-        _token = await _authenticator.AcquireTokenAsync(config, allowInteractive, ct).ConfigureAwait(false);
+        if (_connection is not { AuthConfig: { } config } connection)
+            throw new InvalidOperationException("Connect to a server before signing in.");
+        connection.Token = await _authenticator.AcquireTokenAsync(config, allowInteractive, ct).ConfigureAwait(false);
+        ThrowIfLeft(connection);
 
-        Me = await AdminAsync<AdminMeResponse>(HttpMethod.Get, CloudRoutes.AdminMe, ct: ct).ConfigureAwait(false);
+        var me = await AdminAsync<AdminMeResponse>(connection, HttpMethod.Get, CloudRoutes.AdminMe, null, null, ct).ConfigureAwait(false);
+        connection.Me = me;
+        ThrowIfLeft(connection);
         _log.LogInformation("Signed in as {User} ({Tenant}); {Count} organization(s).",
-            Me.UserPrincipalName, Me.TenantId, Me.Organizations.Count);
+            me.UserPrincipalName, me.TenantId, me.Organizations.Count);
 
-        if (Me.Organizations.Count == 1) SelectOrganization(Me.Organizations[0]);
+        // The only organization is chosen by itself, except over another one: another account signed in, and what is being
+        // edited for the first one would be gone without a question. The Connect page asks.
+        if (me.Organizations is [var only] && !LeavesOrganization(only.OrganizationId)) SelectOrganization(only);
         else RaiseChanged();
-        return Me;
+        return me;
     }
 
     public void SelectOrganization(OrganizationSummary? organization)
     {
-        if (ReferenceEquals(Organization, organization)) return;
-        Organization = organization;
+        if (_connection is not { } connection || ReferenceEquals(connection.Organization, organization)) return;
+        connection.Organization = organization;
         if (organization is not null)
             _log.LogInformation("Organization selected: {Name} ({Id}).", organization.Name, organization.OrganizationId);
         RaiseChanged();
@@ -133,27 +159,38 @@ public sealed class CloudSession : IDisposable
 
     public async Task SignOutAsync(CancellationToken ct)
     {
-        _log.LogInformation("Signing out of {Url}.", ServerUrl);
-        await _authenticator.SignOutAsync(AuthConfig, ct).ConfigureAwait(false);
-        ResetSession();
+        var connection = _connection;
+        _log.LogInformation("Signing out of {Url}.", connection?.Url);
+        await _authenticator.SignOutAsync(connection?.AuthConfig, ct).ConfigureAwait(false);
+        // A new connection rather than an emptied one: a token refresh still under way must not sign in again. The server
+        // and its sign-in configuration stay. Nothing to do when the session has moved to another server meanwhile.
+        if (connection is not null && ReferenceEquals(_connection, connection))
+            _connection = new ServerConnection(connection.Url) { AuthConfig = connection.AuthConfig, Client = connection.Client };
         RaiseChanged();
     }
 
-    private void ResetSession()
+    /// <summary>Ends an operation whose server is no longer the session's: its answer concerns nobody.</summary>
+    private void ThrowIfLeft(ServerConnection connection)
     {
-        Me = null;
-        Organization = null;
-        _token = null;
+        if (ReferenceEquals(_connection, connection)) return;
+        _log.LogInformation("Ignoring a late answer from {Url}; the console is no longer connected to it.", connection.Url);
+        throw new OperationCanceledException();
     }
 
     // ---------------------------------------------------------------- the one call everything goes through
 
-    public async Task<T> AdminAsync<T>(HttpMethod method, string relativePath, object? body = null,
-        string? ifMatch = null, CancellationToken ct = default)
+    public Task<T> AdminAsync<T>(HttpMethod method, string relativePath, object? body = null,
+        string? ifMatch = null, CancellationToken ct = default) =>
+        AdminAsync<T>(_connection ?? throw new InvalidOperationException("Connect to a server before calling the admin API."),
+            method, relativePath, body, ifMatch, ct);
+
+    /// <summary>Client, token and URL all come from the same connection, whatever the session points at by then.</summary>
+    private async Task<T> AdminAsync<T>(ServerConnection connection, HttpMethod method, string relativePath, object? body,
+        string? ifMatch, CancellationToken ct)
     {
-        var client = Client();
-        var token = await TokenAsync(ct).ConfigureAwait(false);
-        var url = Absolute(relativePath);
+        var client = Client(connection);
+        var token = await TokenAsync(connection, ct).ConfigureAwait(false);
+        var url = connection.Absolute(relativePath);
         _log.LogInformation("Cloud {Method} {Url}", method.Method, url);
         try
         {
@@ -258,32 +295,29 @@ public sealed class CloudSession : IDisposable
         _ => $"{exception.GetType().Name}: {exception.Message}",
     };
 
-    private async Task<string> TokenAsync(CancellationToken ct)
+    private async Task<string> TokenAsync(ServerConnection connection, CancellationToken ct)
     {
-        var config = AuthConfig ?? throw new InvalidOperationException("Connect to a server before calling the admin API.");
-        if (_token is { } token && token.ExpiresOn - TokenSkew > DateTimeOffset.UtcNow) return token.AccessToken;
-        _token = await _authenticator.AcquireTokenAsync(config, allowInteractive: false, ct).ConfigureAwait(false);
-        return _token.AccessToken;
+        var config = connection.AuthConfig ?? throw new InvalidOperationException("Connect to a server before calling the admin API.");
+        if (connection.Token is { } token && token.ExpiresOn - TokenSkew > DateTimeOffset.UtcNow) return token.AccessToken;
+        var fresh = await _authenticator.AcquireTokenAsync(config, allowInteractive: false, ct).ConfigureAwait(false);
+        connection.Token = fresh;
+        return fresh.AccessToken;
     }
 
-    private CloudClient Client()
+    private CloudClient Client(ServerConnection connection)
     {
-        var url = ServerUrl ?? throw new InvalidOperationException("No cloud server URL has been set.");
-        if (_client is not null && string.Equals(_clientUrl, url, StringComparison.OrdinalIgnoreCase)) return _client;
+        if (connection.Client is { } existing) return existing;
 
-        // The previous client may still have a request in flight (the log showed "The CancellationTokenSource has
-        // been disposed" from exactly that): retire it and dispose it with the session instead of right now.
-        if (_client is not null) _retired.Add(_client);
-        var proxy = _preferences.EffectiveSettings.ProxyUrl;
-        _client = _clients.Create(url, string.IsNullOrWhiteSpace(proxy) ? null : proxy);
-        _clientUrl = url;
-        _log.LogInformation("Cloud client created for {Url}{Proxy}.", url,
-            string.IsNullOrWhiteSpace(proxy) ? string.Empty : $" through proxy {proxy}");
-        return _client;
+        // The client of a previous connection may still have a request in flight (the log showed "The
+        // CancellationTokenSource has been disposed" from exactly that): all of them are disposed with the session.
+        var proxy = _host.ProxyUrl;
+        var client = _clients.Create(connection.Url, string.IsNullOrWhiteSpace(proxy) ? null : proxy);
+        _created.Add(client);
+        connection.Client = client;
+        _log.LogInformation("Cloud client created for {Url}{Proxy}.", connection.Url,
+            string.IsNullOrWhiteSpace(proxy) ? string.Empty : $" through proxy {ProxyAddress.Describe(proxy)}");
+        return client;
     }
-
-    private string Absolute(string relativePath) =>
-        ServerUrl is null ? relativePath : ServerUrl.TrimEnd('/') + relativePath;
 
     /// <summary>Trailing slashes off, and a bare host gets https:// so "appmonitor.example.com" just works.</summary>
     public static string Normalise(string serverUrl)
@@ -296,9 +330,21 @@ public sealed class CloudSession : IDisposable
 
     public void Dispose()
     {
-        foreach (var retired in _retired) retired.Dispose();
-        _retired.Clear();
-        _client?.Dispose();
-        _client = null;
+        foreach (var client in _created) client.Dispose();
+        _created.Clear();
+        _connection = null;
+    }
+
+    /// <summary>What the session knows about, and holds for, one server.</summary>
+    private sealed class ServerConnection(string url)
+    {
+        public string Url { get; } = url;
+        public CloudClient? Client { get; set; }
+        public AuthConfigResponse? AuthConfig { get; set; }
+        public AuthToken? Token { get; set; }
+        public AdminMeResponse? Me { get; set; }
+        public OrganizationSummary? Organization { get; set; }
+
+        public string Absolute(string relativePath) => Url.TrimEnd('/') + relativePath;
     }
 }

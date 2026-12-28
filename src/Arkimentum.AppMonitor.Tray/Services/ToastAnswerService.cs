@@ -40,8 +40,11 @@ public sealed class ToastAnswerService : IHostedService
     /// </summary>
     public bool IsServiceReady => _ipc.IsConnected && _stateReceived;
 
-    /// <summary>Carries out a kept "Close apps and update"; set by <see cref="CloseAppsCoordinator"/>. False: nothing to act on.</summary>
-    public Func<string, bool>? CloseAndUpdate { get; set; }
+    /// <summary>
+    /// Carries out a kept "Close apps and update", given the time of the click: only what ran then is closed. Set by
+    /// <see cref="CloseAppsCoordinator"/>. False: nothing to act on.
+    /// </summary>
+    public Func<string, DateTimeOffset, bool>? CloseAndUpdate { get; set; }
 
     /// <summary>An answer could not be delivered: the title and the body to tell the user.</summary>
     public event Action<string, string?>? NotDelivered;
@@ -64,8 +67,12 @@ public sealed class ToastAnswerService : IHostedService
 
     public void Defer(string key, int minutes) => Give(new ToastAnswer(key, ToastAnswerKind.Defer, minutes, DateTimeOffset.UtcNow));
 
-    /// <summary>Keeps an answer for the next state message without trying to send it now.</summary>
-    public void Keep(string key, ToastAnswerKind kind, int minutes = 0) => Keep(new ToastAnswer(key, kind, minutes, DateTimeOffset.UtcNow));
+    /// <summary>
+    /// Keeps an answer for the next state message without trying to send it now. <paramref name="givenUtc"/> is when the
+    /// user gave it, if that was not just now.
+    /// </summary>
+    public void Keep(string key, ToastAnswerKind kind, int minutes = 0, DateTimeOffset? givenUtc = null) =>
+        Keep(new ToastAnswer(key, kind, minutes, givenUtc ?? DateTimeOffset.UtcNow));
 
     /// <summary>The user has answered otherwise ("Not now"): a kept answer for the update no longer counts.</summary>
     public void Forget(string key) => _pending.Forget(key);
@@ -130,7 +137,7 @@ public sealed class ToastAnswerService : IHostedService
             answer.Kind, answer.Key, (DateTimeOffset.UtcNow - answer.GivenUtc).TotalSeconds);
         if (answer.Kind == ToastAnswerKind.CloseAndUpdate)
         {
-            if (CloseAndUpdate?.Invoke(answer.Key) != true)
+            if (CloseAndUpdate?.Invoke(answer.Key, answer.GivenUtc) != true)
                 _log.LogInformation("Nothing left to close or update for {Key}", answer.Key);
             return;
         }

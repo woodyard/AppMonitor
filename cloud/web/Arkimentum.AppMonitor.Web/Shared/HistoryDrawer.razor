@@ -1,11 +1,12 @@
 @inject ConfigWorkspace Workspace
+@inject OrganizationState Organizations
 
 @*
     Who changed the configuration, when and why.
 
     A revision can be viewed, and restored into the editor as a pending change. Restoring writes nothing: the
     restored document is published against the *current* version, which appends a new revision instead of rewinding
-    the history.
+    the history. It replaces what is in the editor, so it asks first when that has unpublished changes.
 *@
 
 <Modal IsOpen="IsOpen" Title="Configuration history" Wide="true" OnClose="CloseAsync">
@@ -65,6 +66,13 @@
     </Footer>
 </Modal>
 
+@* After the drawer, so that it opens on top of it. *@
+<ConfirmDialog IsOpen="@(_confirming is not null)"
+               Title="Discard unpublished changes?"
+               Body="@($"The configuration of {Organizations.OrganizationName} has changes that are not published. Restoring version {_confirming?.ConfigVersion} discards them.")"
+               ConfirmText="Discard and restore" Danger="true"
+               OnConfirm="ConfirmRestoreAsync" OnCancel="() => _confirming = null" />
+
 @code {
     [Parameter] public bool IsOpen { get; set; }
 
@@ -73,6 +81,7 @@
     private ConfigHistoryEntry? _viewing;
     private OrganizationConfigResponse? _viewed;
     private bool _loading;
+    private ConfigHistoryEntry? _confirming;
 
     private async Task ViewAsync(ConfigHistoryEntry entry)
     {
@@ -86,7 +95,15 @@
 
     private async Task RestoreAsync(ConfigHistoryEntry entry)
     {
-        await Workspace.RestoreAsync(entry.Id);
+        if (await Workspace.RestoreAsync(entry.Id)) await CloseAsync();
+        else _confirming = entry;
+    }
+
+    private async Task ConfirmRestoreAsync()
+    {
+        if (_confirming is not { } entry) return;
+        _confirming = null;
+        await Workspace.RestoreAsync(entry.Id, discardChanges: true);
         await CloseAsync();
     }
 

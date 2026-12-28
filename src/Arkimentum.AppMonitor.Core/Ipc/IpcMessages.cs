@@ -85,6 +85,14 @@ public sealed class InstallNowMessage : IpcMessage
     public bool CloseBlockingProcesses { get; set; }
 
     /// <summary>
+    /// Optional (added after 1.1.60), with <see cref="CloseBlockingProcesses"/>: when the user pressed the button. The tray
+    /// spends up to half a minute closing before it sends this message, and the user's agreement covers only what ran at
+    /// the click (<see cref="Native.CloseRequestScope"/>). An older tray leaves it null and the service takes the time the
+    /// message arrived; an older service ignores it.
+    /// </summary>
+    public DateTimeOffset? CloseRequestedUtc { get; set; }
+
+    /// <summary>
     /// Optional (added in 1.1.53): the user picked this update on its own, so it goes before every other queued install
     /// (<see cref="Models.PendingUpdate.PrioritizedUtc"/>). "Update all" leaves it false; an older service ignores it.
     /// </summary>
@@ -116,6 +124,23 @@ public sealed class UserInstallProgressMessage : IpcMessage
     public InstallPhase? Phase { get; set; }
     public long? DownloadedBytes { get; set; }
     public long? DownloadTotalBytes { get; set; }
+
+    /// <summary>
+    /// Optional (added after 1.1.60), from a take-over in the user's session: true right before it removes the installed
+    /// copy, false when that copy turned out to be still there. The service keeps <see cref="ReinstallOwed"/> from the first
+    /// on, so an install that is cut off in between (sign-out, crash) is not forgotten. Null in every other message.
+    /// </summary>
+    public bool? RemovingInstall { get; set; }
+
+    /// <summary>What has to be installed again should the install be cut off (with <see cref="RemovingInstall"/> true).</summary>
+    public OwedReinstall? ReinstallOwed { get; set; }
+
+    /// <summary>
+    /// Optional (added after 1.1.60): the <see cref="RunUserInstallMessage.RequestId"/> of the install, sent once after the
+    /// connection was lost and is back while that install still runs. The service then waits for its result instead of
+    /// letting a check read the device in the middle of it. Null in every other message; an older service ignores it.
+    /// </summary>
+    public string? StillRunningRequestId { get; set; }
 }
 
 /// <summary>Tray agent reports the outcome of a user-context install requested by the service.</summary>
@@ -123,6 +148,13 @@ public sealed class UserInstallResultMessage : IpcMessage
 {
     public required string UpdateKey { get; set; }
     public required InstallResult Result { get; set; }
+
+    /// <summary>
+    /// The <see cref="RunUserInstallMessage.RequestId"/> this answers (added after 1.1.60), so a late result never settles a
+    /// newer attempt. Null from an older agent, or when the service gave none: then only the install that is waiting on this
+    /// very connection is meant. An older service ignores it and goes by the key alone.
+    /// </summary>
+    public string? RequestId { get; set; }
 }
 
 /// <summary>Tray agent reports user-context scan results requested by the service.</summary>
@@ -350,6 +382,19 @@ public sealed class RunUserInstallMessage : IpcMessage
     /// </summary>
     public string? DetectDisplayNameRegex { get; set; }
     public string? DetectPublisherRegex { get; set; }
+
+    /// <summary>
+    /// The configured <c>WingetIncludeUnknown</c>, as the scan message carries it: winget upgrades a package of unknown version
+    /// only when asked to. Added after 1.1.60; false from an older service, and winget then refuses such an upgrade as before.
+    /// </summary>
+    public bool WingetIncludeUnknown { get; set; }
+
+    /// <summary>
+    /// Identifies this attempt; the agent puts it into its <see cref="UserInstallResultMessage"/>, and keeps a result it could
+    /// not send until the service is back (added after 1.1.60). An older service leaves it null, and the agent then keeps
+    /// nothing: that service would take a late result for the attempt it is waiting for.
+    /// </summary>
+    public string? RequestId { get; set; }
 }
 
 /// <summary>

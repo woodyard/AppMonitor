@@ -28,6 +28,16 @@ public sealed class ProvisioningSnippetsTests
         Assert.Contains("SysNative", script);
     }
 
+    /// <summary>On ARM64 the processor variable does not say AMD64, and the script stayed in the 32-bit host without a word.</summary>
+    [Fact]
+    public void The_PowerShell_snippet_leaves_a_32_bit_host_on_every_processor()
+    {
+        var script = ProvisioningSnippets.PowerShell(ServerUrl, Organization, "KEY");
+
+        Assert.Contains("if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {", script);
+        Assert.DoesNotContain("AMD64", script);
+    }
+
     [Fact]
     public void A_missing_key_becomes_a_placeholder_rather_than_an_empty_string()
     {
@@ -57,6 +67,18 @@ public sealed class ProvisioningSnippetsTests
 
         Assert.Contains("https://o''brien.example", script);
         Assert.Contains("it''s-a-key", script);
+    }
+
+    /// <summary>PowerShell reads these as single quotes too: one that is not doubled ends the string.</summary>
+    [Theory]
+    [InlineData('\u2018')]
+    [InlineData('\u2019')]
+    [InlineData('\u201A')]
+    [InlineData('\u201B')]
+    public void Typographic_quotes_are_doubled_as_well(char quote)
+    {
+        Assert.Contains($"it{quote}{quote}s-a-key", ProvisioningSnippets.PowerShell(ServerUrl, Organization, $"it{quote}s-a-key"));
+        Assert.Contains($"it{quote}{quote}s-a-key", ProvisioningSnippets.InstallerCommandLine(ServerUrl, Organization, $"it{quote}s-a-key"));
     }
 
     [Fact]

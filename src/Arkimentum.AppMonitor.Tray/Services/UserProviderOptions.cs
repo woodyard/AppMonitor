@@ -22,13 +22,14 @@ public static class UserProviderOptions
         SkipInstalledDependencies = true,
     };
 
-    /// <summary>The proxy and the arguments are null from a service older than 1.1.59.</summary>
+    /// <summary>The proxy and the arguments are null from a service older than 1.1.59, and unknown versions are off from one before 1.1.61.</summary>
     public static ProviderOptions ForInstall(RunUserInstallMessage message, string downloadDirectory, string installerLogDirectory) => new()
     {
         WingetEnabled = true,
         WebSourcesEnabled = true,
         ProxyUrl = NullIfBlank(message.ProxyUrl),
         WingetGlobalArgs = NullIfBlank(message.WingetGlobalArgs),
+        WingetIncludeUnknown = message.WingetIncludeUnknown,
         DownloadDirectory = downloadDirectory,
         InstallerLogDirectory = installerLogDirectory,
         SkipInstalledDependencies = true,

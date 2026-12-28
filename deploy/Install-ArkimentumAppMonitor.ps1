@@ -11,11 +11,16 @@
     configuration, and only re-creates what is missing.
 
     What it does:
-      1. Stops the ArkimentumAppMonitor service and any running tray/admin/service processes.
-      2. Mirrors Tray\, Admin\ and Service\ into <InstallDir> with robocopy /MIR (files still in use
-         are retried after stopping their processes again), and creates the all-users Start Menu
-         shortcut for the admin console (unless -NoAdminConsole). Should anything fail before the
-         service is running again, it is started with the binaries in place and the script fails.
+      1. Copies Tray\, Admin\ and Service\ next to the installed folders (<InstallDir>\Service.new and so
+         on) while the agent is still running, so that a full disk or a copy that fails or is
+         interrupted leaves the installed agent as it is.
+      2. Stops the ArkimentumAppMonitor service and any running tray/admin/service processes, and puts the
+         new folders in place by renaming (files still in use are retried after stopping their processes
+         again); the replaced ones are deleted once the service runs. Where that is not possible - too
+         little disk space for a second copy, a folder that cannot be renamed - the files are mirrored
+         into the installed folder instead. Creates the all-users Start Menu shortcut for the admin
+         console (unless -NoAdminConsole). Should anything fail before the service is running again, it
+         is started with the binaries in place and the script fails.
       3. Creates %ProgramData%\Arkimentum\AppMonitor\Logs (the service writes there as LocalSystem;
          the tray agent logs to each user's %LOCALAPPDATA% and needs no shared folder) and sets the
          permissions of the data folder: SYSTEM and Administrators write, Users read.
@@ -88,9 +93,9 @@
 
 .PARAMETER AgentUpdateFeedUrl
     Preference value AgentUpdateFeedUrl (REG_SZ): the release feed the self-updater reads - a GitHub
-    latest-release API URL (https://api.github.com/repos/OWNER/REPO/releases/latest) or a direct
-    manifest.json URL. Empty = the cloud API's mirror, or no self-update at all when no cloud is
-    configured. Only written when you pass it.
+    latest-release API URL (https://api.github.com/repos/OWNER/REPO/releases/latest), a direct
+    manifest.json URL, or 'cloud' for the cloud API's release mirror. Empty = the default feed, the
+    official AppMonitor releases on GitHub. Only written when you pass it.
 
 .PARAMETER NoAutoUpdate
     Write AgentAutoUpdate = 0, so the agent never updates itself. Use this when the agent is packaged
@@ -196,6 +201,65 @@ $ConfirmPreference = 'High'
 
 # --------------------------------------------------------------------------------- 64-bit host
 
+# These three functions are the same in Uninstall-ArkimentumAppMonitor.ps1: each script has to work on its own.
+function ConvertTo-CommandLine {
+    <#
+        Joins arguments the way Windows programs take them apart again. Windows PowerShell does not do that for an argument
+        with quotes of its own (the quotes around the service path were lost, and the path was registered without them), nor
+        for an empty one, which it leaves out.
+    #>
+    param([Parameter(Mandatory)][AllowEmptyString()][string[]]$Arguments)
+    $quoted = foreach ($argument in $Arguments) {
+        if ($argument -and $argument -notmatch '[\s"]') { $argument; continue }
+        # Backslashes count double only in front of a quote, the closing one included.
+        '"' + (($argument -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"'
+    }
+    return ($quoted -join ' ')
+}
+
+function Get-ForwardedArgument {
+    <# The parameters this script was given, as arguments for "powershell.exe -File". Switches only when they were given. #>
+    param([Parameter(Mandatory)][System.Collections.IDictionary]$Parameters)
+    foreach ($entry in $Parameters.GetEnumerator()) {
+        $value = [string]$entry.Value
+        if ($entry.Value -is [System.Management.Automation.SwitchParameter]) {
+            if ($entry.Value.IsPresent) { '-{0}' -f $entry.Key }
+        }
+        elseif ($value -match '^[-\u2013\u2014\u2015]') {
+            # As an argument of its own, a value with a dash in front would be taken for a parameter name.
+            '-{0}:{1}' -f $entry.Key, $value
+        }
+        else {
+            '-{0}' -f $entry.Key
+            $value   # also when it is empty: '' un-configures a cloud value, leaving it out keeps it
+        }
+    }
+}
+
+function Invoke-NativeHost {
+    <#
+        Runs a script in the PowerShell at -HostPath with the given parameters and returns its exit code. The console, the
+        redirected output and the current folder (relative paths) are the ones of this process.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$HostPath,
+        [Parameter(Mandatory)][string]$ScriptPath,
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Parameters
+    )
+    $start = New-Object System.Diagnostics.ProcessStartInfo
+    $start.FileName = $HostPath
+    $start.Arguments = ConvertTo-CommandLine (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $ScriptPath) + @(Get-ForwardedArgument $Parameters))
+    $start.WorkingDirectory = (Get-Location -PSProvider FileSystem).ProviderPath
+    $start.UseShellExecute = $false
+    # The module folders of PowerShell 7 are of no use to Windows PowerShell; without the variable it finds its own.
+    if ($PSVersionTable.PSVersion.Major -gt 5) { $start.EnvironmentVariables.Remove('PSModulePath') }
+    $process = [System.Diagnostics.Process]::Start($start)
+    try {
+        $process.WaitForExit()
+        return $process.ExitCode
+    } finally { $process.Dispose() }
+}
+
 # The Intune Management Extension, many RMM agents and some scheduled tasks start "powershell.exe" as a 32-bit
 # process. There HKLM\SOFTWARE is redirected to WOW6432Node, where the agent never looks, and the service binary
 # is x64. Re-launch this script in the native 64-bit host with the same parameters and hand its exit code back,
@@ -203,20 +267,7 @@ $ConfirmPreference = 'High'
 if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
     $nativeHost = Join-Path $env:WINDIR 'SysNative\WindowsPowerShell\v1.0\powershell.exe'
     if (Test-Path -LiteralPath $nativeHost) {
-        # -File passes arguments literally (no quoting syntax is interpreted), so values go through as they are and
-        # switches are forwarded only when they were given.
-        $forwarded = @()
-        foreach ($entry in $PSBoundParameters.GetEnumerator()) {
-            if ($entry.Value -is [System.Management.Automation.SwitchParameter]) {
-                if ($entry.Value.IsPresent) { $forwarded += ('-{0}' -f $entry.Key) }
-            }
-            else {
-                $forwarded += ('-{0}' -f $entry.Key)
-                $forwarded += [string]$entry.Value
-            }
-        }
-        & $nativeHost -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath @forwarded
-        exit $LASTEXITCODE
+        exit (Invoke-NativeHost -HostPath $nativeHost -ScriptPath $PSCommandPath -Parameters $PSBoundParameters)
     }
 }
 
@@ -257,6 +308,8 @@ $LogDirectory       = Join-Path $ProgramDataRoot 'Logs'
 $script:StepNumber = 0
 # True while this run has the service stopped (see the trap after "Stopping the service").
 $script:AgentDown = $false
+# True while payload folders are being replaced.
+$script:PayloadSwitching = $false
 $script:ScExitCode = 0
 
 function Write-Step {
@@ -282,20 +335,6 @@ function Assert-Native64Bit {
 function Get-ServiceOrNull {
     param([Parameter(Mandatory)][string]$Name)
     Get-Service -Name $Name -ErrorAction SilentlyContinue
-}
-
-function ConvertTo-CommandLine {
-    <#
-        Joins arguments the way Windows programs take them apart again. Windows PowerShell does not do that for an argument
-        with quotes of its own: the quotes around the service path were lost, and the path was registered without them.
-    #>
-    param([Parameter(Mandatory)][AllowEmptyString()][string[]]$Arguments)
-    $quoted = foreach ($argument in $Arguments) {
-        if ($argument -and $argument -notmatch '[\s"]') { $argument; continue }
-        # Backslashes count double only in front of a quote, the closing one included.
-        '"' + (($argument -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"'
-    }
-    return ($quoted -join ' ')
 }
 
 function Invoke-Sc {
@@ -435,6 +474,157 @@ function Copy-Payload {
     Write-Info ("Copied {0} -> {1}" -f $Source, $Destination)
 }
 
+function Remove-PayloadFolder {
+    <# Deletes a staged or replaced payload folder; returns whether it is gone. #>
+    param([Parameter(Mandatory)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return $true }
+    try { Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop } catch { }
+    return (-not (Test-Path -LiteralPath $Path))
+}
+
+function Rename-PayloadFolder {
+    <#
+        Renames a payload folder and returns whether that worked. Windows refuses it while any file in the folder is open:
+        the processes in -LockingProcesses are stopped again, a virus scanner that reads the new files is waited for.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$NewPath,
+        [string[]]$LockingProcesses = @(),
+        [int]$Attempts = 4,
+        [int]$DelaySeconds = 3
+    )
+    for ($attempt = 1; ; $attempt++) {
+        try {
+            Rename-Item -LiteralPath $Path -NewName (Split-Path -Leaf $NewPath) -ErrorAction Stop
+            return $true
+        } catch {
+            Write-Warning ("Renaming {0} to {1} failed (attempt {2} of {3}): {4}" -f $Path, (Split-Path -Leaf $NewPath), $attempt, $Attempts, $_.Exception.Message)
+        }
+        if ($attempt -ge $Attempts) { return $false }
+        if ($LockingProcesses.Count -gt 0) { Stop-AgentProcesses -Names $LockingProcesses }
+        Start-Sleep -Seconds $DelaySeconds
+    }
+}
+
+function Restore-PayloadFolder {
+    <#
+        Puts <Destination>.old back when <Destination> is missing: a run that ended between the two renames of
+        Switch-PayloadFolder, by an error or a power cut. Does nothing otherwise.
+    #>
+    param([Parameter(Mandatory)][string]$Destination, [int]$DelaySeconds = 3)
+    if ((Test-Path -LiteralPath $Destination) -or -not (Test-Path -LiteralPath "$Destination.old")) { return }
+    if (Rename-PayloadFolder -Path "$Destination.old" -NewPath $Destination -DelaySeconds $DelaySeconds) {
+        Write-Warning ("{0} was missing and has been put back." -f $Destination)
+    }
+}
+
+function Test-PayloadSpace {
+    <# Whether the disk has room for a second copy of the payload, with 200 MB to spare. A disk that cannot be asked counts as large enough. #>
+    param([Parameter(Mandatory)][string[]]$Sources, [Parameter(Mandatory)][string]$InstallDir, [long]$FreeBytes = -1)
+    if ($FreeBytes -lt 0) {
+        try {
+            $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
+            $FreeBytes = (New-Object System.IO.DriveInfo ([System.IO.Path]::GetPathRoot($full))).AvailableFreeSpace
+        } catch { return $true }
+    }
+    [long]$needed = 200MB
+    foreach ($source in $Sources) {
+        foreach ($file in @(Get-ChildItem -LiteralPath $source -Recurse -Force | Where-Object { -not $_.PSIsContainer })) { $needed += $file.Length + 4KB }
+    }
+    return ($FreeBytes -ge $needed)
+}
+
+function New-StagedPayload {
+    <#
+        Copies one payload folder to <Destination>.new, complete and written to the disk, without touching <Destination>.
+        Returns $false when <Destination> cannot be replaced by renaming; the caller then copies in place. Throws when the
+        copy itself fails: nothing has been stopped or replaced at that point.
+    #>
+    param([Parameter(Mandatory)][string]$Source, [Parameter(Mandatory)][string]$Destination)
+    $staged = "$Destination.new"
+    # Left by an interrupted run: files with the right size and time, but not necessarily with their contents.
+    if (-not (Remove-PayloadFolder $staged)) {
+        Write-Warning ("{0} is left from an earlier run and cannot be deleted." -f $staged)
+        return $false
+    }
+    $installed = Get-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
+    if ($installed -and ($installed.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+        Write-Info ("{0} is a link to another folder." -f $Destination)
+        return $false
+    }
+    New-Item -ItemType Directory -Path $staged -Force | Out-Null
+    if ($installed) {
+        # Permissions given to the installed folder itself go with it; inherited ones come from the same parent.
+        try {
+            # Not Get-Acl: started by way of PowerShell 7, Windows PowerShell finds that version's module first and cannot load it.
+            $folder = New-Object System.IO.DirectoryInfo $installed.FullName
+            $acl = if ($PSVersionTable.PSVersion.Major -gt 5) { [System.IO.FileSystemAclExtensions]::GetAccessControl($folder) } else { $folder.GetAccessControl() }
+            if ($acl.AreAccessRulesProtected -or $acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]).Count -gt 0) {
+                $access = [System.Security.AccessControl.AccessControlSections]::Access
+                $security = New-Object System.Security.AccessControl.DirectorySecurity
+                $security.SetSecurityDescriptorSddlForm($acl.GetSecurityDescriptorSddlForm($access), $access)
+                $folder = New-Object System.IO.DirectoryInfo $staged
+                if ($PSVersionTable.PSVersion.Major -gt 5) { [System.IO.FileSystemAclExtensions]::SetAccessControl($folder, $security) } else { $folder.SetAccessControl($security) }
+            }
+        } catch {
+            Write-Warning ("The permissions of {0} could not be copied: {1}" -f $Destination, $_.Exception.Message)
+            Remove-PayloadFolder $staged | Out-Null
+            return $false
+        }
+    }
+    try {
+        Copy-Payload -Source $Source -Destination $staged
+        # The rename reaches the disk before the contents may: after a power cut the files would be there, but empty.
+        foreach ($file in @(Get-ChildItem -LiteralPath $staged -Recurse -Force | Where-Object { -not $_.PSIsContainer })) {
+            try {
+                $stream = New-Object System.IO.FileStream ($file.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
+                try { $stream.Flush($true) } finally { $stream.Dispose() }
+            } catch { }   # read-only, or being scanned: Windows writes it out by itself within seconds
+        }
+    } catch {
+        Remove-PayloadFolder $staged | Out-Null
+        throw
+    }
+    return $true
+}
+
+function Switch-PayloadFolder {
+    <#
+        Puts <Destination>.new in the place of <Destination>, which becomes <Destination>.old. When a rename is refused for
+        good, the installed folder is back (or still) in place and the files are mirrored into it from -Source.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Source,
+        [Parameter(Mandatory)][string]$Destination,
+        [string[]]$LockingProcesses = @(),
+        [int]$DelaySeconds = 3
+    )
+    $staged = "$Destination.new"
+    $replaced = "$Destination.old"
+    $switched = $false
+    if (-not (Test-Path -LiteralPath $Destination)) {
+        $switched = Rename-PayloadFolder -Path $staged -NewPath $Destination -DelaySeconds $DelaySeconds
+    }
+    elseif (-not (Remove-PayloadFolder $replaced)) {
+        Write-Warning ("{0} is left from an earlier run and cannot be deleted." -f $replaced)
+    }
+    elseif (Rename-PayloadFolder -Path $Destination -NewPath $replaced -LockingProcesses $LockingProcesses -DelaySeconds $DelaySeconds) {
+        $switched = Rename-PayloadFolder -Path $staged -NewPath $Destination -DelaySeconds $DelaySeconds
+        if (-not $switched) {
+            Restore-PayloadFolder -Destination $Destination -DelaySeconds $DelaySeconds
+            # Not copied into a new folder: should that fail as well, a half-filled one would hide the complete one in .old.
+            if (-not (Test-Path -LiteralPath $Destination)) { throw ("{0} could not be replaced, nor put back from {1}." -f $Destination, $replaced) }
+        }
+    }
+    if ($switched) {
+        Write-Info ("Replaced {0}" -f $Destination)
+        return
+    }
+    Write-Warning ("{0} cannot be replaced by renaming; copying into it instead." -f $Destination)
+    Copy-Payload -Source $Source -Destination $Destination -LockingProcesses $LockingProcesses
+}
+
 function Set-PreferenceValue {
     <#
         Writes a value under HKLM\SOFTWARE\Arkimentum\AppMonitor.
@@ -499,10 +689,11 @@ if ($PSBoundParameters.ContainsKey('CloudOrganizationId') -and $CloudOrganizatio
     $CloudOrganizationId = $guid.ToString('D')
 }
 
-if ($PSBoundParameters.ContainsKey('AgentUpdateFeedUrl') -and $AgentUpdateFeedUrl) {
+# 'cloud' is a value of its own: the cloud API's release mirror.
+if ($PSBoundParameters.ContainsKey('AgentUpdateFeedUrl') -and $AgentUpdateFeedUrl -and $AgentUpdateFeedUrl.Trim() -ne 'cloud') {
     $feedUri = $null
     if (-not [Uri]::TryCreate($AgentUpdateFeedUrl, [UriKind]::Absolute, [ref]$feedUri) -or $feedUri.Scheme -ne 'https') {
-        throw "-AgentUpdateFeedUrl must be an absolute https URL - a GitHub latest-release API URL or a manifest.json URL (got '$AgentUpdateFeedUrl')."
+        throw "-AgentUpdateFeedUrl must be an absolute https URL - a GitHub latest-release API URL or a manifest.json URL - or 'cloud' (got '$AgentUpdateFeedUrl')."
     }
 }
 
@@ -561,6 +752,33 @@ Write-Host "  Source      : $SourceRoot"
 Write-Host "  Install dir : $InstallDir"
 Write-Host "  Log dir     : $LogDirectory"
 
+# --------------------------------------------------------------------------------- stage
+
+# The service last: when the tray or admin files cannot be replaced, the service that is started again is still the
+# release it was, which looks for the update again, instead of a new service that believes it is current.
+$payloads = @(
+    @{ Staged = $false; Source = $traySource; Destination = $trayInstallDir; LockingProcesses = @('Arkimentum.AppMonitor.Tray') }
+    if ($hasAdminPayload) { @{ Staged = $false; Source = $adminSource; Destination = $adminInstallDir; LockingProcesses = @('Arkimentum.AppMonitor.Admin') } }
+    @{ Staged = $false; Source = $serviceSource; Destination = $serviceInstallDir; LockingProcesses = @('Arkimentum.AppMonitor.Service') }
+)
+
+Write-Step 'Copying the new binaries next to the installed ones'
+if ($PSCmdlet.ShouldProcess($InstallDir, 'Copy payload')) {
+    New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+    foreach ($payload in $payloads) {
+        Restore-PayloadFolder -Destination $payload.Destination
+        # What an interrupted run left must not count against the free space.
+        Remove-PayloadFolder "$($payload.Destination).new" | Out-Null
+        if (Test-Path -LiteralPath $payload.Destination) { Remove-PayloadFolder "$($payload.Destination).old" | Out-Null }
+    }
+    if (Test-PayloadSpace -Sources @($payloads | ForEach-Object { $_.Source }) -InstallDir $InstallDir) {
+        # The agent is still running: whatever fails here leaves it as it is.
+        foreach ($payload in $payloads) { $payload.Staged = New-StagedPayload -Source $payload.Source -Destination $payload.Destination }
+    } else {
+        Write-Warning 'Not enough disk space for a second copy; the installed files are replaced one by one once the agent is stopped.'
+    }
+}
+
 # --------------------------------------------------------------------------------- stop
 
 Write-Step 'Stopping the service and any running agents'
@@ -586,9 +804,12 @@ Stop-AgentProcesses
 # From here until the service is started again the device has no running agent. Whatever fails in between, it must
 # not stay that way (a self-update whose tray copy failed once left a device without its service until the next
 # reboot): the service is started again with whatever binaries are in place - and registered again first, should it be
-# missing - and the installation still fails.
+# missing - and the installation still fails. A folder that is missing because its replacement failed halfway is put back.
 $script:AgentDown = [bool]$existingService
 trap {
+    if ($script:PayloadSwitching) {
+        foreach ($payload in $payloads) { try { Restore-PayloadFolder -Destination $payload.Destination } catch { } }
+    }
     if ($script:AgentDown -and -not $NoStart) {
         Write-Warning ("The installation failed: {0}" -f $_.Exception.Message)
         try {
@@ -608,14 +829,14 @@ trap {
 
 # --------------------------------------------------------------------------------- copy
 
-Write-Step 'Copying binaries'
-if ($PSCmdlet.ShouldProcess($InstallDir, 'Copy payload')) {
-    New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-    # The service last: when the tray or admin files cannot be replaced, the service that is started again is still
-    # the release it was, which looks for the update again, instead of a new service that believes it is current.
-    Copy-Payload -Source $traySource -Destination $trayInstallDir -LockingProcesses @('Arkimentum.AppMonitor.Tray')
-    if ($hasAdminPayload) { Copy-Payload -Source $adminSource -Destination $adminInstallDir -LockingProcesses @('Arkimentum.AppMonitor.Admin') }
-    Copy-Payload -Source $serviceSource -Destination $serviceInstallDir -LockingProcesses @('Arkimentum.AppMonitor.Service')
+Write-Step 'Replacing the binaries'
+if ($PSCmdlet.ShouldProcess($InstallDir, 'Replace binaries')) {
+    $script:PayloadSwitching = $true
+    foreach ($payload in $payloads) {
+        $replace = @{ Source = $payload.Source; Destination = $payload.Destination; LockingProcesses = $payload.LockingProcesses }
+        if ($payload.Staged) { Switch-PayloadFolder @replace } else { Copy-Payload @replace }
+    }
+    $script:PayloadSwitching = $false
 }
 
 Write-Step 'Admin console Start Menu shortcut (all users)'
@@ -868,6 +1089,17 @@ if ($NoStart) {
     }
 }
 
+# --------------------------------------------------------------------------------- clean up
+
+# Only now: until the service runs, the replaced folders are the way back.
+if (-not $WhatIfPreference) {
+    foreach ($payload in $payloads) {
+        foreach ($leftover in @("$($payload.Destination).new", "$($payload.Destination).old")) {
+            if (-not (Remove-PayloadFolder $leftover)) { Write-Warning ("Could not delete {0}; the next installation does." -f $leftover) }
+        }
+    }
+}
+
 # --------------------------------------------------------------------------------- prerequisites
 
 # winget (the Microsoft.DesktopAppInstaller package) is the agent's only runtime prerequisite - the
@@ -955,7 +1187,7 @@ if ($effectiveServerUrl) {
 }
 Write-Host ("  Agent self-update: {0}{1}" -f
     $(if ($null -ne $effectiveAutoUpd -and [int]$effectiveAutoUpd -eq 0) { 'off (AgentAutoUpdate = 0)' } else { 'on (default)' }),
-    $(if ($effectiveFeed) { " - feed $effectiveFeed" } elseif ($effectiveServerUrl) { ' - feed from the cloud API mirror' } else { ' - no feed configured' }))
+    $(if (-not $effectiveFeed) { ' - default feed (GitHub releases)' } elseif ($effectiveFeed.Trim() -eq 'cloud') { ' - feed from the cloud API mirror' } else { " - feed $effectiveFeed" }))
 Write-Host ("  Group Policy key : HKLM\SOFTWARE\Policies\Arkimentum\AppMonitor {0}" -f $(if ($policyPresent) { '(present - it overrides the preferences above)' } else { '(not present)' }))
 Write-Host "  Service log      : $LogDirectory\Arkimentum.AppMonitor.Service_yyyyMMdd.log"
 Write-Host '  Tray log         : %LOCALAPPDATA%\Arkimentum\AppMonitor\Logs\Arkimentum.AppMonitor.Tray_yyyyMMdd.log'

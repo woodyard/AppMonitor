@@ -20,6 +20,21 @@ internal static class HttpHelpers
 {
     public const string JsonContentType = "application/json; charset=utf-8";
 
+    /// <summary>
+    /// POST /device/enroll, which anyone can call. A real request is well under 1 KB; every field at its longest, with every
+    /// character escaped in the JSON, is about 5 KB.
+    /// </summary>
+    public const int MaxEnrollBytes = 8 * 1024;
+
+    /// <summary>
+    /// A device report (after authentication). A usual one is around 30 KB; one that reaches every count limit in
+    /// DeviceService (5000 applications, 2000 updates, 1000 events) with long texts stays below 10 MB.
+    /// </summary>
+    public const int MaxReportBytes = 16 * 1024 * 1024;
+
+    /// <summary>The body of an admin request (after authentication); the largest is an organization configuration, some 100 KB.</summary>
+    public const int MaxAdminBytes = 4 * 1024 * 1024;
+
     public static string TraceId(this HttpRequest request) =>
         Activity.Current?.Id ?? request.HttpContext.TraceIdentifier;
 
@@ -93,10 +108,40 @@ internal static class HttpHelpers
             ? value
             : null;
 
-    public static async Task<string> ReadBodyAsync(this HttpRequest request, CancellationToken ct)
+    /// <summary>
+    /// Reads a JSON body of at most <paramref name="maxBytes"/> bytes: the value and the text it came from, or the failure
+    /// to answer with (413 too large, 400 not JSON).
+    /// </summary>
+    public static async Task<(ApiOutcome<T> Body, string Raw)> ReadJsonAsync<T>(this HttpRequest request, int maxBytes, CancellationToken ct)
     {
-        using var reader = new StreamReader(request.Body, System.Text.Encoding.UTF8, detectEncodingFromByteOrderMarks: false, leaveOpen: true);
-        return await reader.ReadToEndAsync(ct);
+        if (await request.ReadBodyAsync(maxBytes, ct) is not { } raw)
+            return (ApiOutcome<T>.Failure(HttpStatusCode.RequestEntityTooLarge, ErrorCodes.PayloadTooLarge,
+                $"The request body is too large; at most {(maxBytes >= 1024 * 1024 ? $"{maxBytes / (1024 * 1024)} MB" : $"{maxBytes / 1024} KB")} is accepted here."), string.Empty);
+        return TryDeserialize<T>(raw, out var value, out var problem)
+            ? (ApiOutcome<T>.Ok(value!), raw)
+            : (ApiOutcome<T>.BadRequest(problem!), raw);
+    }
+
+    /// <summary>
+    /// The body as text, or null when it is larger than <paramref name="maxBytes"/>. Content-Length only saves reading: it is
+    /// absent on a chunked request, so the bytes are counted as they arrive and reading stops at the limit.
+    /// </summary>
+    internal static async Task<string?> ReadBodyAsync(this HttpRequest request, int maxBytes, CancellationToken ct)
+    {
+        if (request.ContentLength > maxBytes) return null;
+
+        using var body = new MemoryStream();
+        var buffer = new byte[Math.Min(maxBytes, 64 * 1024)];
+        int read;
+        while ((read = await request.Body.ReadAsync(buffer, ct)) > 0)
+        {
+            if (body.Length + read > maxBytes) return null;
+            body.Write(buffer, 0, read);
+        }
+
+        body.Position = 0;
+        using var reader = new StreamReader(body, System.Text.Encoding.UTF8, detectEncodingFromByteOrderMarks: false);
+        return reader.ReadToEnd();
     }
 
     /// <summary>Deserialises the body; returns default and sets <paramref name="raw"/> when the JSON is malformed.</summary>

@@ -31,11 +31,14 @@
     <Compile Include="..\Arkimentum.AppMonitor.Tray\Resources\Strings.cs" Link="Tray\Strings.cs" />
     <Compile Include="..\Arkimentum.AppMonitor.Tray\Services\AppIconLookup.cs" Link="Tray\AppIconLookup.cs" />
     <!-- The close-apps prompt's rules (what the toast says, and what no answer means), with the time formatting it uses. -->
+    <Compile Include="..\Arkimentum.AppMonitor.Tray\Resources\OwedReinstallText.cs" Link="Tray\OwedReinstallText.cs" />
     <Compile Include="..\Arkimentum.AppMonitor.Tray\Services\CloseAppsPrompt.cs" Link="Tray\CloseAppsPrompt.cs" />
     <Compile Include="..\Arkimentum.AppMonitor.Tray\Infrastructure\TimeFormat.cs" Link="Tray\TimeFormat.cs" />
     <Compile Include="..\Arkimentum.AppMonitor.Tray\Infrastructure\CommandLineOptions.cs" Link="Tray\CommandLineOptions.cs" />
     <!-- What the "Installing" toast and the update card say about a running install, and how often a user-context install reports it. -->
     <Compile Include="..\Arkimentum.AppMonitor.Tray\Services\InstallProgressText.cs" Link="Tray\InstallProgressText.cs" />
     <Compile Include="..\Arkimentum.AppMonitor.Tray\Services\InstallProgressThrottle.cs" Link="Tray\InstallProgressThrottle.cs" />
+    <!-- Which user-context installs run, whom they answer, and what a lost connection leaves to be sent. -->
+    <Compile Include="..\Arkimentum.AppMonitor.Tray\Services\UserInstallRuns.cs" Link="Tray\UserInstallRuns.cs" />
   </ItemGroup>
 </Project>

@@ -13,6 +13,9 @@ namespace Arkimentum.AppMonitor.Tests;
 public class InstallFailureHoldTests
 {
     private static readonly DateTimeOffset T0 = new(2026, 11, 18, 5, 0, 0, TimeSpan.Zero);
+
+    /// <summary>What blocks the update: running since long before any click in these tests.</summary>
+    private static readonly BlockingProcessInfo[] Running = [new() { ProcessName = "app", ProcessId = 100, SessionId = 1, StartedUtc = T0.AddDays(-9) }];
     private static readonly TimeSpan Interval = TimeSpan.FromHours(4);
 
     private static readonly AppPolicy Chrome = new() { AppId = "chrome", DisplayName = "Google Chrome", WingetId = "Google.Chrome", AutoInstall = true, ProcessNames = ["chrome"] };
@@ -228,7 +231,7 @@ public class InstallFailureHoldTests
 
         Assert.Null(u.ForceCloseRequestedUtc);
         Assert.True(u.InstallRequested);
-        Assert.Equal(TurnAction.PromptClose, PolicyEngine.DecideAtTurn(u, T0.AddMinutes(2), blockingProcessesRunning: true, anotherInstallReady: false));
+        Assert.Equal(TurnAction.PromptClose, PolicyEngine.DecideAtTurn(u, T0.AddMinutes(2), Running, anotherInstallReady: false));
     }
 
     [Fact]

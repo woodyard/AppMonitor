@@ -54,7 +54,7 @@ public sealed class TestHarness : IDisposable
         Archive = new RecordingReportArchive();
 
         Devices = new DeviceService(Db, Options, RateLimiter, Archive, NullLogger<DeviceService>.Instance, Time);
-        Admin = new AdminService(Db, Options, NullLogger<AdminService>.Instance, Time);
+        Admin = new AdminService(Db, Options, Archive, NullLogger<AdminService>.Instance, Time);
         Authenticator = new DeviceAuthenticator(Db);
     }
 
@@ -115,10 +115,30 @@ public sealed class RecordingReportArchive : IReportArchive
 {
     public List<(Guid OrganizationId, Guid DeviceId, DateTimeOffset ReportedUtc, string Json)> Entries { get; } = [];
 
-    public Task ArchiveAsync(Guid organizationId, Guid deviceId, DateTimeOffset reportedUtc, string rawJson, CancellationToken ct)
+    /// <summary>Runs before a report is stored / after the archive of a device was emptied: something else happening meanwhile.</summary>
+    public Func<Task>? BeforeArchive { get; set; }
+    public Func<Task>? AfterDelete { get; set; }
+
+    /// <summary>What deleting a device's reports fails with.</summary>
+    public Exception? DeleteFailure { get; set; }
+
+    public async Task ArchiveAsync(Guid organizationId, Guid deviceId, DateTimeOffset reportedUtc, string rawJson, CancellationToken ct)
     {
+        if (BeforeArchive is { } before) await before();
         Entries.Add((organizationId, deviceId, reportedUtc, rawJson));
+    }
+
+    public Task RemoveAsync(Guid organizationId, Guid deviceId, DateTimeOffset reportedUtc, CancellationToken ct)
+    {
+        Entries.RemoveAll(e => e.OrganizationId == organizationId && e.DeviceId == deviceId && e.ReportedUtc == reportedUtc);
         return Task.CompletedTask;
+    }
+
+    public async Task DeleteDeviceAsync(Guid organizationId, Guid deviceId, CancellationToken ct)
+    {
+        if (DeleteFailure is { } failure) throw failure;
+        Entries.RemoveAll(e => e.OrganizationId == organizationId && e.DeviceId == deviceId);
+        if (AfterDelete is { } after) await after();
     }
 }
 

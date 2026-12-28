@@ -34,6 +34,8 @@ public sealed class ProcessedCommands
 
     public string FilePath => _path;
 
+    public bool Contains(Guid commandId) => _ids.Contains(commandId);
+
     /// <summary>
     /// Records a command; false when it was carried out before. Written to disk before the command runs, because a command
     /// can end this very process (an agent update).

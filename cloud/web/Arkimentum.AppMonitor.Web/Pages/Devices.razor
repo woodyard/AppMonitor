@@ -225,7 +225,7 @@ else
         <ConfirmDialog IsOpen="_confirmDelete"
                        Title="Delete this device?"
                        Body="@($"{detail.Summary.DeviceName} is removed from the organization and its device key stops working immediately.")"
-                       Detail="The machine re-attaches to its own history if it enrols again."
+                       Detail="Its inventory, events and archived reports are deleted for good. If the machine enrols again, it starts with an empty history."
                        ConfirmText="Delete" Danger="true"
                        OnConfirm="DeleteAsync" OnCancel="() => _confirmDelete = false" />
     }

@@ -121,7 +121,7 @@ public sealed class InstallerRunner
 
             case InstallerType.Msix:
             {
-                var literal = installerPath.Replace("'", "''");
+                var literal = PowerShellLiteral.EscapeSingleQuoted(installerPath);
                 var command = context.IsSystem
                     // LocalSystem: provision for all users, then try the per-machine install as well.
                     ? $"$ErrorActionPreference='Stop'; " +

@@ -91,7 +91,7 @@ public sealed class CloseAppsCoordinator : IHostedService, ICloseAppsLauncher
     public Task StartAsync(CancellationToken cancellationToken)
     {
         _ipc.MessageReceived += OnMessage;
-        _answers.CloseAndUpdate = key => Resolve(key, CloseAppsPromptEnd.Button, CloseAppsChoice.CloseAndUpdate);
+        _answers.CloseAndUpdate = (key, clickedUtc) => Resolve(key, CloseAppsPromptEnd.Button, CloseAppsChoice.CloseAndUpdate, clickedUtc: clickedUtc);
         return Task.CompletedTask;
     }
 
@@ -362,10 +362,12 @@ public sealed class CloseAppsCoordinator : IHostedService, ICloseAppsLauncher
     /// the answer carried out - every way that is not a button (the toast's or the card's) being "Not now"
     /// (<see cref="CloseAppsPrompt.ChoiceFor"/>). With no prompt waiting, an explicit choice is still carried out
     /// (<see cref="CloseAppsPrompt.CarriesOutWithoutPrompt"/>). Returns false when there was nothing to act on.
+    /// <paramref name="clickedUtc"/> is the time of a click that had to wait for the service; null for one made just now.
     /// </summary>
-    private bool Resolve(string key, CloseAppsPromptEnd end, CloseAppsChoice? clicked = null, int minutes = 0)
+    private bool Resolve(string key, CloseAppsPromptEnd end, CloseAppsChoice? clicked = null, int minutes = 0, DateTimeOffset? clickedUtc = null)
     {
         var now = DateTimeOffset.UtcNow;
+        var given = clickedUtc ?? now;
         if (CloseAppsPrompt.WaitsForService(end, clicked, _answers.IsServiceReady))
         {
             // Nothing is closed for an install that cannot be asked for. The answer is kept and comes back here once the
@@ -376,7 +378,7 @@ public sealed class CloseAppsCoordinator : IHostedService, ICloseAppsLauncher
                 Hide(answered);
                 if (minutes <= 0) minutes = answered.Content.DeferralMinutes.FirstOrDefault();
             }
-            _answers.Keep(key, clicked == CloseAppsChoice.Defer ? ToastAnswerKind.Defer : ToastAnswerKind.CloseAndUpdate, minutes);
+            _answers.Keep(key, clicked == CloseAppsChoice.Defer ? ToastAnswerKind.Defer : ToastAnswerKind.CloseAndUpdate, minutes, given);
             return true;
         }
         if (end == CloseAppsPromptEnd.Button && clicked == CloseAppsChoice.NotNow) _answers.Forget(key);
@@ -393,7 +395,7 @@ public sealed class CloseAppsCoordinator : IHostedService, ICloseAppsLauncher
                 // safe here: no prompt is open, and an update still waiting for its applications has no "Installing"
                 // toast that could share the tag.
                 if (late.State == UpdateState.WaitingForClose) RemoveLeftoverToast(key);
-                Carry(late, clicked!.Value, end, minutes, late.DeferralOptionsMinutes);
+                Carry(late, clicked!.Value, end, minutes, late.DeferralOptionsMinutes, given);
                 return true;
             }
             _log.LogInformation("Ignoring {End} for {Key}: no close-apps prompt is waiting for it", end, key);
@@ -407,7 +409,7 @@ public sealed class CloseAppsCoordinator : IHostedService, ICloseAppsLauncher
         // prompt and then lacks the forced close it announced.
         var update = prompt.Update;
         var choice = CloseAppsPrompt.ChoiceFor(end, clicked);
-        Carry(update, choice, end, minutes, prompt.Content.DeferralMinutes);
+        Carry(update, choice, end, minutes, prompt.Content.DeferralMinutes, given);
 
         if (CloseAppsPrompt.LeavesForcedCloseNotice(update, end, now)) ShowForcedCloseNotice(update);
         return true;
@@ -416,12 +418,12 @@ public sealed class CloseAppsCoordinator : IHostedService, ICloseAppsLauncher
     /// <summary>Where an answer was given, for a log line.</summary>
     private static string Where(CloseAppsPromptEnd end) => end == CloseAppsPromptEnd.Card ? "on its update card" : "on the prompt";
 
-    private void Carry(PendingUpdate update, CloseAppsChoice choice, CloseAppsPromptEnd end, int minutes, IReadOnlyList<int> offered)
+    private void Carry(PendingUpdate update, CloseAppsChoice choice, CloseAppsPromptEnd end, int minutes, IReadOnlyList<int> offered, DateTimeOffset givenUtc)
     {
         switch (choice)
         {
             case CloseAppsChoice.CloseAndUpdate:
-                _ = CloseAndUpdateAsync(update, end);
+                _ = CloseAndUpdateAsync(update, end, givenUtc);
                 break;
             case CloseAppsChoice.Defer:
                 // The selection box always has a value, but a toast from an older agent may carry neither it nor minutes.
@@ -619,7 +621,7 @@ public sealed class CloseAppsCoordinator : IHostedService, ICloseAppsLauncher
         await _ipc.SendAsync(new ProcessesClosedMessage
         {
             UpdateKey = message.UpdateKey,
-            StillRunning = stillRunning.ToList(),
+            StillRunning = stillRunning.Select(ProcessSelector.DisplayName).Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
             Declined = false,
         }).ConfigureAwait(true);
     }
@@ -629,10 +631,11 @@ public sealed class CloseAppsCoordinator : IHostedService, ICloseAppsLauncher
     /// <summary>
     /// Carries out "Close apps and update", from the prompt's toast or from the update card - the same steps either way:
     /// a graceful close, then terminating what ignored it, then the install request that lets the service close the
-    /// rest. While it runs, and until the service's state shows the request, the card says "Closing apps…" instead of
-    /// offering the button again.
+    /// rest. All of it covers what was running at the click (<paramref name="clickedUtc"/>), and nothing opened since
+    /// (<see cref="CloseRequestScope"/>); the service asks about that. While it runs, and until the service's state shows
+    /// the request, the card says "Closing apps…" instead of offering the button again.
     /// </summary>
-    private async Task CloseAndUpdateAsync(PendingUpdate update, CloseAppsPromptEnd end)
+    private async Task CloseAndUpdateAsync(PendingUpdate update, CloseAppsPromptEnd end, DateTimeOffset clickedUtc)
     {
         var key = update.Key;
         var names = BlockingProcessSummary.NamesFor(update).ToList();
@@ -650,7 +653,7 @@ public sealed class CloseAppsCoordinator : IHostedService, ICloseAppsLauncher
         {
             // Executables an installer named are path entries of the update: close only those very files, not every
             // process of that name (another product's grep).
-            sent = await CloseThenInstallAsync(update, [.. ProcessSelector.Qualify(names, update.ProcessNames)]).ConfigureAwait(true);
+            sent = await CloseThenInstallAsync(update, [.. ProcessSelector.Qualify(names, update.ProcessesToClose())], clickedUtc).ConfigureAwait(true);
         }
         finally
         {
@@ -695,26 +698,20 @@ public sealed class CloseAppsCoordinator : IHostedService, ICloseAppsLauncher
     }
 
     /// <summary>Returns true once the install request is on its way to the service.</summary>
-    private async Task<bool> CloseThenInstallAsync(PendingUpdate update, List<string> names)
+    private async Task<bool> CloseThenInstallAsync(PendingUpdate update, List<string> names, DateTimeOffset clickedUtc)
     {
         IReadOnlyList<string> stillRunning;
         try
         {
-            // Ask nicely first: a window that has unsaved work gets its chance to say so.
+            // Ask nicely first: a window that has unsaved work gets its chance to say so. Then mean what the button says. A
+            // console process (pwsh in Windows Terminal, for instance) has no main window to close, so WM_CLOSE alone never
+            // ends it and the prompt used to come straight back. One call for both: the kill is for the very processes that
+            // were asked, never for others looked up again by name half a minute later.
             stillRunning = await Task.Run(
-                () => ProcessHelper.CloseAsync(names, AppInfo.SessionId, GracefulWait, force: false, _cts.Token),
+                () => ProcessHelper.CloseAsync(names, AppInfo.SessionId, GracefulWait, force: true, _cts.Token, startedBy: clickedUtc,
+                    forcing: ignored => _log.LogInformation("{Count} application(s) ignored the close request for {Key}; terminating them: {StillRunning}",
+                        ignored.Count, update.Key, string.Join(", ", ignored))),
                 _cts.Token).ConfigureAwait(true);
-
-            if (stillRunning.Count > 0)
-            {
-                // Then mean what the button says. A console process (pwsh in Windows Terminal, for instance) has no
-                // main window to close, so WM_CLOSE alone never ends it and the prompt used to come straight back.
-                _log.LogInformation("{Count} application(s) ignored the close request for {Key}; terminating them: {StillRunning}",
-                    stillRunning.Count, update.Key, string.Join(", ", stillRunning));
-                stillRunning = await Task.Run(
-                    () => ProcessHelper.CloseAsync(stillRunning, AppInfo.SessionId, TimeSpan.Zero, force: true, _cts.Token),
-                    _cts.Token).ConfigureAwait(true);
-            }
         }
         catch (OperationCanceledException) { return false; }
         catch (Exception ex)
@@ -729,11 +726,13 @@ public sealed class CloseAppsCoordinator : IHostedService, ICloseAppsLauncher
             _log.LogWarning("{Count} application(s) are out of this agent's reach for {Key}; asking the service to close them: {StillRunning}",
                 stillRunning.Count, update.Key, string.Join(", ", stillRunning));
 
-        if (await _ipc.InstallNowAsync(update.Key, closeBlockingProcesses: true).ConfigureAwait(true)) return true;
+        if (await _ipc.InstallNowAsync(update.Key, closeBlockingProcesses: true, closeRequestedUtc: clickedUtc).ConfigureAwait(true)) return true;
 
         // The connection went while the applications closed. What this agent could close is closed; the install is asked for
         // once the service is back - as a plain install, so an application opened again since is asked about, not closed.
-        _answers.Keep(update.Key, stillRunning.Count > 0 ? ToastAnswerKind.CloseAndUpdate : ToastAnswerKind.Install);
+        // What could not be closed is still covered by the click, and by its time.
+        if (stillRunning.Count > 0) _answers.Keep(update.Key, ToastAnswerKind.CloseAndUpdate, givenUtc: clickedUtc);
+        else _answers.Keep(update.Key, ToastAnswerKind.Install);
         return false;
     }
 }

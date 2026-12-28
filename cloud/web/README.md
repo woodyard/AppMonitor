@@ -62,14 +62,30 @@ headers). Write the real `ApiBaseUrl` into `<dir>/wwwroot/appsettings.json` befo
 | Path | What |
 | --- | --- |
 | `Program.cs` | Reads `ApiBaseUrl`, probes `/public/auth-config`, configures MSAL and the authenticated `HttpClient`. |
-| `Services/` | `AdminApiClient` (every admin endpoint, typed, throwing `ApiException`), `OrganizationState`, `ConfigWorkspace` (the shared pending document, publish/409/history), `CatalogService`, `ProvisioningSnippets`. |
+| `Services/` | `AdminApiClient` (every admin endpoint, typed, throwing `ApiException`), `OrganizationState`, `ConfigWorkspace` (the shared pending document, publish/409/history), `DraftStore` (the pending changes while the browser is away to sign in), `CatalogService`, `ProvisioningSnippets`. |
 | `Editing/` | `ConfigDocumentEditor`, `AppEditor`, `SettingRow` — plain C#, no Blazor, ported from the WPF console's view models and covered by `Arkimentum.AppMonitor.Web.Tests`. |
 | `Pages/`, `Layout/`, `Shared/` | The seven pages, the shell and the small components (banner, modal, pager, copy button). |
 | `wwwroot/css/app.css` | The whole look: brand tokens on `:root`, a dark scheme, no framework. |
 
 Applications and Settings edit **one** pending document and share the Publish footer. Publishing is optimistic:
 the PUT carries the version the editor started from as `If-Match`, and a 409 offers "reload theirs" or "publish
-mine over it" rather than resolving silently.
+mine over it" rather than resolving silently. Restoring an old revision replaces the document in the editor, so it asks
+first when there are changes that are not published.
+
+## When the sign-in expires
+
+`AdminApiClient` is the one place that sees it: a token MSAL cannot renew without the user, or a 401 from the API, sets
+`IsSignInExpired`, and the footer offers **Sign in again** instead of an error. Signing in leaves the page, so
+`ConfigWorkspace` first writes the pending changes to the tab's session storage (`DraftStore`), under the organization
+and the account. Afterwards:
+
+* They come back only for the same account and organization. Another account does not see them.
+* They come back over the version they were made on. If someone published meanwhile, they are shown as a conflict and an
+  ordinary publish is refused, as with any 409.
+* The stored copy goes when they are restored, published or discarded, and with the tab. The comment is not kept.
+* When the browser refuses the storage, the console says that signing in discards the changes and lets the user stay.
+
+A load that failed for want of a sign-in is not kept: the next page that needs it asks again.
 
 ## Trimming
 

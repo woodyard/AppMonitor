@@ -49,8 +49,21 @@ public sealed class OrganizationState
 
     public bool IsLoaded => Me is not null;
 
-    /// <summary>Calls <c>/admin/me</c> once per sign-in. Concurrent callers join the call in flight.</summary>
-    public Task EnsureLoadedAsync() => _loading ??= LoadAsync();
+    /// <summary>
+    /// The signed-in account, in the form unpublished changes are filed under while signing in again. Outlives a
+    /// re-read of <c>/admin/me</c> that failed.
+    /// </summary>
+    public string? Account { get; private set; }
+
+    /// <summary>
+    /// Calls <c>/admin/me</c> once per sign-in. Concurrent callers join the call in flight; one that failed is not kept,
+    /// so the next page tries again.
+    /// </summary>
+    public Task EnsureLoadedAsync()
+    {
+        if (_loading is null || (_loading.IsCompleted && Me is null)) _loading = LoadAsync();
+        return _loading;
+    }
 
     /// <summary>Forgets everything and re-reads <c>/admin/me</c> (after creating an organization, for instance).</summary>
     public Task ReloadAsync()
@@ -66,7 +79,8 @@ public sealed class OrganizationState
         try
         {
             Me = await _api.GetMeAsync().ConfigureAwait(false);
-            var remembered = await ReadRememberedAsync().ConfigureAwait(false);
+            Account = $"{Me.TenantId}/{Me.UserPrincipalName}".ToLowerInvariant();
+            var remembered = await ReadKeptForSignInAsync().ConfigureAwait(false) ?? await ReadRememberedAsync().ConfigureAwait(false);
             // A re-read keeps the organization on screen; the remembered one is for the first load.
             Current = Organizations.FirstOrDefault(o => o.OrganizationId == Current?.OrganizationId)
                       ?? Organizations.FirstOrDefault(o => o.OrganizationId == remembered)
@@ -119,5 +133,28 @@ public sealed class OrganizationState
     {
         try { await _js.InvokeVoidAsync("localStorage.setItem", StorageKey, organizationId.ToString()).ConfigureAwait(false); }
         catch { /* nothing to do: the choice simply is not remembered */ }
+    }
+
+    /// <summary>
+    /// Before leaving to sign in again: this tab comes back to the organization it shows now. The remembered one is
+    /// shared by all tabs, and another tab may have chosen a different one since.
+    /// </summary>
+    public async Task KeepSelectionForSignInAsync()
+    {
+        if (OrganizationId is not { } id) return;
+        try { await _js.InvokeVoidAsync("sessionStorage.setItem", StorageKey, id.ToString()).ConfigureAwait(false); }
+        catch { /* the remembered one will have to do */ }
+    }
+
+    private async Task<Guid?> ReadKeptForSignInAsync()
+    {
+        try
+        {
+            var value = await _js.InvokeAsync<string?>("sessionStorage.getItem", StorageKey).ConfigureAwait(false);
+            if (value is null) return null;
+            await _js.InvokeVoidAsync("sessionStorage.removeItem", StorageKey).ConfigureAwait(false);
+            return Guid.TryParse(value, out var id) ? id : null;
+        }
+        catch { return null; }
     }
 }

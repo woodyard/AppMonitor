@@ -166,6 +166,14 @@ public sealed record InstallResult
     public string? ProvisionedPackageFamilyName { get; init; }
 
     /// <summary>
+    /// Set on a failure that left the application missing: the take-over (<c>WingetReplaceOnMismatch</c>) removed the
+    /// installed copy, or may have, and the new one is not there. The service keeps it on the update and installs the
+    /// application again (<c>OwedReinstalls</c>). Null on every other result, which says nothing about a record the service
+    /// already has. Added after 1.1.60; an IPC message without it means null.
+    /// </summary>
+    public OwedReinstall? ReinstallOwed { get; init; }
+
+    /// <summary>
     /// Whether <paramref name="reached"/> is a partial upgrade from <paramref name="before"/> towards
     /// <paramref name="target"/> (see <see cref="PartialUpgrade"/>): all three versions known, and
     /// before &lt; reached &lt; target. Pure, so the rule is testable.

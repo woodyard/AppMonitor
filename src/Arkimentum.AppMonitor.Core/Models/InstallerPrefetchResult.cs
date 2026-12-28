@@ -20,6 +20,13 @@ public sealed class InstallerPrefetchResult
     /// <summary>The download server could not be reached (see <see cref="InstallResult.NetworkUnavailable"/>).</summary>
     public bool NetworkUnavailable { get; set; }
 
+    /// <summary>
+    /// On a failure: the installer was downloaded and verified all the same, and only could not be put where winget looks
+    /// for it. The take-over needs to know that the download works, not where the file is. Stays within the process.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool Downloaded { get; set; }
+
     /// <summary>The installer's path: <c>&lt;winget temp&gt;\&lt;id&gt;.&lt;version&gt;\&lt;sha256&gt;</c>.</summary>
     public string? FilePath { get; set; }
 

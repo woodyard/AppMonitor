@@ -22,6 +22,15 @@ public sealed class BlockingProcessInfo
     public bool? Elevated { get; set; }
 
     /// <summary>
+    /// When the process started, or null when that could not be read. Decides whether a "Close apps and update" covers it
+    /// (see <see cref="Native.CloseRequestScope"/>). Optional and additive.
+    /// </summary>
+    public DateTimeOffset? StartedUtc { get; set; }
+
+    /// <summary>The pid of the process that started this one (it may have ended since), or null when that could not be read. Optional and additive.</summary>
+    public int? ParentProcessId { get; set; }
+
+    /// <summary>
     /// Full path of the executable (<c>MainModule.FileName</c>), when it could be read. Filled in for processes that
     /// survived or restarted a forced close, because "pwsh could not be closed" says nothing about whether the pwsh
     /// belongs to a scheduled task, an RMM agent or the user. Optional and additive; null everywhere else.
